@@ -1,0 +1,12 @@
+[package]
+name = "sr2-client-bevy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Pure library crate shared by Web (`app-web`), Desktop (`app-desktop`), and future Android (`app-android`).
+# No `cdylib` or `wasm-bindgen` here.
+[dependencies]
+sr2-protocol = { path = "../protocol" }
+sr2-simulation = { path = "../simulation" }
+bevy = { workspace = true }

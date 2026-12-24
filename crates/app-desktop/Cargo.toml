@@ -1,0 +1,10 @@
+[package]
+name = "sr2-app-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sr2-client-bevy = { path = "../client-bevy" }
+sr2-protocol = { path = "../protocol" }
+serde_json = { workspace = true }

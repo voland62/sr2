@@ -1,0 +1,6 @@
+{
+  "name": "@sr2/counter-smoke",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Midnight Compact counter smoke-test contract (Phase 0.4)"
+}

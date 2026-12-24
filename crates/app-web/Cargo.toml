@@ -1,0 +1,17 @@
+[package]
+name = "sr2-app-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sr2-client-bevy = { path = "../client-bevy" }
+sr2-protocol = { path = "../protocol" }
+wasm-bindgen = { workspace = true }
+serde_json = { workspace = true }
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["-Oz"]
