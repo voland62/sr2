@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import initWasm, {
   poll_hud_snapshot,
+  run_determinism_bench,
   run_smoke_check,
   send_ui_command,
   start_web_app,
@@ -19,6 +20,7 @@ declare global {
   interface Window {
     __SR2_DEBUG__?: {
       runSmokeCheck: (ticks?: number, cubeCount?: number) => unknown;
+      runDeterminismBench: (ticks?: number, cubeCount?: number, tickRateHz?: number) => unknown;
       sendCommand: (cmd: UiCommand) => void;
       getSnapshot: () => HudSnapshot;
     };
@@ -143,6 +145,45 @@ function bootEngineOnce(): Promise<void> {
       const trackedResponse = await fetchTrackedWasmResponse(wasmUrl);
       await initWasm({ module_or_path: trackedResponse });
 
+      const params = new URLSearchParams(window.location.search);
+      const isBenchMode = params.get("bench") === "1";
+
+      window.__SR2_DEBUG__ = {
+        runSmokeCheck: (ticks = 1000, cubeCount = 300) =>
+          JSON.parse(run_smoke_check(ticks, cubeCount)),
+        runDeterminismBench: (ticks = 1000, cubeCount = 300, tickRateHz = 60) =>
+          JSON.parse(run_determinism_bench(ticks, cubeCount, tickRateHz)),
+        sendCommand: dispatchCommand,
+        getSnapshot: () => useHudStore.getState().snapshot,
+      };
+
+      if (isBenchMode) {
+        const ticks = Number.parseInt(params.get("ticks") ?? "1000", 10) || 1000;
+        const cubes = Number.parseInt(params.get("cubes") ?? "300", 10) || 300;
+        const hz = Number.parseInt(params.get("hz") ?? "60", 10) || 60;
+        const raw = run_determinism_bench(ticks, cubes, hz);
+        const resultEl = document.getElementById("bench-result");
+        if (resultEl) {
+          resultEl.textContent = raw;
+        }
+        const reportUrl = params.get("reportUrl");
+        if (reportUrl) {
+          await fetch(reportUrl, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: raw,
+          });
+        }
+        useHudStore.getState().setEngineReady(true);
+        emitProgress({
+          stage: "ready",
+          loadedBytes: lastProgress.loadedBytes,
+          totalBytes: lastProgress.totalBytes,
+          detail: "Benchmark complete",
+        });
+        return;
+      }
+
       emitProgress({
         stage: "initializing",
         loadedBytes: lastProgress.loadedBytes,
@@ -159,13 +200,6 @@ function bootEngineOnce(): Promise<void> {
           throw err;
         }
       }
-
-      window.__SR2_DEBUG__ = {
-        runSmokeCheck: (ticks = 1000, cubeCount = 300) =>
-          JSON.parse(run_smoke_check(ticks, cubeCount)),
-        sendCommand: dispatchCommand,
-        getSnapshot: () => useHudStore.getState().snapshot,
-      };
 
       // Poll Bevy -> Zustand telemetry at 10 Hz
       window.setInterval(() => {
@@ -305,6 +339,7 @@ export function App() {
   return (
     <div className="viewport">
       <canvas id="game-canvas" />
+      <pre id="bench-result" data-testid="bench-result" style={{ display: "none" }} />
 
       <div
         className={isLoading ? "loading-backdrop" : "loading-backdrop hidden"}

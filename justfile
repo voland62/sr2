@@ -18,16 +18,50 @@ test-rust pkg="" filter="":
     fi
 
 # Level 2: Cross-target determinism & pure-WASM simulation compilation check
-test-determinism ticks="120":
+test-determinism ticks="1000":
     cargo test -p sr2-simulation
     cargo check -p sr2-simulation --target wasm32-unknown-unknown
-    cargo run -p sr2-app-desktop -- --smoke-check --ticks {{ticks}}
+    cargo run -p sr2-app-desktop -- --smoke-check --ticks {{ticks}} --cubes 300 --tick-rate 60
+    cargo run -p sr2-app-desktop -- --smoke-check --ticks {{ticks}} --cubes 300 --tick-rate 15
+
+# Level 4: Cross-browser + Native Linux 1000-tick bit-exact determinism check (Chromium + Firefox + x86_64)
+test-e2e ticks="1000" cubes="300":
+    node scripts/bench-cross-browser.mjs {{ticks}} {{cubes}}
 
 # Fast everyday test suite
 test: test-rust
 
 # Full test suite across all active levels
-test-all: test-rust test-determinism
+test-all: test-rust test-determinism test-e2e
+
+# --- Benchmarks (Phase 0.3) ---
+
+# Run native Linux GPU & pipeline benchmark matrix (-vk vs -gl)
+bench-native frames="150":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build -p sr2-app-desktop
+    BIN="./target/debug/sr2-app-desktop"
+    for backend in -vk -gl; do
+      echo "=== Backend: $backend ==="
+      "$BIN" "$backend" --cubes 1 --no-physics --bench-frames "{{frames}}" | grep "^BENCH_REPORT_JSON:"
+      "$BIN" "$backend" --cubes 300 --no-physics --bench-frames "{{frames}}" | grep "^BENCH_REPORT_JSON:"
+      "$BIN" "$backend" --cubes 300 --bench-frames "{{frames}}" | grep "^BENCH_REPORT_JSON:"
+      "$BIN" "$backend" --cubes 300 --no-shadows --no-msaa --bench-frames "{{frames}}" | grep "^BENCH_REPORT_JSON:"
+      "$BIN" "$backend" --cubes 300 --no-shadows --no-msaa --no-vsync --bench-frames "{{frames}}" | grep "^BENCH_REPORT_JSON:"
+    done
+
+# Build release WASM with wasm-opt -Oz and measure raw / gzip / brotli sizes
+bench-wasm-size: wasm-release
+    #!/usr/bin/env bash
+    set -euo pipefail
+    WASM="crates/app-web/pkg/sr2_app_web_bg.wasm"
+    RAW=$(stat -c%s "$WASM")
+    GZ=$(gzip -9 -c "$WASM" | wc -c)
+    BR=$(brotli -q 11 -c "$WASM" | wc -c)
+    LC_ALL=C printf "WASM raw:    %10d bytes (%.2f MB)\n" "$RAW" "$(awk "BEGIN{printf \"%.2f\", $RAW/1048576}")"
+    LC_ALL=C printf "WASM gzip:   %10d bytes (%.2f MB)\n" "$GZ"  "$(awk "BEGIN{printf \"%.2f\", $GZ/1048576}")"
+    LC_ALL=C printf "WASM brotli: %10d bytes (%.2f MB)\n" "$BR"  "$(awk "BEGIN{printf \"%.2f\", $BR/1048576}")"
 
 # --- Native Linux Target ---
 
@@ -49,9 +83,10 @@ desktop *args="":
 wasm:
     wasm-pack build crates/app-web --target web --dev --out-dir pkg --out-name sr2_app_web
 
-# Build Web WASM package (release profile + wasm-opt -Oz)
+# Build Web WASM package (size-optimized wasm-release profile + wasm-opt -Oz)
 wasm-release:
-    wasm-pack build crates/app-web --target web --release --out-dir pkg --out-name sr2_app_web
+    wasm-pack build crates/app-web --target web --profile wasm-release --no-opt --out-dir pkg --out-name sr2_app_web
+    wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals crates/app-web/pkg/sr2_app_web_bg.wasm -o crates/app-web/pkg/sr2_app_web_bg.wasm
 
 # Start Vite dev server for Web client
 web-dev:

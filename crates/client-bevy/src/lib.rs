@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
+use bevy::app::AppExit;
 use bevy::input::mouse::{MouseMotion, MouseScrollUnit, MouseWheel};
 use bevy::platform::time::Instant;
 use bevy::prelude::*;
@@ -8,9 +9,12 @@ use bevy::render::RenderPlugin;
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::render::settings::Backends;
 use bevy::render::settings::{RenderCreation, WgpuSettings};
+use bevy::window::PresentMode;
 #[cfg(not(target_arch = "wasm32"))]
 use sr2_protocol::RenderBackend;
-use sr2_protocol::{HudSnapshot, PlatformConfig, SmokeStatus, UiCommand};
+use sr2_protocol::{
+    BenchReport, DeterminismBenchReport, HudSnapshot, PlatformConfig, SmokeStatus, UiCommand,
+};
 pub use sr2_simulation::{DEFAULT_CUBE_COUNT, DEFAULT_SEED, DEFAULT_TICK_RATE_HZ};
 use sr2_simulation::{BodyTransform, CUBE_HALF_EXTENT, SimWorld};
 
@@ -68,19 +72,52 @@ impl BridgeHandle {
 
 /// Runs a headless deterministic physics smoke check and returns a platform-tagged summary.
 pub fn run_smoke_check(target: &str, ticks: u32, cube_count: u32) -> SmokeStatus {
-    let mut sim = SimWorld::new_with_config(DEFAULT_TICK_RATE_HZ, DEFAULT_SEED, cube_count);
+    let report = run_determinism_bench(target, ticks, cube_count, DEFAULT_TICK_RATE_HZ);
+    SmokeStatus {
+        target: report.target,
+        engine: report.engine,
+        tick_rate_hz: report.tick_rate_hz,
+        ticks_executed: report.ticks_executed,
+        body_count: report.body_count,
+        state_hash: report.state_hash,
+    }
+}
+
+/// Runs a timed headless deterministic benchmark (`ticks` fixed steps) and returns SHA-256 + timing.
+pub fn run_determinism_bench(
+    target: &str,
+    ticks: u32,
+    cube_count: u32,
+    tick_rate_hz: u32,
+) -> DeterminismBenchReport {
+    let mut sim = SimWorld::new_with_config(tick_rate_hz, DEFAULT_SEED, cube_count);
+    let start = Instant::now();
     for _ in 0..ticks {
         sim.step();
     }
+    let total_sim_ms = start.elapsed().as_secs_f32() * 1000.0;
+    let avg_tick_ms = if ticks > 0 {
+        total_sim_ms / ticks as f32
+    } else {
+        0.0
+    };
 
-    SmokeStatus {
+    DeterminismBenchReport {
         target: target.to_string(),
         engine: "Bevy 0.20 + Rapier3D 0.36".to_string(),
-        tick_rate_hz: DEFAULT_TICK_RATE_HZ,
+        tick_rate_hz: sim.tick_rate_hz,
         ticks_executed: sim.tick,
         body_count: sim.body_count(),
+        total_sim_ms,
+        avg_tick_ms,
         state_hash: sim.state_hash_hex(),
     }
+}
+
+#[derive(Resource)]
+struct SceneOptions {
+    enable_shadows: bool,
+    enable_msaa: bool,
 }
 
 #[derive(Resource)]
@@ -89,16 +126,18 @@ struct SimRunner {
     prev_transforms: Vec<BodyTransform>,
     curr_transforms: Vec<BodyTransform>,
     accumulator: f32,
+    enable_physics: bool,
     paused: bool,
     ui_captures_input: bool,
     last_sim_tick_ms: f32,
+    frame_sim_samples_ms: Vec<f32>,
     fps_ema: f32,
     telemetry_timer: f32,
 }
 
 impl SimRunner {
-    fn new() -> Self {
-        let sim = SimWorld::new_with_config(DEFAULT_TICK_RATE_HZ, DEFAULT_SEED, DEFAULT_CUBE_COUNT);
+    fn from_config(config: &PlatformConfig) -> Self {
+        let sim = SimWorld::new_with_config(config.tick_rate_hz, DEFAULT_SEED, config.cube_count);
         let mut curr = Vec::with_capacity(sim.body_count());
         sim.snapshot_transforms(&mut curr);
         let prev = curr.clone();
@@ -108,11 +147,13 @@ impl SimRunner {
             prev_transforms: prev,
             curr_transforms: curr,
             accumulator: 0.0,
+            enable_physics: config.enable_physics,
             paused: false,
             ui_captures_input: false,
             last_sim_tick_ms: 0.0,
+            frame_sim_samples_ms: Vec::with_capacity(8),
             fps_ema: 60.0,
-            telemetry_timer: TELEMETRY_INTERVAL_SECS, // emit initial snapshot immediately
+            telemetry_timer: TELEMETRY_INTERVAL_SECS,
         }
     }
 
@@ -122,6 +163,36 @@ impl SimRunner {
         self.sim.snapshot_transforms(&mut self.curr_transforms);
         self.prev_transforms.clone_from(&self.curr_transforms);
         self.telemetry_timer = TELEMETRY_INTERVAL_SECS;
+    }
+}
+
+#[derive(Resource)]
+struct BenchTracker {
+    config: PlatformConfig,
+    start_instant: Instant,
+    last_frame_instant: Option<Instant>,
+    total_frames: u32,
+    ttff_ms: Option<f32>,
+    frame_times_ms: Vec<f32>,
+    sim_tick_times_ms: Vec<f32>,
+    sim_ticks_start: u64,
+    finished: bool,
+}
+
+impl BenchTracker {
+    fn new(config: PlatformConfig) -> Self {
+        let cap = config.bench_frames.unwrap_or(0) as usize;
+        Self {
+            config,
+            start_instant: Instant::now(),
+            last_frame_instant: None,
+            total_frames: 0,
+            ttff_ms: None,
+            frame_times_ms: Vec::with_capacity(cap),
+            sim_tick_times_ms: Vec::with_capacity(cap * 2),
+            sim_ticks_start: 0,
+            finished: false,
+        }
     }
 }
 
@@ -185,7 +256,9 @@ impl Plugin for GlManualRenderPlugin {
             .world()
             .get_resource::<DisplayHandleWrapper>()
             .map(|wrapper| wrapper.0.clone())
-            .expect("WinitPlugin must run before GlManualRenderPlugin to provide DisplayHandleWrapper");
+            .expect(
+                "WinitPlugin must run before GlManualRenderPlugin to provide DisplayHandleWrapper",
+            );
 
         let mut instance_descriptor =
             wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display_handle));
@@ -254,6 +327,17 @@ pub fn build_app(config: PlatformConfig, bridge: BridgeHandle) -> App {
     let is_native = config.canvas_selector.is_none();
     let backend_label = config.render_backend.short_label();
     let base_title = config.title.clone();
+    let present_mode = if config.enable_vsync {
+        PresentMode::AutoVsync
+    } else {
+        PresentMode::AutoNoVsync
+    };
+    let sim_runner = SimRunner::from_config(&config);
+    let scene_options = SceneOptions {
+        enable_shadows: config.enable_shadows,
+        enable_msaa: config.enable_msaa,
+    };
+    let bench_tracker = config.bench_frames.map(|_| BenchTracker::new(config.clone()));
 
     let mut app = App::new();
     app.insert_resource(ClearColor(Color::srgb(0.043, 0.063, 0.098)))
@@ -263,18 +347,24 @@ pub fn build_app(config: PlatformConfig, bridge: BridgeHandle) -> App {
             affects_lightmapped_meshes: true,
         })
         .insert_resource(bridge)
-        .insert_resource(SimRunner::new())
+        .insert_resource(scene_options)
+        .insert_resource(sim_runner)
         .insert_resource(WindowTitleMeta {
             base_title,
             backend_label,
-            update_window_title: is_native,
+            update_window_title: is_native && config.bench_frames.is_none(),
             timer: 0.0,
         });
+
+    if let Some(tracker) = bench_tracker {
+        app.insert_resource(tracker);
+    }
 
     let window_plugin = WindowPlugin {
         primary_window: Some(Window {
             title: config.title,
             canvas: config.canvas_selector,
+            present_mode,
             fit_canvas_to_parent: true,
             prevent_default_event_handling: false,
             ..default()
@@ -287,18 +377,25 @@ pub fn build_app(config: PlatformConfig, bridge: BridgeHandle) -> App {
         use bevy::log::LogPlugin;
         use bevy::winit::WinitPlugin;
 
+        let filter = if config.bench_frames.is_some() {
+            "wgpu_hal::gles=off,wgpu=error,naga=error,bevy_pbr::ssao=error,sctk_adwaita=error,bevy_render=warn,bevy_winit=warn".to_string()
+        } else {
+            "wgpu_hal::gles=off,wgpu=error,naga=warn".to_string()
+        };
+
         app.add_plugins(
             DefaultPlugins
                 .set(window_plugin)
                 .set(LogPlugin {
-                    // Suppress per-frame wgpu-hal GLES CubeArray heuristic spam on PBR dummy shadow maps
-                    filter: "wgpu_hal::gles=off,wgpu=error,naga=warn".to_string(),
+                    filter,
                     ..default()
                 })
                 .disable::<RenderPlugin>()
                 .add_after::<WinitPlugin>(GlManualRenderPlugin),
         );
     } else {
+        use bevy::log::LogPlugin;
+
         let wgpu_settings = match config.render_backend {
             RenderBackend::Auto => WgpuSettings::default(),
             RenderBackend::Vulkan => WgpuSettings {
@@ -307,14 +404,21 @@ pub fn build_app(config: PlatformConfig, bridge: BridgeHandle) -> App {
             },
             RenderBackend::Gl => unreachable!(),
         };
-        app.add_plugins(
-            DefaultPlugins
-                .set(window_plugin)
-                .set(RenderPlugin {
-                    render_creation: RenderCreation::Automatic(Box::new(wgpu_settings)),
-                    ..default()
-                }),
-        );
+
+        let plugins = DefaultPlugins.set(window_plugin).set(RenderPlugin {
+            render_creation: RenderCreation::Automatic(Box::new(wgpu_settings)),
+            ..default()
+        });
+
+        if config.bench_frames.is_some() {
+            app.add_plugins(plugins.set(LogPlugin {
+                filter: "wgpu=error,naga=error,sctk_adwaita=error,bevy_render=warn,bevy_winit=warn"
+                    .to_string(),
+                ..default()
+            }));
+        } else {
+            app.add_plugins(plugins);
+        }
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -339,6 +443,7 @@ pub fn build_app(config: PlatformConfig, bridge: BridgeHandle) -> App {
             step_simulation_and_interpolate,
             publish_hud_telemetry,
             update_native_window_title,
+            update_benchmark_tracker,
         )
             .chain(),
     );
@@ -349,6 +454,7 @@ fn setup_scene(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    scene_options: Res<SceneOptions>,
     sim_runner: Res<SimRunner>,
 ) {
     // Ground plane (matches Rapier3D 100 x 100 static ground top at y = 0.0)
@@ -367,7 +473,7 @@ fn setup_scene(
     commands.spawn((
         DirectionalLight {
             illuminance: 14_000.0,
-            shadow_maps_enabled: true,
+            shadow_maps_enabled: scene_options.enable_shadows,
             ..default()
         },
         Transform::from_xyz(18.0, 32.0, 18.0).looking_at(Vec3::ZERO, Vec3::Y),
@@ -381,9 +487,14 @@ fn setup_scene(
         target: Vec3::new(0.0, 3.0, 0.0),
     };
     let cam_transform = rig.compute_transform();
-    commands.spawn((Camera3d::default(), cam_transform, rig));
+    let msaa = if scene_options.enable_msaa {
+        Msaa::Sample4
+    } else {
+        Msaa::Off
+    };
+    commands.spawn((Camera3d::default(), msaa, cam_transform, rig));
 
-    // Shared mesh + small color palette for the 300 physical cubes
+    // Shared mesh + small color palette for the physical cubes
     let cube_size = CUBE_HALF_EXTENT * 2.0;
     let cube_mesh = meshes.add(Cuboid::new(cube_size, cube_size, cube_size));
     let palette = [
@@ -406,7 +517,12 @@ fn setup_scene(
         })
         .collect();
 
-    spawn_cube_visuals(&mut commands, &cube_mesh, &cube_materials, &sim_runner.curr_transforms);
+    spawn_cube_visuals(
+        &mut commands,
+        &cube_mesh,
+        &cube_materials,
+        &sim_runner.curr_transforms,
+    );
 
     commands.insert_resource(CubeAssets {
         mesh: cube_mesh,
@@ -486,7 +602,6 @@ fn handle_direct_hotkeys(
     cube_assets: Res<CubeAssets>,
     existing_cubes: Query<Entity, With<CubeVisual>>,
 ) {
-    // Respect UI input capture (Task 0.2.4): typing Space or R inside React input must NOT affect Bevy.
     if sim_runner.ui_captures_input {
         return;
     }
@@ -521,7 +636,6 @@ fn update_camera_rig(
     sim_runner: Res<SimRunner>,
     mut query: Query<(&mut CameraRig, &mut Transform)>,
 ) {
-    // Drain mouse messages even while UI captures input so no buffered jump occurs on mouse leave.
     let mut drag_delta = Vec2::ZERO;
     for ev in mouse_motion.read() {
         drag_delta += ev.delta;
@@ -581,6 +695,8 @@ fn step_simulation_and_interpolate(
     mut cubes: Query<(&CubeVisual, &mut Transform)>,
 ) {
     let runner = &mut *sim_runner;
+    runner.frame_sim_samples_ms.clear();
+
     let raw_dt = time.delta_secs();
     if raw_dt > 0.0001 {
         let inst_fps = 1.0 / raw_dt;
@@ -588,21 +704,23 @@ fn step_simulation_and_interpolate(
     }
 
     let fixed_dt = runner.sim.dt;
-    if !runner.paused {
+    if runner.enable_physics && !runner.paused {
         runner.accumulator += raw_dt.min(MAX_FRAME_DT_SECS);
         while runner.accumulator >= fixed_dt {
             runner.prev_transforms.clone_from(&runner.curr_transforms);
 
             let t0 = Instant::now();
             runner.sim.step();
-            runner.last_sim_tick_ms = t0.elapsed().as_secs_f32() * 1000.0;
+            let tick_ms = t0.elapsed().as_secs_f32() * 1000.0;
+            runner.last_sim_tick_ms = tick_ms;
+            runner.frame_sim_samples_ms.push(tick_ms);
 
             runner.sim.snapshot_transforms(&mut runner.curr_transforms);
             runner.accumulator -= fixed_dt;
         }
     }
 
-    let alpha = if runner.paused {
+    let alpha = if !runner.enable_physics || runner.paused {
         1.0
     } else {
         (runner.accumulator / fixed_dt).clamp(0.0, 1.0)
@@ -696,5 +814,119 @@ fn update_native_window_title(
             sim_runner.sim.body_count(),
             state,
         );
+    }
+}
+
+fn percentile_sorted(sorted: &[f32], p: f32) -> f32 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() - 1) as f32 * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn update_benchmark_tracker(
+    tracker: Option<ResMut<BenchTracker>>,
+    sim_runner: Res<SimRunner>,
+    mut app_exit: MessageWriter<AppExit>,
+) {
+    let Some(mut tracker) = tracker else {
+        return;
+    };
+    let Some(target_frames) = tracker.config.bench_frames else {
+        return;
+    };
+    if tracker.finished {
+        return;
+    }
+
+    let now = Instant::now();
+    tracker.total_frames += 1;
+
+    // Frame 2 marks completion of the first real rendered frame (including shader/pipeline compile).
+    if tracker.total_frames == 2 && tracker.ttff_ms.is_none() {
+        tracker.ttff_ms = Some(now.duration_since(tracker.start_instant).as_secs_f32() * 1000.0);
+    }
+
+    let warmup = tracker.config.bench_warmup_frames;
+    if tracker.total_frames == warmup + 1 {
+        tracker.sim_ticks_start = sim_runner.sim.tick;
+        tracker.last_frame_instant = Some(now);
+        return;
+    }
+
+    if tracker.total_frames > warmup + 1 {
+        if let Some(prev) = tracker.last_frame_instant {
+            let dt_ms = now.duration_since(prev).as_secs_f32() * 1000.0;
+            tracker.frame_times_ms.push(dt_ms);
+        }
+        tracker.last_frame_instant = Some(now);
+        tracker
+            .sim_tick_times_ms
+            .extend_from_slice(&sim_runner.frame_sim_samples_ms);
+    }
+
+    if tracker.frame_times_ms.len() >= target_frames as usize {
+        tracker.finished = true;
+
+        let mut sorted_frames = tracker.frame_times_ms.clone();
+        sorted_frames.sort_by(|a, b| a.total_cmp(b));
+        let frame_sum: f32 = sorted_frames.iter().sum();
+        let frame_avg = frame_sum / sorted_frames.len().max(1) as f32;
+        let frame_p50 = percentile_sorted(&sorted_frames, 0.50);
+        let frame_p95 = percentile_sorted(&sorted_frames, 0.95);
+        let frame_p99 = percentile_sorted(&sorted_frames, 0.99);
+        let frame_max = sorted_frames.last().copied().unwrap_or(0.0);
+
+        let avg_fps = if frame_avg > 0.0 {
+            1000.0 / frame_avg
+        } else {
+            0.0
+        };
+        let one_percent_low_fps = if frame_p99 > 0.0 {
+            1000.0 / frame_p99
+        } else {
+            0.0
+        };
+
+        let mut sorted_sim = tracker.sim_tick_times_ms.clone();
+        sorted_sim.sort_by(|a, b| a.total_cmp(b));
+        let sim_avg = if sorted_sim.is_empty() {
+            0.0
+        } else {
+            sorted_sim.iter().sum::<f32>() / sorted_sim.len() as f32
+        };
+        let sim_p99 = percentile_sorted(&sorted_sim, 0.99);
+        let sim_max = sorted_sim.last().copied().unwrap_or(0.0);
+
+        let report = BenchReport {
+            backend: tracker.config.render_backend.short_label().to_string(),
+            cube_count: tracker.config.cube_count,
+            tick_rate_hz: tracker.config.tick_rate_hz,
+            physics: tracker.config.enable_physics,
+            shadows: tracker.config.enable_shadows,
+            msaa: tracker.config.enable_msaa,
+            vsync: tracker.config.enable_vsync,
+            ttff_ms: tracker.ttff_ms.unwrap_or(0.0),
+            warmup_frames: warmup,
+            frames_measured: sorted_frames.len() as u32,
+            avg_fps,
+            one_percent_low_fps,
+            frame_ms_avg: frame_avg,
+            frame_ms_p50: frame_p50,
+            frame_ms_p95: frame_p95,
+            frame_ms_p99: frame_p99,
+            frame_ms_max: frame_max,
+            sim_ticks_executed: sim_runner.sim.tick.saturating_sub(tracker.sim_ticks_start),
+            sim_tick_ms_avg: sim_avg,
+            sim_tick_ms_p99: sim_p99,
+            sim_tick_ms_max: sim_max,
+        };
+
+        println!(
+            "BENCH_REPORT_JSON:{}",
+            serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string())
+        );
+        app_exit.write(AppExit::Success);
     }
 }

@@ -1,7 +1,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use sr2_client_bevy::{BridgeHandle, DEFAULT_CUBE_COUNT};
+use sr2_client_bevy::{BridgeHandle, DEFAULT_CUBE_COUNT, DEFAULT_TICK_RATE_HZ};
 use sr2_protocol::{PlatformConfig, RenderBackend, UiCommand};
 use wasm_bindgen::prelude::*;
 
@@ -20,6 +20,19 @@ pub fn run_smoke_check(ticks: u32, cube_count: Option<u32>) -> String {
     serde_json::to_string(&status).unwrap_or_else(|_| "{}".to_string())
 }
 
+/// Timed headless deterministic benchmark (Phase 0.3.2/0.3.3) exported to JS/Vite.
+#[wasm_bindgen]
+pub fn run_determinism_bench(
+    ticks: u32,
+    cube_count: Option<u32>,
+    tick_rate_hz: Option<u32>,
+) -> String {
+    let count = cube_count.unwrap_or(DEFAULT_CUBE_COUNT);
+    let hz = tick_rate_hz.unwrap_or(DEFAULT_TICK_RATE_HZ);
+    let report = sr2_client_bevy::run_determinism_bench("wasm32-web", ticks, count, hz);
+    serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string())
+}
+
 /// Starts the Bevy 3D application bound to the target HTML `<canvas>` selector.
 #[wasm_bindgen]
 pub fn start_web_app(canvas_selector: String) {
@@ -28,6 +41,7 @@ pub fn start_web_app(canvas_selector: String) {
         title: "SR2 Clone (Web)".to_string(),
         canvas_selector: Some(canvas_selector),
         render_backend: RenderBackend::Auto,
+        ..PlatformConfig::default()
     };
     sr2_client_bevy::build_app(config, bridge).run();
 }

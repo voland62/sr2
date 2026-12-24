@@ -5305,6 +5305,7 @@ name = "sr2-client-bevy"
 version = "0.1.0"
 dependencies = [
  "bevy",
+ "serde_json",
  "sr2-protocol",
  "sr2-simulation",
  "wgpu",

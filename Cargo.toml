@@ -30,10 +30,11 @@ opt-level = 1
 opt-level = 2
 
 # Size-optimized release profile for WASM benchmarks (Phase 0.3)
+# Note: omit `strip = true` so wasm-bindgen can read the `target_features` custom section;
+# `wasm-opt -Oz` strips debug info afterward.
 [profile.wasm-release]
 inherits = "release"
 opt-level = "z"
 lto = "thin"
 codegen-units = 1
 panic = "abort"
-strip = true

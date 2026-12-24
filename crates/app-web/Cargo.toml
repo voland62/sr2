@@ -13,5 +13,6 @@ sr2-protocol = { path = "../protocol" }
 wasm-bindgen = { workspace = true }
 serde_json = { workspace = true }
 
+# `wasm-opt` is invoked explicitly with Rust 1.100 WASM feature flags in `just wasm-release`.
 [package.metadata.wasm-pack.profile.release]
-wasm-opt = ["-Oz"]
+wasm-opt = false

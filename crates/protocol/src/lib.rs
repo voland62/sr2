@@ -27,6 +27,22 @@ pub struct PlatformConfig {
     pub canvas_selector: Option<String>,
     /// Graphics backend preference (Vulkan / OpenGL-GLES / Auto).
     pub render_backend: RenderBackend,
+    /// Number of dynamic cubes spawned in the Phase 0 scene.
+    pub cube_count: u32,
+    /// Fixed simulation tick rate (Hz), e.g. 60 or 15.
+    pub tick_rate_hz: u32,
+    /// Whether Rapier3D physics stepping is active (disable with `--no-physics` to isolate render).
+    pub enable_physics: bool,
+    /// Whether directional light shadow maps are enabled.
+    pub enable_shadows: bool,
+    /// Whether 4x MSAA is enabled on the 3D camera.
+    pub enable_msaa: bool,
+    /// Whether VSync (`AutoVsync`) is enabled (`false` requests `AutoNoVsync`).
+    pub enable_vsync: bool,
+    /// When `Some(n)`, run for `bench_warmup_frames + n` frames, emit a JSON `BenchReport`, and exit.
+    pub bench_frames: Option<u32>,
+    /// Number of initial warmup frames discarded before recording benchmark metrics.
+    pub bench_warmup_frames: u32,
 }
 
 impl Default for PlatformConfig {
@@ -35,6 +51,14 @@ impl Default for PlatformConfig {
             title: "SR2 Clone".to_string(),
             canvas_selector: None,
             render_backend: RenderBackend::Auto,
+            cube_count: 300,
+            tick_rate_hz: 60,
+            enable_physics: true,
+            enable_shadows: true,
+            enable_msaa: true,
+            enable_vsync: true,
+            bench_frames: None,
+            bench_warmup_frames: 30,
         }
     }
 }
@@ -75,15 +99,54 @@ impl Default for HudSnapshot {
             body_count: 0,
             paused: false,
             ui_captures_input: false,
-            camera_distance: 32.0,
-            camera_yaw_deg: 35.0,
+            camera_distance: 28.0,
+            camera_yaw_deg: 37.0,
             seed: 0x5EED_0001,
             state_hash: String::new(),
         }
     }
 }
 
-/// Deterministic smoke check payload returned by both Web (WASM) and Native Linux (`--smoke-check`).
+/// Deterministic headless benchmark & cross-platform hash report (Phase 0.3.2 / 0.3.3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeterminismBenchReport {
+    pub target: String,
+    pub engine: String,
+    pub tick_rate_hz: u32,
+    pub ticks_executed: u64,
+    pub body_count: usize,
+    pub total_sim_ms: f32,
+    pub avg_tick_ms: f32,
+    pub state_hash: String,
+}
+
+/// Native/graphical pipeline benchmark report emitted when `--bench-frames <N>` finishes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchReport {
+    pub backend: String,
+    pub cube_count: u32,
+    pub tick_rate_hz: u32,
+    pub physics: bool,
+    pub shadows: bool,
+    pub msaa: bool,
+    pub vsync: bool,
+    pub ttff_ms: f32,
+    pub warmup_frames: u32,
+    pub frames_measured: u32,
+    pub avg_fps: f32,
+    pub one_percent_low_fps: f32,
+    pub frame_ms_avg: f32,
+    pub frame_ms_p50: f32,
+    pub frame_ms_p95: f32,
+    pub frame_ms_p99: f32,
+    pub frame_ms_max: f32,
+    pub sim_ticks_executed: u64,
+    pub sim_tick_ms_avg: f32,
+    pub sim_tick_ms_p99: f32,
+    pub sim_tick_ms_max: f32,
+}
+
+/// Legacy Phase 0.1 smoke status alias kept for compatibility.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmokeStatus {
     pub target: String,
@@ -139,6 +202,52 @@ mod tests {
         assert!(decoded.ui_captures_input);
         assert_eq!(decoded.seed, 12345);
         assert_eq!(decoded.state_hash, "deadbeef");
+    }
+
+    #[test]
+    fn bench_reports_json_roundtrip() {
+        let det = DeterminismBenchReport {
+            target: "x86_64-linux-native".to_string(),
+            engine: "Bevy 0.20 + Rapier3D 0.36".to_string(),
+            tick_rate_hz: 60,
+            ticks_executed: 1000,
+            body_count: 300,
+            total_sim_ms: 420.5,
+            avg_tick_ms: 0.4205,
+            state_hash: "abcdef01".to_string(),
+        };
+        let json = serde_json::to_string(&det).expect("serialize DeterminismBenchReport");
+        let decoded: DeterminismBenchReport =
+            serde_json::from_str(&json).expect("deserialize DeterminismBenchReport");
+        assert_eq!(decoded, det);
+
+        let bench = BenchReport {
+            backend: "GL".to_string(),
+            cube_count: 300,
+            tick_rate_hz: 60,
+            physics: true,
+            shadows: false,
+            msaa: false,
+            vsync: true,
+            ttff_ms: 412.0,
+            warmup_frames: 30,
+            frames_measured: 180,
+            avg_fps: 59.8,
+            one_percent_low_fps: 55.2,
+            frame_ms_avg: 16.7,
+            frame_ms_p50: 16.6,
+            frame_ms_p95: 17.4,
+            frame_ms_p99: 18.1,
+            frame_ms_max: 21.0,
+            sim_ticks_executed: 180,
+            sim_tick_ms_avg: 0.85,
+            sim_tick_ms_p99: 1.4,
+            sim_tick_ms_max: 1.9,
+        };
+        let bench_json = serde_json::to_string(&bench).expect("serialize BenchReport");
+        let bench_decoded: BenchReport =
+            serde_json::from_str(&bench_json).expect("deserialize BenchReport");
+        assert_eq!(bench_decoded, bench);
     }
 
     #[test]
