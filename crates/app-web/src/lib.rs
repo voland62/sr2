@@ -1,19 +1,50 @@
-use sr2_protocol::PlatformConfig;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use sr2_client_bevy::{BridgeHandle, DEFAULT_CUBE_COUNT};
+use sr2_protocol::{PlatformConfig, UiCommand};
 use wasm_bindgen::prelude::*;
 
-/// Smoke-test entrypoint exported to JS/Vite (Phase 0.1.3).
+static WEB_BRIDGE: OnceLock<BridgeHandle> = OnceLock::new();
+static LAST_POLLED_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn web_bridge() -> &'static BridgeHandle {
+    WEB_BRIDGE.get_or_init(BridgeHandle::new)
+}
+
+/// Deterministic headless smoke-test entrypoint exported to JS/Vite.
 #[wasm_bindgen]
-pub fn run_smoke_check(ticks: u32) -> String {
-    let status = sr2_client_bevy::run_smoke_check("wasm32-web", ticks);
+pub fn run_smoke_check(ticks: u32, cube_count: Option<u32>) -> String {
+    let count = cube_count.unwrap_or(DEFAULT_CUBE_COUNT);
+    let status = sr2_client_bevy::run_smoke_check("wasm32-web", ticks, count);
     serde_json::to_string(&status).unwrap_or_else(|_| "{}".to_string())
 }
 
-/// Starts the Bevy application bound to the target HTML `<canvas>` selector.
+/// Starts the Bevy 3D application bound to the target HTML `<canvas>` selector.
 #[wasm_bindgen]
 pub fn start_web_app(canvas_selector: String) {
+    let bridge = web_bridge().clone();
     let config = PlatformConfig {
         title: "SR2 Clone (Web)".to_string(),
         canvas_selector: Some(canvas_selector),
     };
-    sr2_client_bevy::build_app(config).run();
+    sr2_client_bevy::build_app(config, bridge).run();
+}
+
+/// Sends a serialized `UiCommand` from React into the Bevy simulation loop.
+#[wasm_bindgen]
+pub fn send_ui_command(command_json: String) -> Result<(), JsValue> {
+    let cmd: UiCommand = serde_json::from_str(&command_json)
+        .map_err(|err| JsValue::from_str(&format!("Invalid UiCommand JSON: {err}")))?;
+    web_bridge().push_command(cmd);
+    Ok(())
+}
+
+/// Returns the latest `HudSnapshot` as JSON only if a new 10 Hz snapshot has been published.
+#[wasm_bindgen]
+pub fn poll_hud_snapshot() -> Option<String> {
+    let mut seq = LAST_POLLED_SEQ.load(Ordering::Relaxed);
+    let snapshot = web_bridge().poll_snapshot_if_changed(&mut seq)?;
+    LAST_POLLED_SEQ.store(seq, Ordering::Relaxed);
+    serde_json::to_string(&snapshot).ok()
 }

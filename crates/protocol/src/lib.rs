@@ -18,12 +18,13 @@ impl Default for PlatformConfig {
 }
 
 /// Commands sent from any UI layer (React in Web, Bevy UI on Native/Android) into the game.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UiCommand {
     SetPaused { paused: bool },
     RespawnCubes { seed: u64, count: u32 },
     SetUiCapturesInput { captured: bool },
+    SetTickRate { tick_rate_hz: u32 },
 }
 
 /// Compact HUD telemetry snapshot emitted from the game at 5-10 Hz.
@@ -35,10 +36,32 @@ pub struct HudSnapshot {
     pub sim_tick_ms: f32,
     pub body_count: usize,
     pub paused: bool,
+    pub ui_captures_input: bool,
+    pub camera_distance: f32,
+    pub camera_yaw_deg: f32,
+    pub seed: u64,
     pub state_hash: String,
 }
 
-/// Phase 0.1 smoke check payload returned by both Web (WASM) and Native Linux (`--smoke-check`).
+impl Default for HudSnapshot {
+    fn default() -> Self {
+        Self {
+            tick: 0,
+            tick_rate_hz: 60,
+            fps: 0.0,
+            sim_tick_ms: 0.0,
+            body_count: 0,
+            paused: false,
+            ui_captures_input: false,
+            camera_distance: 32.0,
+            camera_yaw_deg: 35.0,
+            seed: 0x5EED_0001,
+            state_hash: String::new(),
+        }
+    }
+}
+
+/// Deterministic smoke check payload returned by both Web (WASM) and Native Linux (`--smoke-check`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmokeStatus {
     pub target: String,
@@ -55,20 +78,20 @@ mod tests {
 
     #[test]
     fn ui_command_json_roundtrip() {
-        let cmd = UiCommand::RespawnCubes {
-            seed: 42,
-            count: 300,
-        };
-        let json = serde_json::to_string(&cmd).expect("serialize UiCommand");
-        assert!(json.contains(r#""type":"respawn_cubes""#));
+        let commands = [
+            UiCommand::SetPaused { paused: true },
+            UiCommand::RespawnCubes {
+                seed: 42,
+                count: 300,
+            },
+            UiCommand::SetUiCapturesInput { captured: true },
+            UiCommand::SetTickRate { tick_rate_hz: 15 },
+        ];
 
-        let decoded: UiCommand = serde_json::from_str(&json).expect("deserialize UiCommand");
-        match decoded {
-            UiCommand::RespawnCubes { seed, count } => {
-                assert_eq!(seed, 42);
-                assert_eq!(count, 300);
-            }
-            other => panic!("unexpected variant: {other:?}"),
+        for cmd in commands {
+            let json = serde_json::to_string(&cmd).expect("serialize UiCommand");
+            let decoded: UiCommand = serde_json::from_str(&json).expect("deserialize UiCommand");
+            assert_eq!(decoded, cmd);
         }
     }
 
@@ -81,12 +104,18 @@ mod tests {
             sim_tick_ms: 2.35,
             body_count: 300,
             paused: false,
+            ui_captures_input: true,
+            camera_distance: 28.5,
+            camera_yaw_deg: 45.0,
+            seed: 12345,
             state_hash: "deadbeef".to_string(),
         };
         let json = serde_json::to_string(&snap).expect("serialize HudSnapshot");
         let decoded: HudSnapshot = serde_json::from_str(&json).expect("deserialize HudSnapshot");
         assert_eq!(decoded.tick, 1000);
         assert_eq!(decoded.body_count, 300);
+        assert!(decoded.ui_captures_input);
+        assert_eq!(decoded.seed, 12345);
         assert_eq!(decoded.state_hash, "deadbeef");
     }
 
@@ -97,7 +126,7 @@ mod tests {
             engine: "Bevy 0.20 + Rapier3D 0.36".to_string(),
             tick_rate_hz: 60,
             ticks_executed: 120,
-            body_count: 1,
+            body_count: 300,
             state_hash: "001e9894".to_string(),
         };
         let json = serde_json::to_string(&status).expect("serialize SmokeStatus");

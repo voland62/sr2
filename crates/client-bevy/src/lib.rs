@@ -1,10 +1,68 @@
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use bevy::input::mouse::{MouseMotion, MouseScrollUnit, MouseWheel};
+use bevy::platform::time::Instant;
 use bevy::prelude::*;
-use sr2_protocol::{PlatformConfig, SmokeStatus};
-use sr2_simulation::{DEFAULT_TICK_RATE_HZ, SimWorld};
+use sr2_protocol::{HudSnapshot, PlatformConfig, SmokeStatus, UiCommand};
+pub use sr2_simulation::{DEFAULT_CUBE_COUNT, DEFAULT_SEED, DEFAULT_TICK_RATE_HZ};
+use sr2_simulation::{BodyTransform, CUBE_HALF_EXTENT, SimWorld};
+
+const TELEMETRY_INTERVAL_SECS: f32 = 0.1; // 10 Hz HUD snapshot rate
+const MAX_FRAME_DT_SECS: f32 = 0.1; // Spiral-of-death cap
+
+#[derive(Default)]
+struct BridgeInner {
+    pending_commands: VecDeque<UiCommand>,
+    latest_snapshot: HudSnapshot,
+    snapshot_seq: u64,
+}
+
+/// Platform-agnostic, thread-safe command/telemetry bridge between any UI layer and Bevy.
+#[derive(Clone, Default, Resource)]
+pub struct BridgeHandle {
+    inner: Arc<Mutex<BridgeInner>>,
+}
+
+impl BridgeHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_command(&self, cmd: UiCommand) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.pending_commands.push_back(cmd);
+        }
+    }
+
+    pub fn drain_commands(&self) -> Vec<UiCommand> {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.pending_commands.drain(..).collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn publish_snapshot(&self, snapshot: HudSnapshot) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.latest_snapshot = snapshot;
+            guard.snapshot_seq = guard.snapshot_seq.wrapping_add(1);
+        }
+    }
+
+    pub fn poll_snapshot_if_changed(&self, last_seq: &mut u64) -> Option<HudSnapshot> {
+        let guard = self.inner.lock().ok()?;
+        if guard.snapshot_seq == *last_seq {
+            return None;
+        }
+        *last_seq = guard.snapshot_seq;
+        Some(guard.latest_snapshot.clone())
+    }
+}
 
 /// Runs a headless deterministic physics smoke check and returns a platform-tagged summary.
-pub fn run_smoke_check(target: &str, ticks: u32) -> SmokeStatus {
-    let mut sim = SimWorld::new(DEFAULT_TICK_RATE_HZ);
+pub fn run_smoke_check(target: &str, ticks: u32, cube_count: u32) -> SmokeStatus {
+    let mut sim = SimWorld::new_with_config(DEFAULT_TICK_RATE_HZ, DEFAULT_SEED, cube_count);
     for _ in 0..ticks {
         sim.step();
     }
@@ -19,20 +77,435 @@ pub fn run_smoke_check(target: &str, ticks: u32) -> SmokeStatus {
     }
 }
 
-/// Builds the shared Bevy `App` configured for the active target platform.
-/// Full 300-cube scene, fixed-step accumulator, interpolation, and `UiCommand`/`HudSnapshot` bridge
-/// will be wired in Task 0.2.
-pub fn build_app(config: PlatformConfig) -> App {
+#[derive(Resource)]
+struct SimRunner {
+    sim: SimWorld,
+    prev_transforms: Vec<BodyTransform>,
+    curr_transforms: Vec<BodyTransform>,
+    accumulator: f32,
+    paused: bool,
+    ui_captures_input: bool,
+    last_sim_tick_ms: f32,
+    fps_ema: f32,
+    telemetry_timer: f32,
+}
+
+impl SimRunner {
+    fn new() -> Self {
+        let sim = SimWorld::new_with_config(DEFAULT_TICK_RATE_HZ, DEFAULT_SEED, DEFAULT_CUBE_COUNT);
+        let mut curr = Vec::with_capacity(sim.body_count());
+        sim.snapshot_transforms(&mut curr);
+        let prev = curr.clone();
+
+        Self {
+            sim,
+            prev_transforms: prev,
+            curr_transforms: curr,
+            accumulator: 0.0,
+            paused: false,
+            ui_captures_input: false,
+            last_sim_tick_ms: 0.0,
+            fps_ema: 60.0,
+            telemetry_timer: TELEMETRY_INTERVAL_SECS, // emit initial snapshot immediately
+        }
+    }
+
+    fn respawn(&mut self, seed: u64, count: u32) {
+        self.sim.respawn(seed, count);
+        self.accumulator = 0.0;
+        self.sim.snapshot_transforms(&mut self.curr_transforms);
+        self.prev_transforms.clone_from(&self.curr_transforms);
+        self.telemetry_timer = TELEMETRY_INTERVAL_SECS;
+    }
+}
+
+#[derive(Resource)]
+struct CubeAssets {
+    mesh: Handle<Mesh>,
+    materials: Vec<Handle<StandardMaterial>>,
+}
+
+#[derive(Component)]
+struct CubeVisual {
+    index: usize,
+}
+
+#[derive(Component)]
+struct CameraRig {
+    yaw: f32,
+    pitch: f32,
+    distance: f32,
+    target: Vec3,
+}
+
+impl CameraRig {
+    fn compute_transform(&self) -> Transform {
+        let cos_pitch = self.pitch.cos();
+        let offset = Vec3::new(
+            self.distance * cos_pitch * self.yaw.sin(),
+            self.distance * self.pitch.sin(),
+            self.distance * cos_pitch * self.yaw.cos(),
+        );
+        Transform::from_translation(self.target + offset).looking_at(self.target, Vec3::Y)
+    }
+}
+
+/// Builds the shared Bevy `App` configured for the active target platform (Web WASM / Linux / Android).
+pub fn build_app(config: PlatformConfig, bridge: BridgeHandle) -> App {
     let mut app = App::new();
-    app.add_plugins(DefaultPlugins.set(WindowPlugin {
-        primary_window: Some(Window {
-            title: config.title,
-            canvas: config.canvas_selector,
-            fit_canvas_to_parent: true,
-            prevent_default_event_handling: false,
+    app.insert_resource(ClearColor(Color::srgb(0.043, 0.063, 0.098)))
+        .insert_resource(GlobalAmbientLight {
+            color: Color::srgb(0.75, 0.85, 1.0),
+            brightness: 260.0,
+            affects_lightmapped_meshes: true,
+        })
+        .insert_resource(bridge)
+        .insert_resource(SimRunner::new())
+        .add_plugins(DefaultPlugins.set(WindowPlugin {
+            primary_window: Some(Window {
+                title: config.title,
+                canvas: config.canvas_selector,
+                fit_canvas_to_parent: true,
+                prevent_default_event_handling: false,
+                ..default()
+            }),
             ..default()
-        }),
-        ..default()
-    }));
+        }))
+        .add_systems(Startup, setup_scene)
+        .add_systems(
+            Update,
+            (
+                handle_ui_commands,
+                handle_direct_hotkeys,
+                update_camera_rig,
+                step_simulation_and_interpolate,
+                publish_hud_telemetry,
+            )
+                .chain(),
+        );
     app
+}
+
+fn setup_scene(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    sim_runner: Res<SimRunner>,
+) {
+    // Ground plane (matches Rapier3D 100 x 100 static ground top at y = 0.0)
+    commands.spawn((
+        Mesh3d(meshes.add(Plane3d::default().mesh().size(100.0, 100.0))),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(0.09, 0.13, 0.19),
+            perceptual_roughness: 0.85,
+            metallic: 0.1,
+            ..default()
+        })),
+        Transform::from_xyz(0.0, 0.0, 0.0),
+    ));
+
+    // Directional key light
+    commands.spawn((
+        DirectionalLight {
+            illuminance: 14_000.0,
+            shadow_maps_enabled: true,
+            ..default()
+        },
+        Transform::from_xyz(18.0, 32.0, 18.0).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
+
+    // Orbit RTS-like camera
+    let rig = CameraRig {
+        yaw: 0.65,
+        pitch: 0.58,
+        distance: 28.0,
+        target: Vec3::new(0.0, 3.0, 0.0),
+    };
+    let cam_transform = rig.compute_transform();
+    commands.spawn((Camera3d::default(), cam_transform, rig));
+
+    // Shared mesh + small color palette for the 300 physical cubes
+    let cube_size = CUBE_HALF_EXTENT * 2.0;
+    let cube_mesh = meshes.add(Cuboid::new(cube_size, cube_size, cube_size));
+    let palette = [
+        Color::srgb(0.24, 0.58, 0.96),
+        Color::srgb(0.20, 0.78, 0.82),
+        Color::srgb(0.36, 0.82, 0.55),
+        Color::srgb(0.95, 0.72, 0.25),
+        Color::srgb(0.94, 0.45, 0.34),
+        Color::srgb(0.68, 0.48, 0.96),
+    ];
+    let cube_materials: Vec<Handle<StandardMaterial>> = palette
+        .into_iter()
+        .map(|color| {
+            materials.add(StandardMaterial {
+                base_color: color,
+                perceptual_roughness: 0.45,
+                metallic: 0.15,
+                ..default()
+            })
+        })
+        .collect();
+
+    spawn_cube_visuals(&mut commands, &cube_mesh, &cube_materials, &sim_runner.curr_transforms);
+
+    commands.insert_resource(CubeAssets {
+        mesh: cube_mesh,
+        materials: cube_materials,
+    });
+}
+
+fn spawn_cube_visuals(
+    commands: &mut Commands,
+    mesh: &Handle<Mesh>,
+    materials: &[Handle<StandardMaterial>],
+    transforms: &[BodyTransform],
+) {
+    for (idx, body) in transforms.iter().enumerate() {
+        let mat = materials[idx % materials.len()].clone();
+        commands.spawn((
+            Mesh3d(mesh.clone()),
+            MeshMaterial3d(mat),
+            Transform {
+                translation: Vec3::from_array(body.translation),
+                rotation: Quat::from_xyzw(
+                    body.rotation[0],
+                    body.rotation[1],
+                    body.rotation[2],
+                    body.rotation[3],
+                ),
+                scale: Vec3::ONE,
+            },
+            CubeVisual { index: idx },
+        ));
+    }
+}
+
+fn handle_ui_commands(
+    mut commands: Commands,
+    bridge: Res<BridgeHandle>,
+    mut sim_runner: ResMut<SimRunner>,
+    cube_assets: Res<CubeAssets>,
+    existing_cubes: Query<Entity, With<CubeVisual>>,
+) {
+    for cmd in bridge.drain_commands() {
+        match cmd {
+            UiCommand::SetPaused { paused } => {
+                sim_runner.paused = paused;
+                sim_runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
+            }
+            UiCommand::RespawnCubes { seed, count } => {
+                let clamped_count = count.clamp(1, 2000);
+                for entity in &existing_cubes {
+                    commands.entity(entity).despawn();
+                }
+                sim_runner.respawn(seed, clamped_count);
+                spawn_cube_visuals(
+                    &mut commands,
+                    &cube_assets.mesh,
+                    &cube_assets.materials,
+                    &sim_runner.curr_transforms,
+                );
+            }
+            UiCommand::SetUiCapturesInput { captured } => {
+                sim_runner.ui_captures_input = captured;
+                sim_runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
+            }
+            UiCommand::SetTickRate { tick_rate_hz } => {
+                sim_runner.sim.set_tick_rate(tick_rate_hz);
+                sim_runner.accumulator = 0.0;
+                sim_runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
+            }
+        }
+    }
+}
+
+fn handle_direct_hotkeys(
+    mut commands: Commands,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut sim_runner: ResMut<SimRunner>,
+    cube_assets: Res<CubeAssets>,
+    existing_cubes: Query<Entity, With<CubeVisual>>,
+) {
+    // Respect UI input capture (Task 0.2.4): typing Space or R inside React input must NOT affect Bevy.
+    if sim_runner.ui_captures_input {
+        return;
+    }
+
+    if keys.just_pressed(KeyCode::Space) {
+        sim_runner.paused = !sim_runner.paused;
+        sim_runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
+    }
+
+    if keys.just_pressed(KeyCode::KeyR) {
+        let next_seed = sim_runner.sim.seed.wrapping_add(1);
+        let count = sim_runner.sim.body_count() as u32;
+        for entity in &existing_cubes {
+            commands.entity(entity).despawn();
+        }
+        sim_runner.respawn(next_seed, count.max(1));
+        spawn_cube_visuals(
+            &mut commands,
+            &cube_assets.mesh,
+            &cube_assets.materials,
+            &sim_runner.curr_transforms,
+        );
+    }
+}
+
+fn update_camera_rig(
+    time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    mut mouse_motion: MessageReader<MouseMotion>,
+    mut mouse_wheel: MessageReader<MouseWheel>,
+    sim_runner: Res<SimRunner>,
+    mut query: Query<(&mut CameraRig, &mut Transform)>,
+) {
+    // Drain mouse messages even while UI captures input so no buffered jump occurs on mouse leave.
+    let mut drag_delta = Vec2::ZERO;
+    for ev in mouse_motion.read() {
+        drag_delta += ev.delta;
+    }
+    let mut scroll_y = 0.0_f32;
+    for ev in mouse_wheel.read() {
+        let step = match ev.unit {
+            MouseScrollUnit::Line => ev.y * 1.6,
+            MouseScrollUnit::Pixel => ev.y * 0.025,
+        };
+        scroll_y += step;
+    }
+
+    if sim_runner.ui_captures_input {
+        return;
+    }
+
+    let Ok((mut rig, mut transform)) = query.single_mut() else {
+        return;
+    };
+
+    let dt = time.delta_secs();
+    let mut yaw_input = 0.0_f32;
+    let mut pitch_input = 0.0_f32;
+
+    if keys.pressed(KeyCode::KeyA) || keys.pressed(KeyCode::ArrowLeft) {
+        yaw_input -= 1.0;
+    }
+    if keys.pressed(KeyCode::KeyD) || keys.pressed(KeyCode::ArrowRight) {
+        yaw_input += 1.0;
+    }
+    if keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::ArrowUp) {
+        pitch_input += 1.0;
+    }
+    if keys.pressed(KeyCode::KeyS) || keys.pressed(KeyCode::ArrowDown) {
+        pitch_input -= 1.0;
+    }
+
+    rig.yaw += yaw_input * 1.4 * dt;
+    rig.pitch = (rig.pitch + pitch_input * 1.1 * dt).clamp(0.15, 1.42);
+
+    if mouse_buttons.pressed(MouseButton::Left) || mouse_buttons.pressed(MouseButton::Right) {
+        rig.yaw -= drag_delta.x * 0.006;
+        rig.pitch = (rig.pitch + drag_delta.y * 0.006).clamp(0.15, 1.42);
+    }
+
+    if scroll_y.abs() > f32::EPSILON {
+        rig.distance = (rig.distance - scroll_y).clamp(6.0, 90.0);
+    }
+
+    *transform = rig.compute_transform();
+}
+
+fn step_simulation_and_interpolate(
+    time: Res<Time>,
+    mut sim_runner: ResMut<SimRunner>,
+    mut cubes: Query<(&CubeVisual, &mut Transform)>,
+) {
+    let runner = &mut *sim_runner;
+    let raw_dt = time.delta_secs();
+    if raw_dt > 0.0001 {
+        let inst_fps = 1.0 / raw_dt;
+        runner.fps_ema = runner.fps_ema * 0.9 + inst_fps * 0.1;
+    }
+
+    let fixed_dt = runner.sim.dt;
+    if !runner.paused {
+        runner.accumulator += raw_dt.min(MAX_FRAME_DT_SECS);
+        while runner.accumulator >= fixed_dt {
+            runner.prev_transforms.clone_from(&runner.curr_transforms);
+
+            let t0 = Instant::now();
+            runner.sim.step();
+            runner.last_sim_tick_ms = t0.elapsed().as_secs_f32() * 1000.0;
+
+            runner.sim.snapshot_transforms(&mut runner.curr_transforms);
+            runner.accumulator -= fixed_dt;
+        }
+    }
+
+    let alpha = if runner.paused {
+        1.0
+    } else {
+        (runner.accumulator / fixed_dt).clamp(0.0, 1.0)
+    };
+
+    for (cube, mut transform) in &mut cubes {
+        let idx = cube.index;
+        if let (Some(prev), Some(curr)) = (
+            runner.prev_transforms.get(idx),
+            runner.curr_transforms.get(idx),
+        ) {
+            let p0 = Vec3::from_array(prev.translation);
+            let p1 = Vec3::from_array(curr.translation);
+            let r0 = Quat::from_xyzw(
+                prev.rotation[0],
+                prev.rotation[1],
+                prev.rotation[2],
+                prev.rotation[3],
+            );
+            let r1 = Quat::from_xyzw(
+                curr.rotation[0],
+                curr.rotation[1],
+                curr.rotation[2],
+                curr.rotation[3],
+            );
+
+            transform.translation = p0.lerp(p1, alpha);
+            transform.rotation = r0.slerp(r1, alpha);
+        }
+    }
+}
+
+fn publish_hud_telemetry(
+    time: Res<Time>,
+    bridge: Res<BridgeHandle>,
+    mut sim_runner: ResMut<SimRunner>,
+    camera_query: Query<&CameraRig>,
+) {
+    sim_runner.telemetry_timer += time.delta_secs();
+    if sim_runner.telemetry_timer < TELEMETRY_INTERVAL_SECS {
+        return;
+    }
+    sim_runner.telemetry_timer = 0.0;
+
+    let (camera_distance, camera_yaw_deg) = camera_query
+        .single()
+        .map(|rig| (rig.distance, rig.yaw.to_degrees().rem_euclid(360.0)))
+        .unwrap_or((0.0, 0.0));
+
+    let snapshot = HudSnapshot {
+        tick: sim_runner.sim.tick,
+        tick_rate_hz: sim_runner.sim.tick_rate_hz,
+        fps: sim_runner.fps_ema,
+        sim_tick_ms: sim_runner.last_sim_tick_ms,
+        body_count: sim_runner.sim.body_count(),
+        paused: sim_runner.paused,
+        ui_captures_input: sim_runner.ui_captures_input,
+        camera_distance,
+        camera_yaw_deg,
+        seed: sim_runner.sim.seed,
+        state_hash: sim_runner.sim.state_hash_hex(),
+    };
+
+    bridge.publish_snapshot(snapshot);
 }
