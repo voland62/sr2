@@ -5,8 +5,12 @@ use bevy::input::mouse::{MouseMotion, MouseScrollUnit, MouseWheel};
 use bevy::platform::time::Instant;
 use bevy::prelude::*;
 use bevy::render::RenderPlugin;
-use bevy::render::settings::{Backends, RenderCreation, WgpuSettings};
-use sr2_protocol::{HudSnapshot, PlatformConfig, RenderBackend, SmokeStatus, UiCommand};
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::render::settings::Backends;
+use bevy::render::settings::{RenderCreation, WgpuSettings};
+#[cfg(not(target_arch = "wasm32"))]
+use sr2_protocol::RenderBackend;
+use sr2_protocol::{HudSnapshot, PlatformConfig, SmokeStatus, UiCommand};
 pub use sr2_simulation::{DEFAULT_CUBE_COUNT, DEFAULT_SEED, DEFAULT_TICK_RATE_HZ};
 use sr2_simulation::{BodyTransform, CUBE_HALF_EXTENT, SimWorld};
 
@@ -160,23 +164,96 @@ struct WindowTitleMeta {
     timer: f32,
 }
 
+/// Native OpenGL/GLES initializer for Bevy 0.20 + wgpu 30.
+///
+/// Bevy 0.20.1's `RenderCreation::Automatic` passes `display: None` into `wgpu::InstanceDescriptor`,
+/// which causes `wgpu-hal::gles` on Linux Wayland/X11 to fall back to `EGL_MESA_platform_surfaceless`
+/// (`present_modes: []`). This plugin runs right after `WinitPlugin`, reads `DisplayHandleWrapper`
+/// from the winit `EventLoop`, and constructs `RenderCreation::manual(...)` with the real display handle.
+#[cfg(not(target_arch = "wasm32"))]
+struct GlManualRenderPlugin;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Plugin for GlManualRenderPlugin {
+    fn build(&self, app: &mut App) {
+        use bevy::render::renderer::{
+            RenderAdapter, RenderAdapterInfo, RenderDevice, RenderInstance, RenderQueue,
+        };
+        use bevy::winit::DisplayHandleWrapper;
+
+        let display_handle = app
+            .world()
+            .get_resource::<DisplayHandleWrapper>()
+            .map(|wrapper| wrapper.0.clone())
+            .expect("WinitPlugin must run before GlManualRenderPlugin to provide DisplayHandleWrapper");
+
+        let mut instance_descriptor =
+            wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display_handle));
+        instance_descriptor.backends = Backends::GL;
+
+        let instance = wgpu::Instance::new(instance_descriptor);
+
+        let (adapter, device, queue) = bevy::tasks::block_on(async {
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                    apply_limit_buckets: false,
+                })
+                .await
+                .expect("Failed to find an OpenGL/GLES GPU adapter");
+
+            let adapter_info = adapter.get_info();
+            info!("Initialized native GL adapter: {:?}", adapter_info);
+
+            let mut features = adapter.features();
+            if adapter_info.device_type == wgpu::DeviceType::DiscreteGpu {
+                features.remove(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
+            }
+            let mut limits = adapter.limits();
+            // Cap storage textures to 4 on GL/GLES so Bevy's SSAO compute pipeline (which hits a
+            // naga GLSL `textureGatherOffset(sampler2DShadow, ...)` bug on OpenGL 4.3) cleanly skips.
+            limits.max_storage_textures_per_shader_stage =
+                limits.max_storage_textures_per_shader_stage.min(4);
+
+            let (device, queue) = adapter
+                .request_device(&wgpu::DeviceDescriptor {
+                    label: Some("sr2-gl-device"),
+                    required_features: features,
+                    required_limits: limits,
+                    // SAFETY: mirrors bevy_render::renderer::initialize_renderer
+                    experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
+                    memory_hints: wgpu::MemoryHints::default(),
+                    trace: wgpu::Trace::Off,
+                })
+                .await
+                .expect("Failed to create OpenGL/GLES wgpu device");
+
+            (adapter, device, queue)
+        });
+
+        let adapter_info = adapter.get_info();
+        let render_creation = RenderCreation::manual(
+            RenderDevice::from(device),
+            RenderQueue::new(queue),
+            RenderAdapterInfo::new(adapter_info),
+            RenderAdapter::new(adapter),
+            RenderInstance::new(instance),
+        );
+
+        app.add_plugins(RenderPlugin {
+            render_creation,
+            ..default()
+        });
+    }
+}
+
 /// Builds the shared Bevy `App` configured for the active target platform (Web WASM / Linux / Android).
 pub fn build_app(config: PlatformConfig, bridge: BridgeHandle) -> App {
     let is_native = config.canvas_selector.is_none();
     let backend_label = config.render_backend.short_label();
     let base_title = config.title.clone();
-
-    let wgpu_settings = match config.render_backend {
-        RenderBackend::Auto => WgpuSettings::default(),
-        RenderBackend::Vulkan => WgpuSettings {
-            backends: Some(Backends::VULKAN),
-            ..default()
-        },
-        RenderBackend::Gl => WgpuSettings {
-            backends: Some(Backends::GL),
-            ..default()
-        },
-    };
 
     let mut app = App::new();
     app.insert_resource(ClearColor(Color::srgb(0.043, 0.063, 0.098)))
@@ -192,37 +269,79 @@ pub fn build_app(config: PlatformConfig, bridge: BridgeHandle) -> App {
             backend_label,
             update_window_title: is_native,
             timer: 0.0,
-        })
-        .add_plugins(
+        });
+
+    let window_plugin = WindowPlugin {
+        primary_window: Some(Window {
+            title: config.title,
+            canvas: config.canvas_selector,
+            fit_canvas_to_parent: true,
+            prevent_default_event_handling: false,
+            ..default()
+        }),
+        ..default()
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if config.render_backend == RenderBackend::Gl {
+        use bevy::log::LogPlugin;
+        use bevy::winit::WinitPlugin;
+
+        app.add_plugins(
             DefaultPlugins
-                .set(WindowPlugin {
-                    primary_window: Some(Window {
-                        title: config.title,
-                        canvas: config.canvas_selector,
-                        fit_canvas_to_parent: true,
-                        prevent_default_event_handling: false,
-                        ..default()
-                    }),
+                .set(window_plugin)
+                .set(LogPlugin {
+                    // Suppress per-frame wgpu-hal GLES CubeArray heuristic spam on PBR dummy shadow maps
+                    filter: "wgpu_hal::gles=off,wgpu=error,naga=warn".to_string(),
                     ..default()
                 })
+                .disable::<RenderPlugin>()
+                .add_after::<WinitPlugin>(GlManualRenderPlugin),
+        );
+    } else {
+        let wgpu_settings = match config.render_backend {
+            RenderBackend::Auto => WgpuSettings::default(),
+            RenderBackend::Vulkan => WgpuSettings {
+                backends: Some(Backends::VULKAN),
+                ..default()
+            },
+            RenderBackend::Gl => unreachable!(),
+        };
+        app.add_plugins(
+            DefaultPlugins
+                .set(window_plugin)
                 .set(RenderPlugin {
                     render_creation: RenderCreation::Automatic(Box::new(wgpu_settings)),
                     ..default()
                 }),
-        )
-        .add_systems(Startup, setup_scene)
-        .add_systems(
-            Update,
-            (
-                handle_ui_commands,
-                handle_direct_hotkeys,
-                update_camera_rig,
-                step_simulation_and_interpolate,
-                publish_hud_telemetry,
-                update_native_window_title,
-            )
-                .chain(),
         );
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let wgpu_settings = WgpuSettings::default();
+        app.add_plugins(
+            DefaultPlugins
+                .set(window_plugin)
+                .set(RenderPlugin {
+                    render_creation: RenderCreation::Automatic(Box::new(wgpu_settings)),
+                    ..default()
+                }),
+        );
+    }
+
+    app.add_systems(Startup, setup_scene).add_systems(
+        Update,
+        (
+            handle_ui_commands,
+            handle_direct_hotkeys,
+            update_camera_rig,
+            step_simulation_and_interpolate,
+            publish_hud_telemetry,
+            update_native_window_title,
+        )
+            .chain(),
+    );
     app
 }
 

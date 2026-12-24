@@ -5307,6 +5307,7 @@ dependencies = [
  "bevy",
  "sr2-protocol",
  "sr2-simulation",
+ "wgpu",
 ]
 
 [[package]]
