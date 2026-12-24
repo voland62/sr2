@@ -7,7 +7,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 /// Fixed simulation tick rate (Hz) used for deterministic physics stepping.
-pub const DEFAULT_TICK_RATE_HZ: u32 = 60;
+pub const DEFAULT_TICK_RATE_HZ: u32 = 15;
 /// Default RNG seed for Phase 0 falling cubes scene.
 pub const DEFAULT_SEED: u64 = 0x5EED_0001;
 /// Default number of dynamic physical cubes for Phase 0.2/0.3 benchmark.

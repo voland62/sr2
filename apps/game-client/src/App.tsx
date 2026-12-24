@@ -151,7 +151,7 @@ function bootEngineOnce(): Promise<void> {
       window.__SR2_DEBUG__ = {
         runSmokeCheck: (ticks = 1000, cubeCount = 300) =>
           JSON.parse(run_smoke_check(ticks, cubeCount)),
-        runDeterminismBench: (ticks = 1000, cubeCount = 300, tickRateHz = 60) =>
+        runDeterminismBench: (ticks = 1000, cubeCount = 300, tickRateHz = 15) =>
           JSON.parse(run_determinism_bench(ticks, cubeCount, tickRateHz)),
         sendCommand: dispatchCommand,
         getSnapshot: () => useHudStore.getState().snapshot,
@@ -160,7 +160,7 @@ function bootEngineOnce(): Promise<void> {
       if (isBenchMode) {
         const ticks = Number.parseInt(params.get("ticks") ?? "1000", 10) || 1000;
         const cubes = Number.parseInt(params.get("cubes") ?? "300", 10) || 300;
-        const hz = Number.parseInt(params.get("hz") ?? "60", 10) || 60;
+        const hz = Number.parseInt(params.get("hz") ?? "15", 10) || 15;
         const raw = run_determinism_bench(ticks, cubes, hz);
         const resultEl = document.getElementById("bench-result");
         if (resultEl) {
@@ -419,17 +419,17 @@ export function App() {
           <div className="controls-row">
             <button
               type="button"
-              className={snapshot.tick_rate_hz === 60 ? "btn active" : "btn"}
-              onClick={() => handleTickRate(60)}
-            >
-              60 Hz
-            </button>
-            <button
-              type="button"
               className={snapshot.tick_rate_hz === 15 ? "btn active" : "btn"}
               onClick={() => handleTickRate(15)}
             >
               15 Hz
+            </button>
+            <button
+              type="button"
+              className={snapshot.tick_rate_hz === 60 ? "btn active" : "btn"}
+              onClick={() => handleTickRate(60)}
+            >
+              60 Hz
             </button>
           </div>
 

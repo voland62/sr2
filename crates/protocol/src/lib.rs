@@ -52,7 +52,7 @@ impl Default for PlatformConfig {
             canvas_selector: None,
             render_backend: RenderBackend::Auto,
             cube_count: 300,
-            tick_rate_hz: 60,
+            tick_rate_hz: 15,
             enable_physics: true,
             enable_shadows: true,
             enable_msaa: true,
@@ -93,7 +93,7 @@ impl Default for HudSnapshot {
     fn default() -> Self {
         Self {
             tick: 0,
-            tick_rate_hz: 60,
+            tick_rate_hz: 15,
             fps: 0.0,
             sim_tick_ms: 0.0,
             body_count: 0,

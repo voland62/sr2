@@ -31,7 +31,7 @@ interface HudState {
 
 const initialSnapshot: HudSnapshot = {
   tick: 0,
-  tick_rate_hz: 60,
+  tick_rate_hz: 15,
   fps: 0,
   sim_tick_ms: 0,
   body_count: 300,
