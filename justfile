@@ -5,11 +5,29 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 default:
     @just --list
 
-# --- Simulation (pure Rust, headless) ---
+# --- Testing Pyramid (see docs/PROJECT_MANIFEST.md §5) ---
 
-# Run headless deterministic simulation tests
-test:
+# Level 1: Fast Rust unit tests (optional: crate name and/or test filter)
+test-rust pkg="" filter="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ -n "{{pkg}}" ]]; then
+        cargo test -p "{{pkg}}" {{ if filter != "" { filter } else { "" } }}
+    else
+        cargo test -p sr2-protocol -p sr2-simulation {{ if filter != "" { filter } else { "" } }}
+    fi
+
+# Level 2: Cross-target determinism & pure-WASM simulation compilation check
+test-determinism ticks="120":
     cargo test -p sr2-simulation
+    cargo check -p sr2-simulation --target wasm32-unknown-unknown
+    cargo run -p sr2-app-desktop -- --smoke-check --ticks {{ticks}}
+
+# Fast everyday test suite
+test: test-rust
+
+# Full test suite across all active levels
+test-all: test-rust test-determinism
 
 # --- Native Linux Target ---
 
@@ -56,5 +74,5 @@ build-web: wasm-release web-build
 
 # --- Combined Checks ---
 
-# Run fast checks across simulation, native Linux, and Web TS
+# Mandatory pre-commit check across simulation, protocol, native Linux, and Web TS
 check: test desktop-check web-typecheck

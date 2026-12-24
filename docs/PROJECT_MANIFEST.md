@@ -194,3 +194,22 @@
 3. **UI-Agnostic & Thin Bridge:** Весь обмен с UI идёт строго через `crates/protocol` (`UiCommand` / `HudSnapshot` на 5–10 Гц). Никаких покадровых пересылок трансформов через границу WASM ↔ JS.
 4. **Crypto Isolation:** Все операции с блокчейном изолированы за `ChainAdapter`. В Фазе 0 проверяется только связка сборки/кошелька на простом счётчике (+1) в Web. До завершения Фаз 1–5 крипто-логика не мешает итерациям по геймплею и нативным сборкам.
 5. **Atomic Commits:** Каждая выполненная задача/подзадача фиксируется отдельным коммитом в формате Conventional Commits (`feat(sim): ...`, `bench(phase0): ...`, `chore(nix): ...`).
+
+---
+
+## 5. Testing Policy
+
+Тестирование строится по прагматичной 4-уровневой пирамиде с запуском по уровням через [justfile](../justfile) (без дробления `justfile` на десятки рецептов под каждую подсистему — точечный запуск делается через опциональный фильтр `[pkg] [filter]`):
+
+| Уровень | Команда | Инструмент | Что проверяет | Когда запускается |
+| :--- | :--- | :--- | :--- | :--- |
+| **1. Rust Unit (Core)** | `just test-rust [pkg] [filter]` | `cargo test` | Чистые крейты (`sr2-simulation`, `sr2-protocol`, позже `ai-core`, `networking`): детерминизм, физика, экономика, JSON-контракты, Lockstep. | **Обязательно перед каждым коммитом** (входит в `just check`, выполняется `< 1–2 с`). |
+| **2. Cross-Target Determinism** | `just test-determinism` | `cargo test` + `sr2-app-desktop --smoke-check` | Инвариант кросс-платформенного детерминизма: headless `simulation` + сборка `simulation` под `wasm32` (без `web-sys`) + сверка SHA-256 с эталоном. | Перед коммитами, затрагивающими `simulation` / `protocol` / `rapier3d`. |
+| **3. Frontend Unit** *(с Фазы 3)* | `just test-ui` | `Vitest` | Чистая TS-логика (Zustand store, валидация чертежей конструктора, парсеры). Без избыточных тестов ради вёрстки/CSS. | При наличии нетривиальной логики в `apps/game-client` (начиная с Фазы 3). |
+| **4. Browser E2E** *(с Фазы 0.2–0.3)* | `just test-e2e` | `Playwright` (Chromium + Firefox) | Загрузка WASM без ошибок консоли, изоляция ввода React ↔ Bevy (Task 0.2.4), авто-сверка SHA-256 **Chromium ↔ Firefox ↔ Native Linux** (Task 0.3.2). | На чекпоинтах фаз и при изменениях моста WASM ↔ JS / рендера. |
+
+**Обязательные правила:**
+1. Каждая новая механика или контракт в `crates/simulation` и `crates/protocol` сопровождается минимум одним headless unit-тестом.
+2. Перед каждым коммитом обязан проходить `just check` (`test` + `desktop-check` + `web-typecheck`).
+3. Полный прогон всех уровней (включая E2E после подключения Playwright) выполняется командой `just test-all`.
+
