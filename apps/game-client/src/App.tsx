@@ -183,31 +183,35 @@ export function App() {
     ? Math.min(100, Math.round((progress.loadedBytes / progress.totalBytes!) * 100))
     : null;
   const isLoading = !error && !status;
+  const isHudVisible = Boolean(error || status);
 
   return (
     <div className="viewport">
       <canvas id="game-canvas" />
 
-      {isLoading && (
-        <div className="loading-backdrop" role="status" aria-live="polite">
-          <div className="loading-card">
-            <div className="loading-header">
-              <span className="loading-title">SR2 Loading...</span>
-              {percent !== null && <span className="loading-percent">{percent}%</span>}
-            </div>
-            <div className="progress-track">
-              <div
-                className={percent === null ? "progress-fill indeterminate" : "progress-fill"}
-                style={percent !== null ? { width: `${percent}%` } : undefined}
-              />
-            </div>
-            <div className="loading-detail">{progress.detail}</div>
+      <div
+        className={isLoading ? "loading-backdrop" : "loading-backdrop hidden"}
+        role="status"
+        aria-live="polite"
+        aria-hidden={!isLoading}
+      >
+        <div className="loading-card">
+          <div className="loading-header">
+            <span className="loading-title">SR2 Loading...</span>
+            {percent !== null && <span className="loading-percent">{percent}%</span>}
           </div>
+          <div className="progress-track">
+            <div
+              className={percent === null ? "progress-fill indeterminate" : "progress-fill"}
+              style={percent !== null ? { width: `${percent}%` } : undefined}
+            />
+          </div>
+          <div className="loading-detail">{progress.detail}</div>
         </div>
-      )}
+      </div>
 
       <div className="hud-overlay">
-        <div className="hud-panel">
+        <div className={isHudVisible ? "hud-panel visible" : "hud-panel"}>
           <h1>SR2 Clone — Phase 0.1 WASM Bridge Smoke Test</h1>
           {error && <pre className="hud-error">Error: {error}</pre>}
           {status && <pre>{JSON.stringify(status, null, 2)}</pre>}
