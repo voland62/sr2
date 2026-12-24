@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex};
 use bevy::input::mouse::{MouseMotion, MouseScrollUnit, MouseWheel};
 use bevy::platform::time::Instant;
 use bevy::prelude::*;
-use sr2_protocol::{HudSnapshot, PlatformConfig, SmokeStatus, UiCommand};
+use bevy::render::RenderPlugin;
+use bevy::render::settings::{Backends, RenderCreation, WgpuSettings};
+use sr2_protocol::{HudSnapshot, PlatformConfig, RenderBackend, SmokeStatus, UiCommand};
 pub use sr2_simulation::{DEFAULT_CUBE_COUNT, DEFAULT_SEED, DEFAULT_TICK_RATE_HZ};
 use sr2_simulation::{BodyTransform, CUBE_HALF_EXTENT, SimWorld};
 
@@ -150,8 +152,32 @@ impl CameraRig {
     }
 }
 
+#[derive(Resource)]
+struct WindowTitleMeta {
+    base_title: String,
+    backend_label: &'static str,
+    update_window_title: bool,
+    timer: f32,
+}
+
 /// Builds the shared Bevy `App` configured for the active target platform (Web WASM / Linux / Android).
 pub fn build_app(config: PlatformConfig, bridge: BridgeHandle) -> App {
+    let is_native = config.canvas_selector.is_none();
+    let backend_label = config.render_backend.short_label();
+    let base_title = config.title.clone();
+
+    let wgpu_settings = match config.render_backend {
+        RenderBackend::Auto => WgpuSettings::default(),
+        RenderBackend::Vulkan => WgpuSettings {
+            backends: Some(Backends::VULKAN),
+            ..default()
+        },
+        RenderBackend::Gl => WgpuSettings {
+            backends: Some(Backends::GL),
+            ..default()
+        },
+    };
+
     let mut app = App::new();
     app.insert_resource(ClearColor(Color::srgb(0.043, 0.063, 0.098)))
         .insert_resource(GlobalAmbientLight {
@@ -161,16 +187,29 @@ pub fn build_app(config: PlatformConfig, bridge: BridgeHandle) -> App {
         })
         .insert_resource(bridge)
         .insert_resource(SimRunner::new())
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window {
-                title: config.title,
-                canvas: config.canvas_selector,
-                fit_canvas_to_parent: true,
-                prevent_default_event_handling: false,
-                ..default()
-            }),
-            ..default()
-        }))
+        .insert_resource(WindowTitleMeta {
+            base_title,
+            backend_label,
+            update_window_title: is_native,
+            timer: 0.0,
+        })
+        .add_plugins(
+            DefaultPlugins
+                .set(WindowPlugin {
+                    primary_window: Some(Window {
+                        title: config.title,
+                        canvas: config.canvas_selector,
+                        fit_canvas_to_parent: true,
+                        prevent_default_event_handling: false,
+                        ..default()
+                    }),
+                    ..default()
+                })
+                .set(RenderPlugin {
+                    render_creation: RenderCreation::Automatic(Box::new(wgpu_settings)),
+                    ..default()
+                }),
+        )
         .add_systems(Startup, setup_scene)
         .add_systems(
             Update,
@@ -180,6 +219,7 @@ pub fn build_app(config: PlatformConfig, bridge: BridgeHandle) -> App {
                 update_camera_rig,
                 step_simulation_and_interpolate,
                 publish_hud_telemetry,
+                update_native_window_title,
             )
                 .chain(),
         );
@@ -508,4 +548,34 @@ fn publish_hud_telemetry(
     };
 
     bridge.publish_snapshot(snapshot);
+}
+
+fn update_native_window_title(
+    time: Res<Time>,
+    sim_runner: Res<SimRunner>,
+    mut meta: ResMut<WindowTitleMeta>,
+    mut windows: Query<&mut Window>,
+) {
+    if !meta.update_window_title {
+        return;
+    }
+
+    meta.timer += time.delta_secs();
+    if meta.timer < 0.5 {
+        return;
+    }
+    meta.timer = 0.0;
+
+    if let Ok(mut window) = windows.single_mut() {
+        let state = if sim_runner.paused { "PAUSED" } else { "RUN" };
+        window.title = format!(
+            "{} [{} | {:.1} FPS | {:.2} ms | {} bodies | {}] — Space: Pause | R: Respawn | WASD/Wheel",
+            meta.base_title,
+            meta.backend_label,
+            sim_runner.fps_ema,
+            sim_runner.last_sim_tick_ms,
+            sim_runner.sim.body_count(),
+            state,
+        );
+    }
 }

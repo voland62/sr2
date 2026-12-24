@@ -1,11 +1,32 @@
 use serde::{Deserialize, Serialize};
 
+/// Requested graphics backend for the Bevy renderer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RenderBackend {
+    #[default]
+    Auto,
+    Vulkan,
+    Gl,
+}
+
+impl RenderBackend {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Auto => "AUTO",
+            Self::Vulkan => "VK",
+            Self::Gl => "GL",
+        }
+    }
+}
+
 /// Platform-agnostic configuration passed into `sr2_client_bevy::build_app`.
 #[derive(Debug, Clone)]
 pub struct PlatformConfig {
     pub title: String,
     /// Optional HTML canvas selector (used on Web WASM, `None` on Desktop/Android).
     pub canvas_selector: Option<String>,
+    /// Graphics backend preference (Vulkan / OpenGL-GLES / Auto).
+    pub render_backend: RenderBackend,
 }
 
 impl Default for PlatformConfig {
@@ -13,6 +34,7 @@ impl Default for PlatformConfig {
         Self {
             title: "SR2 Clone".to_string(),
             canvas_selector: None,
+            render_backend: RenderBackend::Auto,
         }
     }
 }

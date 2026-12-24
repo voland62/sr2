@@ -2,7 +2,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sr2_client_bevy::{BridgeHandle, DEFAULT_CUBE_COUNT};
-use sr2_protocol::{PlatformConfig, UiCommand};
+use sr2_protocol::{PlatformConfig, RenderBackend, UiCommand};
 use wasm_bindgen::prelude::*;
 
 static WEB_BRIDGE: OnceLock<BridgeHandle> = OnceLock::new();
@@ -27,6 +27,7 @@ pub fn start_web_app(canvas_selector: String) {
     let config = PlatformConfig {
         title: "SR2 Clone (Web)".to_string(),
         canvas_selector: Some(canvas_selector),
+        render_backend: RenderBackend::Auto,
     };
     sr2_client_bevy::build_app(config, bridge).run();
 }

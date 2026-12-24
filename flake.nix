@@ -22,6 +22,7 @@
       };
       nativeLibs = with pkgs; [
         vulkan-loader
+        libGL
         libx11
         libxcursor
         libxi

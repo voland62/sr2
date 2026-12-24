@@ -39,9 +39,9 @@ desktop-check:
 desktop-smoke ticks="120":
     cargo run -p sr2-app-desktop -- --smoke-check --ticks {{ticks}}
 
-# Run native Linux graphical Bevy client
-desktop:
-    cargo run -p sr2-app-desktop
+# Run native Linux graphical Bevy client (pass -vk [default] or -gl)
+desktop *args="":
+    cargo run -p sr2-app-desktop -- {{args}}
 
 # --- Web WASM Target ---
 

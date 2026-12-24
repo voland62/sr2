@@ -8,3 +8,5 @@ license.workspace = true
 sr2-client-bevy = { path = "../client-bevy" }
 sr2-protocol = { path = "../protocol" }
 serde_json = { workspace = true }
+# Enable wgpu OpenGL/GLES backend on Desktop Linux (supports `-gl` / `-vk` runtime flag)
+bevy_render = { version = "0.20.1", default-features = false, features = ["gles"] }
