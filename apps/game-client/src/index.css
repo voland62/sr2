@@ -1,0 +1,151 @@
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #0b1018;
+  color: #e6edf3;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.viewport {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+
+#game-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.hud-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.hud-panel {
+  pointer-events: auto;
+  background: rgba(13, 19, 30, 0.85);
+  border: 1px solid rgba(110, 168, 254, 0.35);
+  border-radius: 8px;
+  padding: 14px 16px;
+  max-width: 520px;
+  backdrop-filter: blur(6px);
+}
+
+.hud-panel h1 {
+  font-size: 14px;
+  color: #7cc4fa;
+  margin-bottom: 8px;
+}
+
+.hud-panel pre {
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-all;
+  color: #c9d1d9;
+}
+
+.hud-error {
+  color: #ff7b72;
+}
+
+/* Loading screen overlay */
+.loading-backdrop {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: radial-gradient(circle at 50% 40%, #121c2e 0%, #090d14 75%);
+  z-index: 20;
+  pointer-events: auto;
+}
+
+.loading-card {
+  width: min(420px, calc(100vw - 32px));
+  background: rgba(13, 19, 30, 0.92);
+  border: 1px solid rgba(110, 168, 254, 0.4);
+  border-radius: 10px;
+  padding: 24px 26px;
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.loading-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+}
+
+.loading-title {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #7cc4fa;
+}
+
+.loading-percent {
+  font-size: 13px;
+  color: #9ecbff;
+  font-variant-numeric: tabular-nums;
+}
+
+.progress-track {
+  position: relative;
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(124, 196, 250, 0.14);
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #3b82f6 0%, #38bdf8 100%);
+  box-shadow: 0 0 12px rgba(56, 189, 248, 0.65);
+  transition: width 120ms ease-out;
+}
+
+.progress-fill.indeterminate {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 38%;
+  animation: sr2-indeterminate 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes sr2-indeterminate {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.loading-detail {
+  font-size: 12px;
+  color: #8b949e;
+  font-variant-numeric: tabular-nums;
+}
