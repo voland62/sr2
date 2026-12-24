@@ -39,6 +39,7 @@
         packages = with pkgs; [
           # --- VCS & Build ---
           git
+          just
           gnumake
           pkg-config
           clang

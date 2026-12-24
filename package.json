@@ -3,14 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "wasm:build": "wasm-pack build crates/app-web --target web --dev --out-dir pkg --out-name sr2_app_web",
-    "wasm:build:release": "wasm-pack build crates/app-web --target web --release --out-dir pkg --out-name sr2_app_web",
-    "desktop:check": "cargo check -p sr2-app-desktop",
-    "desktop:smoke": "cargo run -p sr2-app-desktop -- --smoke-check",
-    "desktop:run": "cargo run -p sr2-app-desktop",
-    "test:sim": "cargo test -p sr2-simulation",
     "dev": "pnpm --filter @sr2/game-client dev",
-    "build": "pnpm wasm:build:release && pnpm --filter @sr2/game-client build",
+    "build": "pnpm --filter @sr2/game-client build",
+    "preview": "pnpm --filter @sr2/game-client preview",
     "typecheck": "pnpm --filter @sr2/game-client typecheck"
   }
 }

@@ -24,7 +24,7 @@
 Среда разработки полностью изолирована в корневом [flake.nix](../flake.nix) и автоматически подхватывается терминалом и редакторами через [.envrc](../.envrc) (`use flake`).
 
 В `devShells.default` (Web + Native Linux) входят:
-- **VCS & Build:** `git`, `gnumake`, `pkg-config`, `clang`, `lld`.
+- **VCS & Build:** `git`, `just`, `gnumake`, `pkg-config`, `clang`, `lld`.
 - **Rust / WASM:** стабильный Rust toolchain (`rust-overlay`) с таргетом `wasm32-unknown-unknown`, `rust-analyzer`, `clippy`, `rustfmt`, `wasm-pack`, `wasm-bindgen-cli`, `binaryen` (`wasm-opt`), `brotli`.
 - **Native Bevy deps:** `udev`, `alsa-lib`, `vulkan-loader`, `libx11`/`libxcursor`/`libxi`/`libxrandr`, `libxkbcommon`, `wayland` (с настроенным `LD_LIBRARY_PATH` для локального запуска и тестов на Linux).
 - **Frontend & Midnight SDK:** `nodejs_22`, `pnpm`, `bashInteractive`.
@@ -41,6 +41,7 @@
 / (git root)
 ├── .envrc                     # use flake
 ├── flake.nix                  # Единая среда разработки (default: Web+Linux; позже android)
+├── justfile                   # Единый раннер задач (Rust / Web / Linux / позже Android)
 ├── Cargo.toml                 # Корневой Cargo Workspace
 ├── pnpm-workspace.yaml        # Корневой pnpm Workspace
 ├── docker-compose.yml         # Локальный Midnight Proof Server (для Фазы 0.4 и 6)
