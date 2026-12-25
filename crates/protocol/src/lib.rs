@@ -1,5 +1,42 @@
 use serde::{Deserialize, Serialize};
 
+/// Unique deterministic identifier for a player in a room.
+pub type PlayerId = u64;
+
+/// Default local Matchbox signaling WebSocket URL.
+pub const DEFAULT_SIGNALING_URL: &str = "ws://127.0.0.1:3536";
+/// Default room ID pre-filled in the HUD.
+pub const DEFAULT_ROOM_ID: &str = "arena-1";
+
+/// Distinct RGB colors assigned to player cubes (cycles cleanly if > 8 players connect).
+pub const PLAYER_COLOR_PALETTE: [[f32; 3]; 8] = [
+    [0.18, 0.78, 0.96], // 0: Cyan
+    [0.98, 0.45, 0.18], // 1: Orange
+    [0.25, 0.88, 0.45], // 2: Emerald
+    [0.95, 0.28, 0.56], // 3: Magenta
+    [0.96, 0.82, 0.20], // 4: Amber
+    [0.64, 0.44, 0.98], // 5: Violet
+    [0.95, 0.30, 0.28], // 6: Crimson
+    [0.45, 0.92, 0.86], // 7: Mint
+];
+
+/// Returns an RGB color `[r, g, b]` in `0.0..=1.0` for any `color_index`.
+pub fn player_color_rgb(color_index: u8) -> [f32; 3] {
+    PLAYER_COLOR_PALETTE[(color_index as usize) % PLAYER_COLOR_PALETTE.len()]
+}
+
+/// Deterministic FNV-1a 64-bit hash used to derive stable `room_seed` and `PlayerId` across targets.
+pub fn fnv1a_64(bytes: &[u8]) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+    const PRIME: u64 = 0x100000001b3;
+    let mut hash = OFFSET_BASIS;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
 /// Requested graphics backend for the Bevy renderer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RenderBackend {
@@ -19,6 +56,161 @@ impl RenderBackend {
     }
 }
 
+/// Active 3D scene mode inside `sr2-client-bevy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppSceneMode {
+    /// Phase 1: Walking Cube P2P Arena (default).
+    #[default]
+    Arena,
+    /// Phase 0.2/0.3: 300 falling cubes benchmark.
+    BenchCubes,
+}
+
+/// Camera viewpoint mode in the Walking Cube arena (toggled via Space).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraMode {
+    /// Top-down RTS strategic camera with orbit & zoom.
+    #[default]
+    Strategic,
+    /// First-person camera mounted on the local player's cube (Phase 2 groundwork).
+    FirstPerson,
+}
+
+impl CameraMode {
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Strategic => Self::FirstPerson,
+            Self::FirstPerson => Self::Strategic,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Strategic => "RTS (Strategic)",
+            Self::FirstPerson => "First-Person",
+        }
+    }
+}
+
+/// Connection lifecycle for the WebRTC P2P room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetConnectionState {
+    #[default]
+    Solo,
+    Connecting,
+    Connected,
+    Error,
+}
+
+impl NetConnectionState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Solo => "SOLO",
+            Self::Connecting => "CONNECTING",
+            Self::Connected => "P2P ONLINE",
+            Self::Error => "NET ERROR",
+        }
+    }
+}
+
+/// Deterministic discrete player movement input for a single simulation tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MoveInput {
+    /// Forward/backward axis (`-1`, `0`, `+1`).
+    pub forward: i8,
+    /// Left/right strafe axis (`-1`, `0`, `+1`).
+    pub strafe: i8,
+    /// Yaw turn axis (`-1` right / `+1` left, or `0`).
+    pub turn: i8,
+    /// If `true` (Strategic mode), `forward`/`strafe` are world XZ axes and the cube faces movement.
+    /// If `false` (First-Person mode), `forward`/`strafe` are local to the cube's `yaw`.
+    #[serde(default)]
+    pub world_relative: bool,
+}
+
+impl MoveInput {
+    pub fn clamped(self) -> Self {
+        Self {
+            forward: self.forward.clamp(-1, 1),
+            strafe: self.strafe.clamp(-1, 1),
+            turn: self.turn.clamp(-1, 1),
+            world_relative: self.world_relative,
+        }
+    }
+
+    pub fn is_zero(self) -> bool {
+        self.forward == 0 && self.strafe == 0 && self.turn == 0
+    }
+}
+
+/// Serializable state of a single player cube inside `ArenaSim`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlayerCubeState {
+    pub id: PlayerId,
+    pub color_index: u8,
+    pub position: [f32; 3],
+    pub velocity: [f32; 3],
+    pub yaw: f32,
+    pub input: MoveInput,
+    /// Optional RTS click-to-move destination `[x, z]` (Task 1.4).
+    #[serde(default)]
+    pub move_target: Option<[f32; 2]>,
+}
+
+/// Complete deterministic snapshot of the Walking Cube arena (used for join-in-progress sync).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArenaSnapshot {
+    pub tick: u64,
+    pub tick_rate_hz: u32,
+    pub room_seed: u64,
+    pub arena_half_extent: f32,
+    pub players: Vec<PlayerCubeState>,
+}
+
+/// Compact player summary displayed in the HUD roster.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayerHudInfo {
+    pub id: PlayerId,
+    pub color_index: u8,
+    pub is_local: bool,
+    pub is_host: bool,
+}
+
+/// Messages exchanged over Matchbox WebRTC DataChannels.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum NetMessage {
+    /// Sent immediately upon peer connection to exchange deterministic `PlayerId` and room age.
+    Hello {
+        player_id: PlayerId,
+        tick: u64,
+        has_active_room: bool,
+    },
+    /// Full authoritative room state sent to late joiners (join-in-progress).
+    RoomStateSync { snapshot: ArenaSnapshot },
+    /// Live player movement input + latest deterministic pose hint for drift-free P2P sync.
+    PlayerInput {
+        player_id: PlayerId,
+        tick: u64,
+        input: MoveInput,
+        position: [f32; 3],
+        velocity: [f32; 3],
+        yaw: f32,
+    },
+    /// RTS click-to-move order (Task 1.4).
+    MoveOrder {
+        player_id: PlayerId,
+        target: [f32; 2],
+    },
+    /// Explicit notice when a player disconnects cleanly.
+    PlayerLeft { player_id: PlayerId },
+    /// Periodic SHA-256 state hash comparison.
+    StateHashCheck { tick: u64, state_hash: String },
+}
+
 /// Platform-agnostic configuration passed into `sr2_client_bevy::build_app`.
 #[derive(Debug, Clone)]
 pub struct PlatformConfig {
@@ -27,9 +219,15 @@ pub struct PlatformConfig {
     pub canvas_selector: Option<String>,
     /// Graphics backend preference (Vulkan / OpenGL-GLES / Auto).
     pub render_backend: RenderBackend,
-    /// Number of dynamic cubes spawned in the Phase 0 scene.
+    /// Active scene mode (`Arena` by default, `BenchCubes` for Phase 0.3 benchmarks).
+    pub scene_mode: AppSceneMode,
+    /// Optional room ID to auto-join on startup (`--room <id>` or `?room=<id>`).
+    pub initial_room_id: Option<String>,
+    /// Matchbox WebRTC signaling server WebSocket URL.
+    pub signaling_url: String,
+    /// Number of dynamic cubes spawned in the Phase 0 benchmark scene.
     pub cube_count: u32,
-    /// Fixed simulation tick rate (Hz), e.g. 60 or 15.
+    /// Fixed simulation tick rate (Hz), e.g. 15 or 60.
     pub tick_rate_hz: u32,
     /// Whether Rapier3D physics stepping is active (disable with `--no-physics` to isolate render).
     pub enable_physics: bool,
@@ -51,6 +249,9 @@ impl Default for PlatformConfig {
             title: "SR2 Clone".to_string(),
             canvas_selector: None,
             render_backend: RenderBackend::Auto,
+            scene_mode: AppSceneMode::Arena,
+            initial_room_id: None,
+            signaling_url: DEFAULT_SIGNALING_URL.to_string(),
             cube_count: 300,
             tick_rate_hz: 15,
             enable_physics: true,
@@ -63,7 +264,7 @@ impl Default for PlatformConfig {
     }
 }
 
-/// Commands sent from any UI layer (React in Web, Bevy UI on Native/Android) into the game.
+/// Commands sent from any UI layer (`bevy_ui` or thin Web bridge) into the game.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UiCommand {
@@ -71,6 +272,13 @@ pub enum UiCommand {
     RespawnCubes { seed: u64, count: u32 },
     SetUiCapturesInput { captured: bool },
     SetTickRate { tick_rate_hz: u32 },
+    JoinRoom {
+        room_id: String,
+        signaling_url: String,
+    },
+    LeaveRoom,
+    ToggleCameraMode,
+    SetCameraMode { mode: CameraMode },
 }
 
 /// Compact HUD telemetry snapshot emitted from the game at 5-10 Hz.
@@ -87,6 +295,34 @@ pub struct HudSnapshot {
     pub camera_yaw_deg: f32,
     pub seed: u64,
     pub state_hash: String,
+    #[serde(default)]
+    pub scene_mode: AppSceneMode,
+    #[serde(default)]
+    pub camera_mode: CameraMode,
+    #[serde(default)]
+    pub room_id: String,
+    #[serde(default)]
+    pub signaling_url: String,
+    #[serde(default)]
+    pub net_state: NetConnectionState,
+    #[serde(default)]
+    pub net_error: Option<String>,
+    #[serde(default)]
+    pub local_player_id: Option<PlayerId>,
+    #[serde(default)]
+    pub host_player_id: Option<PlayerId>,
+    #[serde(default)]
+    pub is_host: bool,
+    #[serde(default)]
+    pub peer_count: usize,
+    #[serde(default = "default_true")]
+    pub sync_ok: bool,
+    #[serde(default)]
+    pub players: Vec<PlayerHudInfo>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for HudSnapshot {
@@ -103,6 +339,18 @@ impl Default for HudSnapshot {
             camera_yaw_deg: 37.0,
             seed: 0x5EED_0001,
             state_hash: String::new(),
+            scene_mode: AppSceneMode::Arena,
+            camera_mode: CameraMode::Strategic,
+            room_id: DEFAULT_ROOM_ID.to_string(),
+            signaling_url: DEFAULT_SIGNALING_URL.to_string(),
+            net_state: NetConnectionState::Solo,
+            net_error: None,
+            local_player_id: None,
+            host_player_id: None,
+            is_host: true,
+            peer_count: 0,
+            sync_ok: true,
+            players: Vec::new(),
         }
     }
 }
@@ -171,6 +419,15 @@ mod tests {
             },
             UiCommand::SetUiCapturesInput { captured: true },
             UiCommand::SetTickRate { tick_rate_hz: 15 },
+            UiCommand::JoinRoom {
+                room_id: "arena-1".to_string(),
+                signaling_url: DEFAULT_SIGNALING_URL.to_string(),
+            },
+            UiCommand::LeaveRoom,
+            UiCommand::ToggleCameraMode,
+            UiCommand::SetCameraMode {
+                mode: CameraMode::FirstPerson,
+            },
         ];
 
         for cmd in commands {
@@ -181,27 +438,106 @@ mod tests {
     }
 
     #[test]
+    fn net_message_json_roundtrip() {
+        let snapshot = ArenaSnapshot {
+            tick: 42,
+            tick_rate_hz: 15,
+            room_seed: fnv1a_64(b"arena-1"),
+            arena_half_extent: 24.0,
+            players: vec![PlayerCubeState {
+                id: 1001,
+                color_index: 2,
+                position: [1.5, 0.5, -3.25],
+                velocity: [2.0, 0.0, -1.0],
+                yaw: 0.75,
+                input: MoveInput {
+                    forward: 1,
+                    strafe: -1,
+                    turn: 0,
+                    world_relative: true,
+                },
+                move_target: Some([10.0, -5.0]),
+            }],
+        };
+
+        let messages = [
+            NetMessage::Hello {
+                player_id: 1001,
+                tick: 42,
+                has_active_room: true,
+            },
+            NetMessage::RoomStateSync { snapshot },
+            NetMessage::PlayerInput {
+                player_id: 1001,
+                tick: 43,
+                input: MoveInput {
+                    forward: 1,
+                    strafe: 0,
+                    turn: -1,
+                    world_relative: false,
+                },
+                position: [1.5, 0.5, -3.25],
+                velocity: [0.0, 0.0, 0.0],
+                yaw: 0.5,
+            },
+            NetMessage::MoveOrder {
+                player_id: 1001,
+                target: [4.0, 8.0],
+            },
+            NetMessage::PlayerLeft { player_id: 1001 },
+            NetMessage::StateHashCheck {
+                tick: 45,
+                state_hash: "0123456789abcdef".to_string(),
+            },
+        ];
+
+        for msg in messages {
+            let json = serde_json::to_string(&msg).expect("serialize NetMessage");
+            let decoded: NetMessage = serde_json::from_str(&json).expect("deserialize NetMessage");
+            assert_eq!(decoded, msg);
+        }
+    }
+
+    #[test]
     fn hud_snapshot_json_roundtrip() {
         let snap = HudSnapshot {
             tick: 1000,
-            tick_rate_hz: 60,
+            tick_rate_hz: 15,
             fps: 59.9,
-            sim_tick_ms: 2.35,
-            body_count: 300,
+            sim_tick_ms: 0.45,
+            body_count: 6,
             paused: false,
             ui_captures_input: true,
             camera_distance: 28.5,
             camera_yaw_deg: 45.0,
             seed: 12345,
             state_hash: "deadbeef".to_string(),
+            scene_mode: AppSceneMode::Arena,
+            camera_mode: CameraMode::FirstPerson,
+            room_id: "arena-1".to_string(),
+            signaling_url: DEFAULT_SIGNALING_URL.to_string(),
+            net_state: NetConnectionState::Connected,
+            net_error: None,
+            local_player_id: Some(1001),
+            host_player_id: Some(1001),
+            is_host: true,
+            peer_count: 2,
+            sync_ok: true,
+            players: vec![PlayerHudInfo {
+                id: 1001,
+                color_index: 0,
+                is_local: true,
+                is_host: true,
+            }],
         };
         let json = serde_json::to_string(&snap).expect("serialize HudSnapshot");
         let decoded: HudSnapshot = serde_json::from_str(&json).expect("deserialize HudSnapshot");
         assert_eq!(decoded.tick, 1000);
-        assert_eq!(decoded.body_count, 300);
+        assert_eq!(decoded.body_count, 6);
         assert!(decoded.ui_captures_input);
-        assert_eq!(decoded.seed, 12345);
-        assert_eq!(decoded.state_hash, "deadbeef");
+        assert_eq!(decoded.camera_mode, CameraMode::FirstPerson);
+        assert_eq!(decoded.net_state, NetConnectionState::Connected);
+        assert_eq!(decoded.players.len(), 1);
     }
 
     #[test]
@@ -263,5 +599,13 @@ mod tests {
         let json = serde_json::to_string(&status).expect("serialize SmokeStatus");
         let decoded: SmokeStatus = serde_json::from_str(&json).expect("deserialize SmokeStatus");
         assert_eq!(decoded, status);
+    }
+
+    #[test]
+    fn fnv1a_and_color_palette_are_deterministic() {
+        assert_eq!(fnv1a_64(b"arena-1"), fnv1a_64(b"arena-1"));
+        assert_ne!(fnv1a_64(b"arena-1"), fnv1a_64(b"arena-2"));
+        assert_eq!(player_color_rgb(0), player_color_rgb(8));
+        assert_ne!(player_color_rgb(0), player_color_rgb(1));
     }
 }

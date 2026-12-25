@@ -21,6 +21,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11.3"
 rand_chacha = "0.10.1"
+libm = "0.2.16"
 
 # Speed up Bevy & Rapier dependencies during development
 [profile.dev]

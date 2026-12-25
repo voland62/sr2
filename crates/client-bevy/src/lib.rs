@@ -591,6 +591,10 @@ fn handle_ui_commands(
                 sim_runner.accumulator = 0.0;
                 sim_runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
             }
+            UiCommand::JoinRoom { .. }
+            | UiCommand::LeaveRoom
+            | UiCommand::ToggleCameraMode
+            | UiCommand::SetCameraMode { .. } => {}
         }
     }
 }
@@ -782,6 +786,7 @@ fn publish_hud_telemetry(
         camera_yaw_deg,
         seed: sim_runner.sim.seed,
         state_hash: sim_runner.sim.state_hash_hex(),
+        ..HudSnapshot::default()
     };
 
     bridge.publish_snapshot(snapshot);

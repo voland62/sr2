@@ -7,7 +7,9 @@ license.workspace = true
 # STRICT RULE (PROJECT_MANIFEST.md):
 # No bevy_render, winit, web-sys, or DOM dependencies allowed here.
 [dependencies]
+sr2-protocol = { path = "../protocol" }
 rapier3d = { workspace = true }
 rand_chacha = { workspace = true }
 sha2 = { workspace = true }
 serde = { workspace = true }
+libm = { workspace = true }
