@@ -413,9 +413,18 @@ fn poll_network_events(mut runner: ResMut<ArenaRunner>) {
                 runner.local_player_id = Some(local_id);
                 runner.sim.spawn_player(local_id);
                 runner.prev_players = runner.sim.players().clone();
+                let hello = NetMessage::Hello {
+                    player_id: local_id,
+                    tick: runner.sim.tick,
+                    has_active_room: runner.sim.tick > 15 || runner.synced_from_host,
+                };
+                if let Some(net) = runner.net.as_mut() {
+                    net.broadcast(&hello);
+                }
                 runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
             }
-            NetEvent::PeerConnected { peer_id, .. } => {
+            NetEvent::PeerConnected { peer_id, player_id } => {
+                runner.sim.spawn_player(player_id);
                 if let Some(local_id) = runner.local_player_id {
                     let hello = NetMessage::Hello {
                         player_id: local_id,

@@ -23,7 +23,7 @@ pub fn spawn_signaling_server(bind_addr: &str) -> std::io::Result<SocketAddr> {
     std::thread::Builder::new()
         .name("sr2-signaling-server".to_string())
         .spawn(move || {
-            smol::block_on(serve_listener(listener));
+            smol::block_on(serve_listener(listener, false));
         })?;
 
     Ok(local_addr)
@@ -36,24 +36,24 @@ pub fn run_signaling_server_blocking(bind_addr: &str) -> std::io::Result<()> {
         let local_addr = listener.local_addr()?;
         println!("SR2 Matchbox Signaling Server listening on ws://{local_addr}/<room_id>");
         println!("No hard peer cap (full-mesh WebRTC). Press Ctrl+C to stop.");
-        serve_listener(listener).await;
+        serve_listener(listener, true).await;
         Ok(())
     })
 }
 
-async fn serve_listener(listener: TcpListener) {
+async fn serve_listener(listener: TcpListener, verbose: bool) {
     let rooms: Arc<Mutex<RoomMap>> = Arc::new(Mutex::new(BTreeMap::new()));
 
     while let Ok((stream, _peer_addr)) = listener.accept().await {
         let rooms = Arc::clone(&rooms);
         smol::spawn(async move {
-            handle_connection(stream, rooms).await;
+            handle_connection(stream, rooms, verbose).await;
         })
         .detach();
     }
 }
 
-async fn handle_connection(stream: TcpStream, rooms: Arc<Mutex<RoomMap>>) {
+async fn handle_connection(stream: TcpStream, rooms: Arc<Mutex<RoomMap>>, verbose: bool) {
     let mut captured_room = String::from("arena-1");
 
     let ws_stream = match async_tungstenite::accept_hdr_async(
@@ -91,6 +91,9 @@ async fn handle_connection(stream: TcpStream, rooms: Arc<Mutex<RoomMap>>) {
         }
 
         room.insert(peer_id, tx.clone());
+        if verbose {
+            println!("[room:{captured_room}] +peer {peer_id} (total={})", room.len());
+        }
     }
 
     let (mut ws_sink, mut ws_incoming) = ws_stream.split();
@@ -112,6 +115,14 @@ async fn handle_connection(stream: TcpStream, rooms: Arc<Mutex<RoomMap>>) {
                 if let Ok(req) = text.as_str().parse::<JsonPeerRequest>() {
                     match req {
                         JsonPeerRequest::Signal { receiver, data } => {
+                            if verbose {
+                                let kind = data
+                                    .as_object()
+                                    .and_then(|m| m.keys().next())
+                                    .map(String::as_str)
+                                    .unwrap_or("unknown");
+                                println!("[room:{captured_room}] signal {kind}: {peer_id} -> {receiver}");
+                            }
                             let event = JsonPeerEvent::Signal {
                                 sender: peer_id,
                                 data,
@@ -127,6 +138,8 @@ async fn handle_connection(stream: TcpStream, rooms: Arc<Mutex<RoomMap>>) {
                         }
                         JsonPeerRequest::KeepAlive => {}
                     }
+                } else if verbose {
+                    println!("[room:{captured_room}] unparsed text from {peer_id}: {text}");
                 }
             }
             Message::Close(_) => break,
@@ -139,6 +152,9 @@ async fn handle_connection(stream: TcpStream, rooms: Arc<Mutex<RoomMap>>) {
         let mut guard = rooms.lock().expect("rooms lock poisoned");
         if let Some(room) = guard.get_mut(&captured_room) {
             room.remove(&peer_id);
+            if verbose {
+                println!("[room:{captured_room}] -peer {peer_id} (total={})", room.len());
+            }
             let left_msg = Message::Text(JsonPeerEvent::PeerLeft(peer_id).to_string().into());
             for remaining_tx in room.values() {
                 let _ = remaining_tx.unbounded_send(left_msg.clone());

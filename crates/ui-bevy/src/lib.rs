@@ -175,7 +175,7 @@ fn setup_hud(mut commands: Commands, config: Res<HudUiConfig>) {
                 })
                 .with_children(|header| {
                     header.spawn((
-                        Text::new("SR2 ARENA · P2P"),
+                        Text::new("SR2 ARENA | P2P"),
                         TextFont::from_font_size(14.0),
                         TextColor(TEXT_ACCENT),
                     ));
@@ -322,7 +322,7 @@ fn setup_hud(mut commands: Commands, config: Res<HudUiConfig>) {
 
             // Controls hint
             panel.spawn((
-                Text::new("WASD: move · Space: RTS / 1st-Person · Drag/Wheel: cam"),
+                Text::new("WASD: move | Space: RTS / 1st-Person | Drag/Wheel: cam"),
                 TextFont::from_font_size(10.5),
                 TextColor(TEXT_MUTED),
             ));
@@ -562,11 +562,11 @@ fn sync_hud_text_and_roster(
         let hash_short = if snap.state_hash.len() >= 10 {
             &snap.state_hash[..10]
         } else {
-            "—"
+            "--"
         };
         let sync_tag = if snap.sync_ok { "SYNC" } else { "DESYNC!" };
         telemetry.0 = format!(
-            "FPS: {:.0} | Tick: {} ({}Hz) | Peers: {}\nHash: {}… [{}]",
+            "FPS: {:.0} | Tick: {} ({}Hz) | Peers: {}\nHash: {}... [{}]",
             snap.fps, snap.tick, snap.tick_rate_hz, snap.peer_count, hash_short, sync_tag
         );
     }

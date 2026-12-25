@@ -5,8 +5,25 @@ use std::sync::{Arc, Mutex};
 pub mod signaling;
 
 pub use matchbox_socket::PeerId;
-use matchbox_socket::{PeerState, WebRtcSocket};
+use matchbox_socket::{PeerState, RtcIceServerConfig, WebRtcSocket};
 use sr2_protocol::{DEFAULT_ROOM_ID, NetConnectionState, NetMessage, PlayerId, fnv1a_64};
+
+/// Returns `true` when the signaling URL targets localhost / loopback, where external STUN
+/// servers are unnecessary and can stall browser `wait_for_ice_gathering_complete`.
+pub fn is_local_signaling_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let after_scheme = lower
+        .strip_prefix("ws://")
+        .or_else(|| lower.strip_prefix("wss://"))
+        .unwrap_or(&lower);
+    let host_port = after_scheme.split('/').next().unwrap_or("");
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1" | "0.0.0.0")
+}
 
 /// Derives a deterministic, non-zero 64-bit `PlayerId` from a Matchbox `PeerId` UUID.
 pub fn peer_id_to_player_id(peer_id: PeerId) -> PlayerId {
@@ -90,10 +107,19 @@ impl NetRoomClient {
     /// Connects to a Matchbox signaling server room and spawns the async WebRTC message loop.
     pub fn connect(signaling_url: &str, room_id: &str) -> Self {
         let room_url = build_room_url(signaling_url, room_id);
-        let (socket, message_loop) = WebRtcSocket::builder(&room_url)
+        let mut builder = WebRtcSocket::builder(&room_url)
             .reconnect_attempts(Some(2))
-            .add_reliable_channel()
-            .build();
+            .add_reliable_channel();
+
+        if is_local_signaling_url(&room_url) {
+            // Avoid external STUN timeouts/ERR_ADDRESS_UNREACHABLE stalls on localhost/loopback
+            builder = builder.ice_server(RtcIceServerConfig {
+                urls: vec![],
+                ..Default::default()
+            });
+        }
+
+        let (socket, message_loop) = builder.build();
 
         let loop_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let loop_error_clone = Arc::clone(&loop_error);
@@ -149,6 +175,16 @@ impl NetRoomClient {
 
         if self.state == NetConnectionState::Error {
             return events;
+        }
+
+        // Check local ID assignment before peer transitions so LocalAssigned precedes PeerConnected.
+        if self.local_id.is_none()
+            && let Some(peer_id) = self.socket.id()
+        {
+            let local_id = peer_id_to_player_id(peer_id);
+            self.local_id = Some(local_id);
+            self.state = NetConnectionState::Connected;
+            events.push(NetEvent::LocalAssigned { local_id });
         }
 
         match self.socket.try_update_peers() {
@@ -292,6 +328,10 @@ mod tests {
             build_room_url("ws://127.0.0.1:3536", "   "),
             "ws://127.0.0.1:3536/arena-1"
         );
+        assert!(is_local_signaling_url("ws://127.0.0.1:3536/arena-1"));
+        assert!(is_local_signaling_url("ws://localhost:3536/arena-1"));
+        assert!(is_local_signaling_url("ws://[::1]:3536/arena-1"));
+        assert!(!is_local_signaling_url("wss://signal.example.com/arena-1"));
     }
 
     #[test]
