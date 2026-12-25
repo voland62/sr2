@@ -65,6 +65,9 @@
 │   └── counter-smoke/         # Фаза 0.4 (отложена): минимальный счетчик (+1) для дымового теста.
 │                              # В Фазе 6 заменяется/расширяется боевым контрактом sr2-arena.
 │
+├── tools/                     # === ВЫДЕЛЕННЫЕ HEADLESS-ХАРНЕССЫ ПОДСИСТЕМ (zero-Bevy) ===
+│   └── p2p-harness/           # E2E-харнесс P2P WebRTC networking & state sharing + интерактивный бот (`just test-p2p`, `just p2p-bot`).
+│
 └── apps/                      # === ОБОЛОЧКИ И УТИЛИТЫ ===
     ├── game-client/           # Vite + React: тонкая Web-оболочка (прелоадер SR2 Loading... + <canvas> + будущий Midnight Connector).
     ├── asset-viewer/          # Стенд просмотра моделей роботов и карт (Web и/или нативно через app-desktop).
@@ -208,11 +211,13 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **1. Rust Unit (Core)** | `just test-rust [pkg] [filter]` | `cargo test` | Чистые крейты (`sr2-simulation`, `sr2-protocol`, позже `ai-core`, `networking`): детерминизм, физика, экономика, JSON-контракты, Lockstep. | **Обязательно перед каждым коммитом** (входит в `just check`, выполняется `< 1–2 с`). |
 | **2. Cross-Target Determinism** | `just test-determinism` | `cargo test` + `sr2-app-desktop --smoke-check` | Инвариант кросс-платформенного детерминизма: headless `simulation` + сборка `simulation` под `wasm32` (без `web-sys`) + сверка SHA-256 с эталоном. | Перед коммитами, затрагивающими `simulation` / `protocol` / `rapier3d`. |
+| **2.5. Subsystem Harnesses (`tools/*`)** | `just test-p2p [filter]` | Выделенные headless-харнессы (`tools/p2p-harness`, zero-Bevy) | Реальные E2E-сценарии подсистем без запуска рендера: WebRTC full-mesh (2–6 пиров), консистентность цветов/состояния, `join-in-progress`, RTS-приказы, host migration. | При любых изменениях в подсистемах (`networking`, синхронизация состояния) и в `just test-all`. |
 | **3. Frontend Unit** *(с Фазы 3)* | `just test-ui` | `Vitest` | Чистая TS-логика (Zustand store, валидация чертежей конструктора, парсеры). Без избыточных тестов ради вёрстки/CSS. | При наличии нетривиальной логики в `apps/game-client` (начиная с Фазы 3). |
 | **4. Browser E2E** *(с Фазы 0.2–0.3)* | `just test-e2e` | `Playwright` (Chromium + Firefox) | Загрузка WASM без ошибок консоли, изоляция ввода React ↔ Bevy (Task 0.2.4), авто-сверка SHA-256 **Chromium ↔ Firefox ↔ Native Linux** (Task 0.3.2). | На чекпоинтах фаз и при изменениях моста WASM ↔ JS / рендера. |
 
 **Обязательные правила:**
 1. Каждая новая механика или контракт в `crates/simulation` и `crates/protocol` сопровождается минимум одним headless unit-тестом.
-2. Перед каждым коммитом обязан проходить `just check` (`test` + `desktop-check` + `web-typecheck`).
-3. Полный прогон всех уровней (включая E2E после подключения Playwright) выполняется командой `just test-all`.
+2. Нововведения в подсистемах сначала верифицируются на быстрых выделенных headless-харнессах (`tools/*`, например `just test-p2p`), затем интегрируются в игровые бинарники.
+3. Перед каждым коммитом обязан проходить `just check` (`test` + `desktop-check` + `web-typecheck`).
+4. Полный прогон всех уровней (включая харнессы и E2E) выполняется командой `just test-all`.
 
