@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+pub mod session;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod signaling;
 
 pub use matchbox_socket::PeerId;
+pub use session::ArenaNetSession;
 use matchbox_socket::{PeerState, RtcIceServerConfig, WebRtcSocket};
 use sr2_protocol::{DEFAULT_ROOM_ID, NetConnectionState, NetMessage, PlayerId, fnv1a_64};
 
@@ -306,6 +308,11 @@ impl NetRoomClient {
             (Some(local), Some(host)) => local == host,
             _ => false,
         }
+    }
+
+    /// Immediately removes a peer from the connected peer set (e.g., upon explicit `PlayerLeft`).
+    pub fn forget_peer(&mut self, peer_id: PeerId) {
+        self.connected_peers.remove(&peer_id);
     }
 }
 

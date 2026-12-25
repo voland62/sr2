@@ -153,13 +153,14 @@ impl ArenaSim {
             let dx = target_x - player.position[0];
             let dz = target_z - player.position[2];
             let err_sq = dx * dx + dz * dz;
+            let dyaw = wrap_angle(yaw - player.yaw);
 
             if err_sq > 6.25 {
                 // Large divergence (> 2.5 m): snap cleanly to authoritative remote pose
                 player.position = [target_x, PLAYER_CUBE_HALF_EXTENT, target_z];
                 player.velocity = [velocity[0], 0.0, velocity[2]];
                 player.yaw = wrap_angle(yaw);
-            } else if err_sq > 0.0025 {
+            } else if err_sq > 0.0025 || dyaw.abs() > 0.005 {
                 // Small latency jitter: blend smoothly toward remote pose
                 let blend = 0.45;
                 player.position[0] += dx * blend;
@@ -167,7 +168,6 @@ impl ArenaSim {
                 player.position[1] = PLAYER_CUBE_HALF_EXTENT;
                 player.velocity[0] += (velocity[0] - player.velocity[0]) * 0.5;
                 player.velocity[2] += (velocity[2] - player.velocity[2]) * 0.5;
-                let dyaw = wrap_angle(yaw - player.yaw);
                 player.yaw = wrap_angle(player.yaw + dyaw * 0.5);
             }
         }

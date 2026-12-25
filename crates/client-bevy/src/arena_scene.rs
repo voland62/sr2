@@ -1,22 +1,16 @@
 use std::collections::BTreeMap;
 
 use bevy::input::mouse::{MouseMotion, MouseScrollUnit, MouseWheel};
-use bevy::platform::time::Instant;
 use bevy::prelude::*;
-use sr2_networking::{NetEvent, NetRoomClient};
+use sr2_networking::ArenaNetSession;
 use sr2_protocol::{
-    AppSceneMode, CameraMode, DEFAULT_ROOM_ID, HudSnapshot, MoveInput, NetConnectionState,
-    NetMessage, PLAYER_COLOR_PALETTE, PlatformConfig, PlayerCubeState, PlayerHudInfo, PlayerId,
-    UiCommand, player_color_rgb,
+    AppSceneMode, CameraMode, DEFAULT_ROOM_ID, HudSnapshot, MoveInput, PLAYER_COLOR_PALETTE,
+    PlatformConfig, PlayerCubeState, PlayerHudInfo, PlayerId, UiCommand, player_color_rgb,
 };
-use sr2_simulation::{ARENA_HALF_EXTENT, ArenaSim, PLAYER_CUBE_HALF_EXTENT, wrap_angle};
+use sr2_simulation::{ARENA_HALF_EXTENT, PLAYER_CUBE_HALF_EXTENT, wrap_angle};
 use sr2_ui_bevy::{HudInputCapture, HudUiCommands, HudUiConfig, HudUiState, Sr2HudPlugin};
 
 use crate::{BridgeHandle, MAX_FRAME_DT_SECS, SceneOptions, TELEMETRY_INTERVAL_SECS, WindowTitleMeta};
-
-const SOLO_PLAYER_ID: PlayerId = 0x5010_0001;
-const NET_INPUT_HEARTBEAT_SECS: f32 = 0.14;
-const HASH_CHECK_TICK_INTERVAL: u64 = 30;
 
 pub struct ArenaScenePlugin {
     pub config: PlatformConfig,
@@ -32,7 +26,9 @@ impl Plugin for ArenaScenePlugin {
 
         let mut runner = ArenaRunner::new(&self.config);
         if let Some(auto_room) = self.config.initial_room_id.clone() {
-            runner.join_room(auto_room, self.config.signaling_url.clone());
+            runner
+                .session
+                .join_room(auto_room, self.config.signaling_url.clone());
         }
 
         app.insert_resource(HudUiConfig {
@@ -61,22 +57,11 @@ impl Plugin for ArenaScenePlugin {
 
 #[derive(Resource)]
 struct ArenaRunner {
-    sim: ArenaSim,
-    prev_players: BTreeMap<PlayerId, PlayerCubeState>,
-    local_player_id: Option<PlayerId>,
-    net: Option<NetRoomClient>,
-    room_id: String,
-    signaling_url: String,
-    synced_from_host: bool,
-    sync_ok: bool,
+    session: ArenaNetSession,
     camera_mode: CameraMode,
-    accumulator: f32,
     last_sim_tick_ms: f32,
     fps_ema: f32,
     telemetry_timer: f32,
-    net_heartbeat_timer: f32,
-    last_sent_input: MoveInput,
-    last_hash_check_tick: u64,
     external_ui_capture: bool,
 }
 
@@ -86,93 +71,20 @@ impl ArenaRunner {
             .initial_room_id
             .clone()
             .unwrap_or_else(|| DEFAULT_ROOM_ID.to_string());
-        let mut sim = ArenaSim::for_room(config.tick_rate_hz, &room_id);
-        sim.spawn_player(SOLO_PLAYER_ID);
-        let prev_players = sim.players().clone();
+        let session = ArenaNetSession::new_solo(
+            config.tick_rate_hz,
+            room_id,
+            config.signaling_url.clone(),
+        );
 
         Self {
-            sim,
-            prev_players,
-            local_player_id: Some(SOLO_PLAYER_ID),
-            net: None,
-            room_id,
-            signaling_url: config.signaling_url.clone(),
-            synced_from_host: false,
-            sync_ok: true,
+            session,
             camera_mode: CameraMode::Strategic,
-            accumulator: 0.0,
             last_sim_tick_ms: 0.0,
             fps_ema: 60.0,
             telemetry_timer: TELEMETRY_INTERVAL_SECS,
-            net_heartbeat_timer: 0.0,
-            last_sent_input: MoveInput::default(),
-            last_hash_check_tick: 0,
             external_ui_capture: false,
         }
-    }
-
-    fn join_room(&mut self, room_id: String, signaling_url: String) {
-        let clean_room = if room_id.trim().is_empty() {
-            DEFAULT_ROOM_ID.to_string()
-        } else {
-            room_id.trim().to_string()
-        };
-        let clean_sig = if signaling_url.trim().is_empty() {
-            self.signaling_url.clone()
-        } else {
-            signaling_url.trim().to_string()
-        };
-
-        self.room_id = clean_room.clone();
-        self.signaling_url = clean_sig.clone();
-        self.sim = ArenaSim::for_room(self.sim.tick_rate_hz, &clean_room);
-        self.prev_players.clear();
-        self.local_player_id = None;
-        self.synced_from_host = false;
-        self.sync_ok = true;
-        self.accumulator = 0.0;
-        self.last_sent_input = MoveInput::default();
-        self.net = Some(NetRoomClient::connect(&clean_sig, &clean_room));
-        self.telemetry_timer = TELEMETRY_INTERVAL_SECS;
-    }
-
-    fn leave_room(&mut self) {
-        if let (Some(net), Some(local_id)) = (self.net.as_mut(), self.local_player_id) {
-            net.broadcast(&NetMessage::PlayerLeft {
-                player_id: local_id,
-            });
-        }
-        self.net = None;
-        self.sim = ArenaSim::for_room(self.sim.tick_rate_hz, &self.room_id);
-        self.sim.spawn_player(SOLO_PLAYER_ID);
-        self.prev_players = self.sim.players().clone();
-        self.local_player_id = Some(SOLO_PLAYER_ID);
-        self.synced_from_host = false;
-        self.sync_ok = true;
-        self.accumulator = 0.0;
-        self.last_sent_input = MoveInput::default();
-        self.telemetry_timer = TELEMETRY_INTERVAL_SECS;
-    }
-
-    fn net_state(&self) -> NetConnectionState {
-        self.net
-            .as_ref()
-            .map(NetRoomClient::state)
-            .unwrap_or(NetConnectionState::Solo)
-    }
-
-    fn is_established_host_excluding(&self, newcomer: PlayerId) -> bool {
-        let Some(local_id) = self.local_player_id else {
-            return false;
-        };
-        let lowest_existing = self
-            .sim
-            .players()
-            .keys()
-            .copied()
-            .filter(|&id| id != newcomer)
-            .min();
-        lowest_existing == Some(local_id)
     }
 }
 
@@ -373,10 +285,12 @@ fn process_ui_commands(
                 room_id,
                 signaling_url,
             } => {
-                runner.join_room(room_id, signaling_url);
+                runner.session.join_room(room_id, signaling_url);
+                runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
             }
             UiCommand::LeaveRoom => {
-                runner.leave_room();
+                runner.session.leave_room();
+                runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
             }
             UiCommand::ToggleCameraMode => {
                 runner.camera_mode = runner.camera_mode.toggled();
@@ -387,8 +301,7 @@ fn process_ui_commands(
                 runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
             }
             UiCommand::SetTickRate { tick_rate_hz } => {
-                runner.sim.set_tick_rate(tick_rate_hz);
-                runner.accumulator = 0.0;
+                runner.session.set_tick_rate(tick_rate_hz);
                 runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
             }
             UiCommand::SetUiCapturesInput { captured } => {
@@ -400,150 +313,8 @@ fn process_ui_commands(
 }
 
 fn poll_network_events(mut runner: ResMut<ArenaRunner>) {
-    let events = {
-        let Some(net) = runner.net.as_mut() else {
-            return;
-        };
-        net.poll()
-    };
-
-    for event in events {
-        match event {
-            NetEvent::LocalAssigned { local_id } => {
-                runner.local_player_id = Some(local_id);
-                runner.sim.spawn_player(local_id);
-                runner.prev_players = runner.sim.players().clone();
-                let hello = NetMessage::Hello {
-                    player_id: local_id,
-                    tick: runner.sim.tick,
-                    has_active_room: runner.sim.tick > 15 || runner.synced_from_host,
-                };
-                if let Some(net) = runner.net.as_mut() {
-                    net.broadcast(&hello);
-                }
-                runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
-            }
-            NetEvent::PeerConnected { peer_id, player_id } => {
-                runner.sim.spawn_player(player_id);
-                if let Some(local_id) = runner.local_player_id {
-                    let hello = NetMessage::Hello {
-                        player_id: local_id,
-                        tick: runner.sim.tick,
-                        has_active_room: runner.sim.tick > 15 || runner.synced_from_host,
-                    };
-                    if let Some(net) = runner.net.as_mut() {
-                        net.send_to(peer_id, &hello);
-                    }
-                }
-                runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
-            }
-            NetEvent::PeerDisconnected { player_id, .. } => {
-                runner.sim.remove_player(player_id);
-                runner.prev_players.remove(&player_id);
-                runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
-            }
-            NetEvent::MessageReceived {
-                from_peer: _,
-                from_player,
-                message,
-            } => match message {
-                NetMessage::Hello {
-                    player_id,
-                    tick: remote_tick,
-                    ..
-                } => {
-                    let local_id = runner.local_player_id;
-                    let we_are_authoritative = match local_id {
-                        Some(lid) => {
-                            if runner.sim.tick > remote_tick + 3 {
-                                runner.is_established_host_excluding(player_id)
-                            } else if remote_tick > runner.sim.tick + 3 {
-                                false
-                            } else {
-                                lid < player_id && runner.is_established_host_excluding(player_id)
-                            }
-                        }
-                        None => false,
-                    };
-
-                    if we_are_authoritative {
-                        runner.sim.spawn_player(player_id);
-                        let snapshot = runner.sim.to_snapshot();
-                        if let Some(net) = runner.net.as_mut() {
-                            net.broadcast(&NetMessage::RoomStateSync { snapshot });
-                        }
-                    } else {
-                        // Ensure newcomer is visible even before host snapshot arrives
-                        runner.sim.spawn_player(player_id);
-                    }
-                    runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
-                }
-                NetMessage::RoomStateSync { snapshot } => {
-                    let should_apply = !runner.synced_from_host
-                        || snapshot.tick >= runner.sim.tick
-                        || snapshot.players.len() > runner.sim.player_count();
-
-                    if should_apply {
-                        runner.sim.apply_snapshot(&snapshot);
-                        runner.synced_from_host = true;
-
-                        if let Some(local_id) = runner.local_player_id {
-                            let just_added = runner.sim.player(local_id).is_none();
-                            runner.sim.spawn_player(local_id);
-                            if just_added
-                                && let Some(p) = runner.sim.player(local_id).cloned()
-                            {
-                                let tick = runner.sim.tick;
-                                if let Some(net) = runner.net.as_mut() {
-                                    net.broadcast(&NetMessage::PlayerInput {
-                                        player_id: local_id,
-                                        tick,
-                                        input: p.input,
-                                        position: p.position,
-                                        velocity: p.velocity,
-                                        yaw: p.yaw,
-                                    });
-                                }
-                            }
-                        }
-                        runner.prev_players = runner.sim.players().clone();
-                        runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
-                    }
-                }
-                NetMessage::PlayerInput {
-                    player_id,
-                    input,
-                    position,
-                    velocity,
-                    yaw,
-                    ..
-                } => {
-                    if Some(player_id) != runner.local_player_id {
-                        runner
-                            .sim
-                            .apply_remote_input_update(player_id, input, position, velocity, yaw);
-                    }
-                }
-                NetMessage::MoveOrder { player_id, target } => {
-                    runner.sim.set_move_target(player_id, target[0], target[1]);
-                }
-                NetMessage::PlayerLeft { player_id } => {
-                    if Some(player_id) != runner.local_player_id {
-                        runner.sim.remove_player(player_id);
-                        runner.prev_players.remove(&player_id);
-                    }
-                }
-                NetMessage::StateHashCheck { tick, state_hash } => {
-                    if tick == runner.sim.tick && from_player != runner.local_player_id.unwrap_or(0)
-                    {
-                        runner.sync_ok = state_hash == runner.sim.state_hash_hex();
-                    }
-                }
-            },
-            NetEvent::Error(_) => {
-                runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
-            }
-        }
+    if runner.session.poll_network() {
+        runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
     }
 }
 
@@ -615,34 +386,7 @@ fn gather_local_input_and_hotkeys(
         }
     };
 
-    if let Some(local_id) = runner.local_player_id {
-        runner.sim.set_player_input(local_id, input);
-
-        runner.net_heartbeat_timer += time.delta_secs();
-        let input_changed = input != runner.last_sent_input;
-        let heartbeat_due = runner.net_heartbeat_timer >= NET_INPUT_HEARTBEAT_SECS;
-
-        if (input_changed || heartbeat_due)
-            && let Some(p) = runner.sim.player(local_id).cloned()
-        {
-            let tick = runner.sim.tick;
-            let has_peers = runner.net.as_ref().is_some_and(|n| n.peer_count() > 0);
-            if has_peers {
-                runner.last_sent_input = input;
-                runner.net_heartbeat_timer = 0.0;
-                if let Some(net) = runner.net.as_mut() {
-                    net.broadcast(&NetMessage::PlayerInput {
-                        player_id: local_id,
-                        tick,
-                        input,
-                        position: p.position,
-                        velocity: p.velocity,
-                        yaw: p.yaw,
-                    });
-                }
-            }
-        }
-    }
+    runner.session.set_local_input(input, time.delta_secs());
 }
 
 fn step_arena_and_sync_visuals(
@@ -658,38 +402,17 @@ fn step_arena_and_sync_visuals(
         runner.fps_ema = runner.fps_ema * 0.9 + inst_fps * 0.1;
     }
 
-    let fixed_dt = runner.sim.dt;
-    runner.accumulator += raw_dt.min(MAX_FRAME_DT_SECS);
-    while runner.accumulator >= fixed_dt {
-        runner.prev_players = runner.sim.players().clone();
+    let (alpha, last_tick_ms) = runner.session.step_fixed(raw_dt, MAX_FRAME_DT_SECS);
+    runner.last_sim_tick_ms = last_tick_ms;
 
-        let t0 = Instant::now();
-        runner.sim.step();
-        runner.last_sim_tick_ms = t0.elapsed().as_secs_f32() * 1000.0;
-        runner.accumulator -= fixed_dt;
-
-        // Periodic host state hash broadcast
-        if runner.sim.tick >= runner.last_hash_check_tick + HASH_CHECK_TICK_INTERVAL {
-            runner.last_hash_check_tick = runner.sim.tick;
-            let tick = runner.sim.tick;
-            let state_hash = runner.sim.state_hash_hex();
-            if let Some(net) = runner.net.as_mut()
-                && net.is_host()
-                && net.peer_count() > 0
-            {
-                net.broadcast(&NetMessage::StateHashCheck { tick, state_hash });
-            }
-        }
-    }
-
-    let alpha = (runner.accumulator / fixed_dt).clamp(0.0, 1.0);
-    let local_id = runner.local_player_id;
+    let local_id = runner.session.local_player_id();
     let first_person = runner.camera_mode == CameraMode::FirstPerson;
+    let prev_players = runner.session.prev_players();
 
     // Track existing visual entities by PlayerId
     let mut existing: BTreeMap<PlayerId, Entity> = BTreeMap::new();
     for (entity, vis, mut transform, mut visibility) in &mut visuals_q {
-        let Some(curr) = runner.sim.player(vis.player_id) else {
+        let Some(curr) = runner.session.sim().player(vis.player_id) else {
             commands.entity(entity).despawn();
             continue;
         };
@@ -701,7 +424,7 @@ fn step_arena_and_sync_visuals(
         }
 
         existing.insert(vis.player_id, entity);
-        let (pos, yaw) = interpolated_player_pose(&runner.prev_players, curr, alpha);
+        let (pos, yaw) = interpolated_player_pose(prev_players, curr, alpha);
         transform.translation = pos;
         transform.rotation = Quat::from_rotation_y(yaw);
 
@@ -714,14 +437,14 @@ fn step_arena_and_sync_visuals(
     }
 
     // Spawn visuals for newly joined players
-    for (player_id, curr) in runner.sim.players() {
+    for (player_id, curr) in runner.session.players() {
         if existing.contains_key(player_id) {
             continue;
         }
 
         let is_local = Some(*player_id) == local_id;
         let mat_idx = (curr.color_index as usize) % assets.palette_materials.len();
-        let (pos, yaw) = interpolated_player_pose(&runner.prev_players, curr, alpha);
+        let (pos, yaw) = interpolated_player_pose(prev_players, curr, alpha);
         let initial_vis = if first_person && is_local {
             Visibility::Hidden
         } else {
@@ -789,7 +512,7 @@ fn update_arena_camera(
         return;
     };
 
-    let alpha = (runner.accumulator / runner.sim.dt).clamp(0.0, 1.0);
+    let alpha = runner.session.alpha();
 
     match runner.camera_mode {
         CameraMode::Strategic => {
@@ -807,13 +530,15 @@ fn update_arena_camera(
             *transform = rig.compute_strategic_transform();
         }
         CameraMode::FirstPerson => {
-            if let Some(local_id) = runner.local_player_id
-                && let Some(curr) = runner.sim.player(local_id)
+            if let Some(local_id) = runner.session.local_player_id()
+                && let Some(curr) = runner.session.sim().player(local_id)
             {
-                let (pos, yaw) = interpolated_player_pose(&runner.prev_players, curr, alpha);
+                let (pos, yaw) =
+                    interpolated_player_pose(runner.session.prev_players(), curr, alpha);
                 let eye = Vec3::new(pos.x, pos.y + 0.55, pos.z);
                 let forward = Vec3::new(-yaw.sin(), -0.08, -yaw.cos()).normalize();
-                *transform = Transform::from_translation(eye).looking_at(eye + forward * 10.0, Vec3::Y);
+                *transform =
+                    Transform::from_translation(eye).looking_at(eye + forward * 10.0, Vec3::Y);
             }
         }
     }
@@ -838,61 +563,44 @@ fn publish_arena_telemetry(
         .map(|rig| (rig.distance, rig.yaw.to_degrees().rem_euclid(360.0)))
         .unwrap_or((0.0, 0.0));
 
-    let host_player_id = runner
-        .net
-        .as_ref()
-        .and_then(NetRoomClient::host_player_id)
-        .or(runner.local_player_id);
-    let is_host = runner
-        .net
-        .as_ref()
-        .map(NetRoomClient::is_host)
-        .unwrap_or(true);
-    let peer_count = runner
-        .net
-        .as_ref()
-        .map(NetRoomClient::peer_count)
-        .unwrap_or(0);
-    let net_error = runner
-        .net
-        .as_ref()
-        .and_then(|n| n.last_error().map(str::to_string));
+    let session = &runner.session;
+    let local_player_id = session.local_player_id();
+    let host_player_id = session.host_player_id();
 
-    let players: Vec<PlayerHudInfo> = runner
-        .sim
+    let players: Vec<PlayerHudInfo> = session
         .players()
         .values()
         .map(|p| PlayerHudInfo {
             id: p.id,
             color_index: p.color_index,
-            is_local: Some(p.id) == runner.local_player_id,
+            is_local: Some(p.id) == local_player_id,
             is_host: Some(p.id) == host_player_id,
         })
         .collect();
 
     let snapshot = HudSnapshot {
-        tick: runner.sim.tick,
-        tick_rate_hz: runner.sim.tick_rate_hz,
+        tick: session.sim().tick,
+        tick_rate_hz: session.sim().tick_rate_hz,
         fps: runner.fps_ema,
         sim_tick_ms: runner.last_sim_tick_ms,
-        body_count: runner.sim.player_count(),
+        body_count: session.sim().player_count(),
         paused: false,
         ui_captures_input: hud_capture.any() || runner.external_ui_capture,
         camera_distance,
         camera_yaw_deg,
-        seed: runner.sim.room_seed,
-        state_hash: runner.sim.state_hash_hex(),
+        seed: session.sim().room_seed,
+        state_hash: session.sim().state_hash_hex(),
         scene_mode: AppSceneMode::Arena,
         camera_mode: runner.camera_mode,
-        room_id: runner.room_id.clone(),
-        signaling_url: runner.signaling_url.clone(),
-        net_state: runner.net_state(),
-        net_error,
-        local_player_id: runner.local_player_id,
+        room_id: session.room_id().to_string(),
+        signaling_url: session.signaling_url().to_string(),
+        net_state: session.net_state(),
+        net_error: session.net_error().map(str::to_string),
+        local_player_id,
         host_player_id,
-        is_host,
-        peer_count,
-        sync_ok: runner.sync_ok,
+        is_host: session.is_host(),
+        peer_count: session.peer_count(),
+        sync_ok: session.sync_ok(),
         players,
     };
 
@@ -917,15 +625,14 @@ fn update_arena_window_title(
     meta.timer = 0.0;
 
     if let Ok(mut window) = windows.single_mut() {
-        let peers = runner.net.as_ref().map(NetRoomClient::peer_count).unwrap_or(0);
         window.title = format!(
             "{} [{} | {:.0} FPS | {} | Room: {} | Peers: {} | {}] — WASD | Space: Cam",
             meta.base_title,
             meta.backend_label,
             runner.fps_ema,
-            runner.net_state().label(),
-            runner.room_id,
-            peers,
+            runner.session.net_state().label(),
+            runner.session.room_id(),
+            runner.session.peer_count(),
             runner.camera_mode.label(),
         );
     }

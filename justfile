@@ -24,6 +24,10 @@ test-determinism ticks="1000":
     cargo run -p sr2-app-desktop -- --smoke-check --ticks {{ticks}} --cubes 300 --tick-rate 60
     cargo run -p sr2-app-desktop -- --smoke-check --ticks {{ticks}} --cubes 300 --tick-rate 15
 
+# Level 2.5: Dedicated headless P2P WebRTC E2E harness (zero-Bevy, optional scenario filter)
+test-p2p filter="":
+    cargo run -p sr2-p2p-harness -- suite {{ if filter != "" { filter } else { "" } }}
+
 # Level 4: Cross-browser + Native Linux 1000-tick bit-exact determinism check (Chromium + Firefox + x86_64)
 test-e2e ticks="1000" cubes="300":
     node scripts/bench-cross-browser.mjs {{ticks}} {{cubes}}
@@ -32,7 +36,7 @@ test-e2e ticks="1000" cubes="300":
 test: test-rust
 
 # Full test suite across all active levels
-test-all: test-rust test-determinism test-e2e
+test-all: test-rust test-determinism test-p2p test-e2e
 
 # --- Benchmarks (Phase 0.3) ---
 
@@ -82,6 +86,10 @@ desktop *args="":
 # Start local Matchbox-compatible signaling server for WebRTC P2P rooms (default ws://127.0.0.1:3536)
 signaling addr="0.0.0.0:3536":
     cargo run -p sr2-networking --bin sr2-signaling -- {{addr}}
+
+# Launch an interactive headless P2P bot peer in a room (e.g. `just p2p-bot arena-1 --walk`)
+p2p-bot room="arena-1" *args="":
+    cargo run -p sr2-p2p-harness -- bot --room {{room}} {{args}}
 
 # --- Web WASM Target ---
 

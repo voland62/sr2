@@ -8,6 +8,7 @@ members = [
     "crates/client-bevy",
     "crates/app-web",
     "crates/app-desktop",
+    "tools/p2p-harness",
 ]
 
 [workspace.package]

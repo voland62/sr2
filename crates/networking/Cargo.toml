@@ -10,6 +10,7 @@ path = "src/bin/sr2-signaling.rs"
 
 [dependencies]
 sr2-protocol = { path = "../protocol" }
+sr2-simulation = { path = "../simulation" }
 matchbox_socket = { workspace = true }
 serde_json = { workspace = true }
 

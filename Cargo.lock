@@ -6399,8 +6399,18 @@ dependencies = [
  "serde_json",
  "smol",
  "sr2-protocol",
+ "sr2-simulation",
  "uuid",
  "wasm-bindgen-futures",
+]
+
+[[package]]
+name = "sr2-p2p-harness"
+version = "0.1.0"
+dependencies = [
+ "sr2-networking",
+ "sr2-protocol",
+ "sr2-simulation",
 ]
 
 [[package]]
