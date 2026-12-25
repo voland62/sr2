@@ -14,7 +14,7 @@ test-rust pkg="" filter="":
     if [[ -n "{{pkg}}" ]]; then
         cargo test -p "{{pkg}}" {{ if filter != "" { filter } else { "" } }}
     else
-        cargo test -p sr2-protocol -p sr2-simulation {{ if filter != "" { filter } else { "" } }}
+        cargo test -p sr2-protocol -p sr2-simulation -p sr2-networking {{ if filter != "" { filter } else { "" } }}
     fi
 
 # Level 2: Cross-target determinism & pure-WASM simulation compilation check
@@ -76,6 +76,12 @@ desktop-smoke ticks="120":
 # Run native Linux graphical Bevy client (pass -vk [default] or -gl)
 desktop *args="":
     cargo run -p sr2-app-desktop -- {{args}}
+
+# --- P2P WebRTC Signaling ---
+
+# Start local Matchbox-compatible signaling server for WebRTC P2P rooms (default ws://127.0.0.1:3536)
+signaling addr="0.0.0.0:3536":
+    cargo run -p sr2-networking --bin sr2-signaling -- {{addr}}
 
 # --- Web WASM Target ---
 

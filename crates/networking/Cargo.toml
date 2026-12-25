@@ -1,0 +1,24 @@
+[package]
+name = "sr2-networking"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "sr2-signaling"
+path = "src/bin/sr2-signaling.rs"
+
+[dependencies]
+sr2-protocol = { path = "../protocol" }
+matchbox_socket = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen-futures = "0.4"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+smol = "2.0"
+async-tungstenite = { version = "0.35", features = ["smol-runtime"] }
+futures = "0.3"
+matchbox_protocol = { version = "0.15", features = ["json"] }
+uuid = { version = "1", features = ["v4"] }
