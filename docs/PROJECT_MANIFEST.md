@@ -11,8 +11,8 @@
 - **Physics:** Rapier3D (`enhanced-determinism`, `libm`), фиксированный шаг симуляции (`FixedUpdate` 15/60 Гц) + визуальная интерполяция `Lerp(prev, curr, alpha)` на частоте рендера.
 - **Navigation:** `oxidized_navigation` + `bevy_landmass` (тайловый NavMesh и локальный обход агентов).
 - **Networking & AI:** `matchbox_socket` (WebRTC DataChannels P2P: браузерный WebRTC + нативный `webrtc-rs` с `rustls` и STUN/TURN) + Lockstep + Host-Authoritative AI (`crates/ai-core` + платформенный `AiBridge`: Web Worker в Web, `std::thread` на Linux/Android).
-- **UI Strategy:** Строгая изоляция UI за протоколом `crates/protocol` (`UiCommand` / `HudSnapshot`). В Фазах 0–2: React + TS + Vite + Zustand оверлей в Web и лёгкий нативный dev-HUD в Linux; **архитектурный чекпоинт перед Фазой 3** — решение о переносе игрового HUD и Конструктора роботов в единый Bevy UI (`bevy_ui` / `bevy_feathers`) для всех платформ (отказ от прозрачного Tauri/Wry WebView поверх Vulkan).
-- **Blockchain:** Midnight (`Compact` + Midnight TS SDK + Lace Wallet), изолированный за `ChainAdapter`. *Дымовой тест на простом счётчике в Фазе 0 (Web), `MockChainAdapter` для нативных сборок в Фазах 0–5, полная интеграция (включая External Browser Signing / deep-link + remote Proof Server для Linux/Android) — в Фазе 6.*
+- **UI Strategy:** Единый кроссплатформенный игровой UI на **`bevy_ui` + `bevy_ui_widgets` + `bevy_feathers`** (встроенные в Bevy 0.20: `text_input`, `button`, `scrollarea`, `tabs`, `dialog`, `virtual_keyboard`), работающий одинаково в **Web**, **Native Linux** и будущем **Android** поверх контракта `crates/protocol` (`UiCommand` / `HudSnapshot`). В **Web (`apps/game-client`)** React/Vite сохраняется только как тонкая оболочка: потоковый прелоадер **`SR2 Loading...`** + хост `<canvas>` + будущий мост к Midnight TS SDK / Lace.
+- **Blockchain:** Midnight (`Compact` + Midnight TS SDK + Lace Wallet), изолированный за `ChainAdapter`. *Task 0.4 (дымовой тест на счётчике) временно отложен до отдельной команды; `MockChainAdapter` для нативных сборок; полная интеграция — в Фазе 6.*
 
 **Infrastructure:** Cargo Workspace (Rust) + pnpm Workspace (TS/Contracts), Nix Flakes + `nix-direnv`.
 **VCS:** Единый Git-репозиторий, атомарные коммиты (Conventional Commits).
@@ -55,24 +55,26 @@
 │   ├── ai-core/               # (rlib) Чистая логика ИИ: Behavior Trees + NavMesh-агент (без web-sys и потоков).
 │   ├── networking/            # (rlib) Обёртка над matchbox_socket (Web + Native), Lockstep, Host Election.
 │   ├── client-bevy/           # (rlib) Общая 3D-сцена Bevy, камеры, интерполяция, PlatformConfig (БЕЗ wasm-bindgen).
-│   ├── app-web/               # (cdylib) Тонкий WASM-вход: wasm-bindgen, <canvas>, мост UI <-> JS, WebWorkerAiBridge.
+│   ├── ui-bevy/               # (rlib) Единый кроссплатформенный игровой HUD/меню на bevy_ui + bevy_ui_widgets + bevy_feathers.
+│   ├── app-web/               # (cdylib) Тонкий WASM-вход: wasm-bindgen, <canvas>, мост UI/bench <-> JS, WebWorkerAiBridge.
 │   ├── ai-worker-wasm/        # (cdylib, Фаза 5) Тонкая WASM-обёртка над ai-core для Web Worker.
-│   ├── app-desktop/           # (bin) Нативный Linux-вход (Vulkan, NativeThreadAiBridge, dynamic_linking в dev).
+│   ├── app-desktop/           # (bin) Нативный Linux-вход (Vulkan/OpenGL, NativeThreadAiBridge, CLI-флаги).
 │   └── app-android/           # (cdylib, Tier 2) Тонкий #[bevy_main] вход под cargo-ndk.
 │
 ├── contracts/                 # === MIDNIGHT (Compact) ===
-│   └── counter-smoke/         # Фаза 0.4: минимальный счетчик (+1) для дымового теста.
+│   └── counter-smoke/         # Фаза 0.4 (отложена): минимальный счетчик (+1) для дымового теста.
 │                              # В Фазе 6 заменяется/расширяется боевым контрактом sr2-arena.
 │
 └── apps/                      # === ОБОЛОЧКИ И УТИЛИТЫ ===
-    ├── game-client/           # Vite + React: Web-оболочка, HUD, Zustand, Midnight Connector (импортирует crates/app-web/pkg).
+    ├── game-client/           # Vite + React: тонкая Web-оболочка (прелоадер SR2 Loading... + <canvas> + будущий Midnight Connector).
     ├── asset-viewer/          # Стенд просмотра моделей роботов и карт (Web и/или нативно через app-desktop).
     └── android/               # (Tier 2) Минимальный Gradle-проект (GameActivity + jniLibs/).
 ```
 
 **Принцип разделения UI и платформ:**
 - `crates/client-bevy` (`rlib`) не содержит платформенных зависимостей (`wasm-bindgen`, `winit`-специфики DOM) и принимает `PlatformConfig` + абстрактный канал `UiCommand` / `HudSnapshot` из `crates/protocol`.
-- В **Web (`app-web` + `apps/game-client`)**: `wgpu` рендерит напрямую в `<canvas id="game-canvas">` (Zero-Copy), React-оверлей лежит поверх (`pointer-events: none/auto`). Через границу WASM ↔ JS ходят только редкие `UiCommand` и снэпшоты `HudSnapshot` на 5–10 Гц.
+- `crates/ui-bevy` (`rlib`) реализует единый кроссплатформенный игровой UI (`bevy_ui` + `bevy_ui_widgets` + `bevy_feathers`) поверх тех же контрактов `crates/protocol`, одинаково работая в Web, Native Linux и будущем Android.
+- В **Web (`app-web` + `apps/game-client`)**: `wgpu` рендерит сцену и `bevy_ui` напрямую в `<canvas id="game-canvas">` (Zero-Copy); React-слой отвечает только за потоковый прелоадер **`SR2 Loading...`** (и в Фазе 6 — за мост к Midnight TS SDK / Lace).
 - В **Native Linux (`app-desktop`)** и **Android (`app-android`)**: прямой нативный рендер (Vulkan/GLES) без WebView-прослоек; взаимодействие с UI и блокчейном идёт через те же доменные контракты (`protocol`, `ChainAdapter`).
 
 ---
@@ -96,25 +98,28 @@
   - **Subtask 0.3.1:** Реализовать фиксированный шаг симуляции (15 Гц и 60 Гц) с визуальной интерполяцией и расчётом SHA-256 хэша позиций/скоростей всех 300 тел.
   - **Subtask 0.3.2:** Прогнать 1000 фиксированных тиков с одним seed в **Chromium**, **Firefox** и **Native Linux (`x86_64`)** — убедиться в бит-в-бит совпадении итогового SHA-256 хэша между всеми тремя средами.
   - **Subtask 0.3.3:** Замерить время 1 тика (цель: `< 8 мс`), 1% Low FPS, вес релизного WASM после `wasm-opt -Oz + Brotli` и время инкрементальной пересборки (WASM и Linux).
-- **Task 0.4: Дымовой тест Midnight (On-Chain Counter)**
+- **Task 0.4: Дымовой тест Midnight (On-Chain Counter) — *[ОТЛОЖЕНО до отдельной команды]***
   - **Subtask 0.4.1:** Написать минимальный Compact-контракт `counter-smoke` с одним публичным полем `count: Counter` и действием `increment()`.
   - **Subtask 0.4.2:** Скомпилировать контракт, поднять локальный Proof Server (`docker-compose.yml`), подключить сгенерированные TS-биндинги и Midnight SDK в `apps/game-client`.
   - **Subtask 0.4.3:** Добавить в React-панель кнопку «Connect Wallet» и кнопку «Increment On-Chain Counter» с отображением текущего значения из блокчейна.
   - **Subtask 0.4.4:** Зафиксировать рабочую конфигурацию Vite для двух WASM (Bevy + Midnight) и заморозить крипто-слой до Фазы 6 (на нативных таргетах использовать `MockChainAdapter`).
 
-### Phase 1: Фундамент ("The Walking Cube")
-**Goal:** Отделённая от рендера симуляция и базовое управление юнитом на плоскости в RTS-режиме.
-**Deliverable:** Выделяемый куб-юнит, едущий по клику на плоской карте (Web + Linux); симуляция проходит headless-тесты через `cargo test`.
+### Phase 1: Фундамент ("Walking Cube + P2P WebRTC + `bevy_ui`")
+**Goal:** Отделённая от рендера арена с «ходячими кубами» (фиксированный тик **15 Гц** + интерполяция), ранний P2P-мультиплеер WebRTC (`matchbox_socket`) без жёсткого лимита пиров (целевой ориентир матча — до 6 участников включая ботов), единый игровой HUD на `bevy_ui`/`bevy_feathers` и задел для переключения камер (`Space`: RTS ↔ First-Person).
+**Deliverable:** Несколько окон браузера (и нативный Linux) подключаются в одну P2P-комнату по `Room ID` (ввод через `bevy_ui` `text_input`); каждому игроку выдаётся цветной куб в случайной точке квадратного поля; игрок управляет своим кубом (`WASD`), переключает камеру (`Space`) и в реальном времени видит движения остальных участников. В Web остаётся потоковый прелоадер `SR2 Loading...` + `<canvas>`.
 
-- **Task 1.1: Чистое ядро (`crates/simulation`)**
-  - **Subtask 1.1.1:** Вынести ECS-компоненты (`UnitId`, `SimTransform`, `Velocity`, `Health`, `MoveTarget`) и шаг `rapier3d` в `crates/simulation` без зависимостей от графики.
-  - **Subtask 1.1.2:** Настроить целочисленную / fixed-point арифметику для игровых статов (HP, ресурсы, кулдауны), `libm` для трансцендентных функций и детерминированный PRNG (`rand_chacha`).
-- **Task 1.2: Рендер-клиент (`crates/client-bevy`)**
-  - **Subtask 1.2.1:** Реализовать синхронизацию сущностей `simulation -> Bevy-меши` с интерполяцией `Lerp(prev, curr, alpha)` между тиками.
-  - **Subtask 1.2.2:** Реализовать стратегическую RTS-камеру (панорамирование, зум, вращение) и рейкаст клика по земле.
-- **Task 1.3: Выделение и базовые приказы**
-  - **Subtask 1.3.1:** Реализовать выделение юнита кликом / рамкой и приказ перемещения в точку.
-  - **Subtask 1.3.2:** Передавать данные о выделенном юните в HUD через `HudSnapshot`.
+- **Task 1.1: Чистое ядро арены (`crates/protocol` + `crates/simulation`)**
+  - **Subtask 1.1.1:** Реализовать в `crates/simulation` квадратное тестовое поле (`ArenaSim`) на фиксированном тике **15 Гц**, игроков в `BTreeMap<PlayerId, ...>`, детерминированный спавн цветного куба (`ChaCha8Rng`), движение `WASD` через `libm` (без `std`-тригонометрии) и столкновения/границы поля.
+  - **Subtask 1.1.2:** Добавить сериализуемый `ArenaSnapshot` для позднего подключения в комнату (`join-in-progress`), канонический SHA-256 хэш и headless unit-тесты (`just test-rust`).
+- **Task 1.2: WebRTC P2P-комната (`crates/networking` + `matchbox_server`)**
+  - **Subtask 1.2.1:** Подключить `matchbox_socket` (WebRTC DataChannels для Web и Native Linux с `rustls`) без жёсткого лимита пиров (рабочий ориентир — 6 игроков) + детерминированный Host Election и локальный сигналинг (`just signaling`).
+  - **Subtask 1.2.2:** Реализовать синхронизацию входа/выхода игроков (выдача цвета и позиции спавна, передача `ArenaSnapshot` новым пирам) и рассылку команд/вводов движения по WebRTC с периодической сверкой SHA-256.
+- **Task 1.3: 3D-сцена, камеры и единый `bevy_ui` HUD (`crates/client-bevy` + `crates/ui-bevy`)**
+  - **Subtask 1.3.1:** Отобразить квадратное поле и цветные кубы всех подключённых игроков с визуальной интерполяцией `Lerp(prev, curr, alpha)` между 15 Гц тиками.
+  - **Subtask 1.3.2:** Реализовать переключение камеры по `Space` (стратегический RTS-вид сверху ↔ вид от первого лица из своего куба — задел для Фазы 2).
+  - **Subtask 1.3.3:** Реализовать единый HUD на `bevy_ui` / `bevy_feathers` (поле ввода `Room ID` через официальный `text_input`, кнопки `Join`/`Leave`/`Solo`, список игроков с цветами, режим камеры, FPS/тик/хэш) для Web и Linux; в `apps/game-client` оставить только прелоадер `SR2 Loading...` и `<canvas>`.
+- **Task 1.4: RTS выделение и клик-приказы поверх P2P**
+  - **Subtask 1.4.1:** Реализовать рейкаст клика по земле, выделение юнита кликом/рамкой и приказ перемещения в точку в RTS-режиме с синхронизацией по P2P.
 
 ### Phase 2: Прямое управление ("The Pilot")
 **Goal:** Переключение между стратегическим режимом и прямым управлением выбранным роботом (`WASD` + стрельба).
@@ -129,9 +134,7 @@
 
 ### Phase 3: База, экономика и конструктор ("The Engineer")
 **Goal:** Полный цикл «добыча ресурсов → пауза на базе → сборка чертежа модульного робота → производство».
-**Deliverable:** Открывается конструктор роботов с живым 3D-превью из Bevy; собранный чертёж сходит с конвейера базы.
-
-> **Архитектурный чекпоинт перед стартом Фазы 3:** принять окончательное решение по UI-слою — перенести игровой HUD и Конструктор в единый кроссплатформенный Bevy UI (`bevy_ui` / `bevy_feathers`, оставив в Web только тонкий TS-мост для Midnight/Lace) либо поддерживать React-версию для Web и Bevy UI для Linux/Android поверх `crates/protocol`.
+**Deliverable:** Открывается конструктор роботов на `bevy_ui` с живым 3D-превью из Bevy (`RenderTarget::Image`); собранный чертёж сходит с конвейера базы.
 
 - **Task 3.1: Схема модульного робота**
   - **Subtask 3.1.1:** Описать JSON/Rust-схему чертежа в `crates/protocol` (шасси + корпус + слоты оружия + модули) и пересчёт массы, скорости, HP и стоимости.
