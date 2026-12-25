@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import initWasm, {
   poll_hud_snapshot,
   run_determinism_bench,
@@ -26,19 +26,6 @@ declare global {
     };
   }
 }
-
-const MOCK_PARTS = Array.from({ length: 24 }, (_, idx) => ({
-  id: `SR2-MOD-${String(idx + 1).padStart(2, "0")}`,
-  name: [
-    "Hover Chassis Mk.I",
-    "Tracked Hull Mk.II",
-    "Plasma Turret",
-    "Laser Cannon",
-    "Missile Pod",
-    "Repair Drone Bay",
-  ][idx % 6],
-  massKg: 120 + idx * 35,
-}));
 
 function formatMb(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
@@ -191,8 +178,11 @@ function bootEngineOnce(): Promise<void> {
         detail: "Starting Bevy 3D canvas...",
       });
 
+      const initialRoom = params.get("room") ?? undefined;
+      const signalingUrl = params.get("signaling") ?? undefined;
+
       try {
-        start_web_app("#game-canvas");
+        start_web_app("#game-canvas", initialRoom, signalingUrl);
       } catch (err) {
         // winit on web intentionally throws a control-flow exception to hand off the event loop.
         const msg = err instanceof Error ? err.message : String(err);
@@ -201,7 +191,7 @@ function bootEngineOnce(): Promise<void> {
         }
       }
 
-      // Poll Bevy -> Zustand telemetry at 10 Hz
+      // Keep debug telemetry store updated at 10 Hz (game HUD itself is rendered inside Bevy via bevy_ui)
       window.setInterval(() => {
         const raw = poll_hud_snapshot();
         if (raw) {
@@ -235,54 +225,7 @@ function bootEngineOnce(): Promise<void> {
 export function App() {
   const engineReady = useHudStore((s) => s.engineReady);
   const error = useHudStore((s) => s.error);
-  const snapshot = useHudStore((s) => s.snapshot);
-
   const [progress, setProgress] = useState<LoadingProgress>(lastProgress);
-  const [seedInput, setSeedInput] = useState("1592590337");
-  const [noteInput, setNoteInput] = useState("");
-
-  const hoveredPanelsRef = useRef(0);
-  const focusedInputsRef = useRef(0);
-  const lastCaptureSentRef = useRef(false);
-
-  const syncCaptureFlag = useCallback(() => {
-    const shouldCapture = hoveredPanelsRef.current > 0 || focusedInputsRef.current > 0;
-    if (shouldCapture !== lastCaptureSentRef.current) {
-      lastCaptureSentRef.current = shouldCapture;
-      dispatchCommand({ type: "set_ui_captures_input", captured: shouldCapture });
-    }
-  }, []);
-
-  const panelHandlers = {
-    onPointerEnter: () => {
-      hoveredPanelsRef.current += 1;
-      syncCaptureFlag();
-    },
-    onPointerLeave: () => {
-      hoveredPanelsRef.current = Math.max(0, hoveredPanelsRef.current - 1);
-      syncCaptureFlag();
-    },
-    onWheel: (e: React.WheelEvent) => {
-      e.stopPropagation();
-    },
-    onKeyDown: (e: React.KeyboardEvent) => {
-      e.stopPropagation();
-    },
-    onKeyUp: (e: React.KeyboardEvent) => {
-      e.stopPropagation();
-    },
-  };
-
-  const inputFocusHandlers = {
-    onFocus: () => {
-      focusedInputsRef.current += 1;
-      syncCaptureFlag();
-    },
-    onBlur: () => {
-      focusedInputsRef.current = Math.max(0, focusedInputsRef.current - 1);
-      syncCaptureFlag();
-    },
-  };
 
   useEffect(() => {
     let cancelled = false;
@@ -313,28 +256,6 @@ export function App() {
     ? Math.min(100, Math.round((progress.loadedBytes / progress.totalBytes!) * 100))
     : null;
   const isLoading = !error && !engineReady;
-  const isHudVisible = Boolean(error || engineReady);
-
-  const handleTogglePause = () => {
-    dispatchCommand({ type: "set_paused", paused: !snapshot.paused });
-  };
-
-  const handleRespawn = () => {
-    const parsed = Number.parseInt(seedInput, 10);
-    const seed = Number.isFinite(parsed) && parsed >= 0 ? parsed : snapshot.seed + 1;
-    setSeedInput(String(seed));
-    dispatchCommand({ type: "respawn_cubes", seed, count: 300 });
-  };
-
-  const handleNextSeedRespawn = () => {
-    const nextSeed = snapshot.seed + 1;
-    setSeedInput(String(nextSeed));
-    dispatchCommand({ type: "respawn_cubes", seed: nextSeed, count: 300 });
-  };
-
-  const handleTickRate = (hz: number) => {
-    dispatchCommand({ type: "set_tick_rate", tick_rate_hz: hz });
-  };
 
   return (
     <div className="viewport">
@@ -362,121 +283,14 @@ export function App() {
         </div>
       </div>
 
-      <div className={isHudVisible ? "hud-overlay visible" : "hud-overlay"}>
-        <section className="hud-panel" data-testid="telemetry-panel" {...panelHandlers}>
-          <div className="hud-title-row">
-            <h1>SR2 Phase 0.2 — Bevy + React Bridge</h1>
-            <span className={snapshot.paused ? "badge paused" : "badge"}>
-              {snapshot.paused ? "PAUSED" : `${snapshot.tick_rate_hz} Hz`}
-            </span>
+      {error && (
+        <div className="boot-error-backdrop" role="alert">
+          <div className="boot-error-card">
+            <h1>SR2 Boot Error</h1>
+            <pre className="hud-error">{error}</pre>
           </div>
-
-          {error && <pre className="hud-error">Error: {error}</pre>}
-
-          <div className="telemetry-grid">
-            <div className="metric">
-              <span>FPS</span>
-              <strong data-testid="metric-fps">{snapshot.fps.toFixed(1)}</strong>
-            </div>
-            <div className="metric">
-              <span>Sim tick</span>
-              <strong data-testid="metric-sim-ms">{snapshot.sim_tick_ms.toFixed(2)} ms</strong>
-            </div>
-            <div className="metric">
-              <span>Tick #</span>
-              <strong data-testid="metric-tick">{snapshot.tick}</strong>
-            </div>
-            <div className="metric">
-              <span>Bodies</span>
-              <strong data-testid="metric-bodies">{snapshot.body_count}</strong>
-            </div>
-            <div className="metric">
-              <span>Cam dist</span>
-              <strong data-testid="metric-cam-dist">{snapshot.camera_distance.toFixed(1)}</strong>
-            </div>
-            <div className="metric">
-              <span>Cam yaw</span>
-              <strong data-testid="metric-cam-yaw">{snapshot.camera_yaw_deg.toFixed(0)}°</strong>
-            </div>
-          </div>
-
-          <div className="hash-row">
-            SHA-256: <span data-testid="metric-hash">{snapshot.state_hash.slice(0, 24) || "—"}…</span>
-          </div>
-
-          <div className="controls-row">
-            <button type="button" className="btn" onClick={handleTogglePause}>
-              {snapshot.paused ? "Resume" : "Pause"}
-            </button>
-            <button type="button" className="btn" onClick={handleRespawn}>
-              Respawn (Seed)
-            </button>
-            <button type="button" className="btn" onClick={handleNextSeedRespawn}>
-              Seed +1
-            </button>
-          </div>
-
-          <div className="controls-row">
-            <button
-              type="button"
-              className={snapshot.tick_rate_hz === 15 ? "btn active" : "btn"}
-              onClick={() => handleTickRate(15)}
-            >
-              15 Hz
-            </button>
-            <button
-              type="button"
-              className={snapshot.tick_rate_hz === 60 ? "btn active" : "btn"}
-              onClick={() => handleTickRate(60)}
-            >
-              60 Hz
-            </button>
-          </div>
-
-          <div className="seed-row">
-            <label htmlFor="seed-input">Seed:</label>
-            <input
-              id="seed-input"
-              className="text-input"
-              value={seedInput}
-              onChange={(e) => setSeedInput(e.target.value)}
-              {...inputFocusHandlers}
-            />
-          </div>
-
-          <div className="hint">Canvas: drag / WASD to orbit, wheel to zoom, Space pause, R respawn.</div>
-        </section>
-
-        <section className="hud-panel" data-testid="input-isolation-panel" {...panelHandlers}>
-          <div className="hud-title-row">
-            <h2>Input Isolation Test (0.2.4)</h2>
-            <span className={snapshot.ui_captures_input ? "badge captured" : "badge"}>
-              {snapshot.ui_captures_input ? "UI CAPTURED" : "CANVAS ACTIVE"}
-            </span>
-          </div>
-
-          <input
-            type="text"
-            className="text-input"
-            data-testid="isolation-input"
-            placeholder="Type WASD / Space / R here — camera must stay still"
-            value={noteInput}
-            onChange={(e) => setNoteInput(e.target.value)}
-            {...inputFocusHandlers}
-          />
-
-          <div className="scroll-list" data-testid="isolation-scroll-list">
-            {MOCK_PARTS.map((part) => (
-              <div key={part.id} className="scroll-item">
-                <span>
-                  {part.id} · {part.name}
-                </span>
-                <span>{part.massKg} kg</span>
-              </div>
-            ))}
-          </div>
-        </section>
-      </div>
+        </div>
+      )}
     </div>
   );
 }

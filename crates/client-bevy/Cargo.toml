@@ -9,6 +9,8 @@ license.workspace = true
 [dependencies]
 sr2-protocol = { path = "../protocol" }
 sr2-simulation = { path = "../simulation" }
+sr2-networking = { path = "../networking" }
+sr2-ui-bevy = { path = "../ui-bevy" }
 bevy = { workspace = true }
 serde_json = { workspace = true }
 

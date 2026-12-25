@@ -1149,6 +1149,7 @@ dependencies = [
  "bevy_render",
  "bevy_shader",
  "bevy_shape",
+ "bevy_sprite_render",
  "bevy_transform",
  "bevy_utils",
  "bytemuck",
@@ -1309,6 +1310,8 @@ dependencies = [
  "bevy_time",
  "bevy_transform",
  "bevy_ui",
+ "bevy_ui_render",
+ "bevy_ui_widgets",
  "bevy_utils",
  "bevy_window",
  "bevy_winit",
@@ -6378,8 +6381,10 @@ version = "0.1.0"
 dependencies = [
  "bevy",
  "serde_json",
+ "sr2-networking",
  "sr2-protocol",
  "sr2-simulation",
+ "sr2-ui-bevy",
  "wgpu",
 ]
 
@@ -6415,6 +6420,14 @@ dependencies = [
  "rapier3d",
  "serde",
  "sha2",
+ "sr2-protocol",
+]
+
+[[package]]
+name = "sr2-ui-bevy"
+version = "0.1.0"
+dependencies = [
+ "bevy",
  "sr2-protocol",
 ]
 

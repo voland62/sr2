@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use async_tungstenite::tungstenite::Message;
 use async_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use futures::channel::mpsc::{UnboundedSender, unbounded};
-use futures::{SinkExt, StreamExt};
+use futures::StreamExt;
 use matchbox_protocol::{JsonPeerEvent, JsonPeerRequest, PeerId};
 use smol::net::{TcpListener, TcpStream};
 use uuid::Uuid;

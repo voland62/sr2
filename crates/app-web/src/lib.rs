@@ -2,7 +2,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sr2_client_bevy::{BridgeHandle, DEFAULT_CUBE_COUNT, DEFAULT_TICK_RATE_HZ};
-use sr2_protocol::{PlatformConfig, RenderBackend, UiCommand};
+use sr2_protocol::{AppSceneMode, DEFAULT_SIGNALING_URL, PlatformConfig, RenderBackend, UiCommand};
 use wasm_bindgen::prelude::*;
 
 static WEB_BRIDGE: OnceLock<BridgeHandle> = OnceLock::new();
@@ -33,20 +33,29 @@ pub fn run_determinism_bench(
     serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string())
 }
 
-/// Starts the Bevy 3D application bound to the target HTML `<canvas>` selector.
+/// Starts the Bevy 3D application (Walking Cube Arena + unified `bevy_ui` HUD) bound to `<canvas>`.
 #[wasm_bindgen]
-pub fn start_web_app(canvas_selector: String) {
+pub fn start_web_app(
+    canvas_selector: String,
+    initial_room: Option<String>,
+    signaling_url: Option<String>,
+) {
     let bridge = web_bridge().clone();
     let config = PlatformConfig {
         title: "SR2 Clone (Web)".to_string(),
         canvas_selector: Some(canvas_selector),
         render_backend: RenderBackend::Auto,
+        scene_mode: AppSceneMode::Arena,
+        initial_room_id: initial_room.filter(|s| !s.trim().is_empty()),
+        signaling_url: signaling_url
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_SIGNALING_URL.to_string()),
         ..PlatformConfig::default()
     };
     sr2_client_bevy::build_app(config, bridge).run();
 }
 
-/// Sends a serialized `UiCommand` from React into the Bevy simulation loop.
+/// Sends a serialized `UiCommand` from JS/debug hooks into the Bevy simulation loop.
 #[wasm_bindgen]
 pub fn send_ui_command(command_json: String) -> Result<(), JsValue> {
     let cmd: UiCommand = serde_json::from_str(&command_json)

@@ -1,5 +1,15 @@
 import { create } from "zustand";
 
+export type CameraMode = "strategic" | "first_person";
+export type NetConnectionState = "solo" | "connecting" | "connected" | "error";
+
+export interface PlayerHudInfo {
+  id: number;
+  color_index: number;
+  is_local: boolean;
+  is_host: boolean;
+}
+
 export interface HudSnapshot {
   tick: number;
   tick_rate_hz: number;
@@ -12,13 +22,29 @@ export interface HudSnapshot {
   camera_yaw_deg: number;
   seed: number;
   state_hash: string;
+  scene_mode?: "arena" | "bench_cubes";
+  camera_mode?: CameraMode;
+  room_id?: string;
+  signaling_url?: string;
+  net_state?: NetConnectionState;
+  net_error?: string | null;
+  local_player_id?: number | null;
+  host_player_id?: number | null;
+  is_host?: boolean;
+  peer_count?: number;
+  sync_ok?: boolean;
+  players?: PlayerHudInfo[];
 }
 
 export type UiCommand =
   | { type: "set_paused"; paused: boolean }
   | { type: "respawn_cubes"; seed: number; count: number }
   | { type: "set_ui_captures_input"; captured: boolean }
-  | { type: "set_tick_rate"; tick_rate_hz: number };
+  | { type: "set_tick_rate"; tick_rate_hz: number }
+  | { type: "join_room"; room_id: string; signaling_url: string }
+  | { type: "leave_room" }
+  | { type: "toggle_camera_mode" }
+  | { type: "set_camera_mode"; mode: CameraMode };
 
 interface HudState {
   engineReady: boolean;
@@ -34,13 +60,25 @@ const initialSnapshot: HudSnapshot = {
   tick_rate_hz: 15,
   fps: 0,
   sim_tick_ms: 0,
-  body_count: 300,
+  body_count: 1,
   paused: false,
   ui_captures_input: false,
-  camera_distance: 28,
-  camera_yaw_deg: 37,
-  seed: 0x5eed0001,
+  camera_distance: 42,
+  camera_yaw_deg: 0,
+  seed: 0,
   state_hash: "",
+  scene_mode: "arena",
+  camera_mode: "strategic",
+  room_id: "arena-1",
+  signaling_url: "ws://127.0.0.1:3536",
+  net_state: "solo",
+  net_error: null,
+  local_player_id: null,
+  host_player_id: null,
+  is_host: true,
+  peer_count: 0,
+  sync_ok: true,
+  players: [],
 };
 
 export const useHudStore = create<HudState>((set) => ({
