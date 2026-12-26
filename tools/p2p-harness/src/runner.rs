@@ -99,12 +99,18 @@ pub struct RepeatAggregateEntry {
     pub min_snapshot_coverage: DistributionStats,
     pub exact_diff_ticks: DistributionStats,
     pub hash_checks_sent_total: u64,
+    pub hash_checks_expected_total: u64,
     pub hash_checks_received_total: u64,
     pub hash_checks_matched_total: u64,
     pub hash_checks_equal_total: u64,
     pub hash_checks_mismatched_total: u64,
+    pub hash_checks_duplicated_total: u64,
+    pub hash_checks_expired_total: u64,
+    pub hash_checks_wrong_host_total: u64,
+    pub hash_checks_stale_epoch_total: u64,
     pub hash_checks_skipped_total: u64,
     pub overall_match_rate: Option<f64>,
+    pub overall_coverage: Option<f64>,
     pub overall_matched_ratio_of_received: Option<f64>,
 }
 
@@ -257,10 +263,15 @@ fn aggregate_repeat_summary(outcomes: &[ScenarioOutcome]) -> BTreeMap<String, Re
         let mut exact_diff_samples = Vec::new();
 
         let mut hc_sent = 0u64;
+        let mut hc_expected = 0u64;
         let mut hc_recv = 0u64;
         let mut hc_matched = 0u64;
         let mut hc_eq = 0u64;
         let mut hc_neq = 0u64;
+        let mut hc_dup = 0u64;
+        let mut hc_exp = 0u64;
+        let mut hc_wrong_host = 0u64;
+        let mut hc_stale_epoch = 0u64;
         let mut hc_skipped = 0u64;
 
         for o in &group {
@@ -329,16 +340,26 @@ fn aggregate_repeat_summary(outcomes: &[ScenarioOutcome]) -> BTreeMap<String, Re
 
             for rep in o.hash_checks.values() {
                 hc_sent += rep.sent;
+                hc_expected += rep.expected_checks;
                 hc_recv += rep.received;
                 hc_matched += rep.matched_tick;
                 hc_eq += rep.equal;
                 hc_neq += rep.mismatched;
+                hc_dup += rep.duplicated;
+                hc_exp += rep.expired;
+                hc_wrong_host += rep.ignored_wrong_host;
+                hc_stale_epoch += rep.ignored_stale_epoch;
                 hc_skipped += rep.skipped_tick_mismatch;
             }
         }
 
         let overall_match_rate = if hc_matched > 0 {
             Some(hc_eq as f64 / hc_matched as f64)
+        } else {
+            None
+        };
+        let overall_coverage = if hc_expected > 0 {
+            Some(hc_matched as f64 / hc_expected as f64)
         } else {
             None
         };
@@ -365,12 +386,18 @@ fn aggregate_repeat_summary(outcomes: &[ScenarioOutcome]) -> BTreeMap<String, Re
                 min_snapshot_coverage: DistributionStats::from_samples(&min_cov_samples, "ratio"),
                 exact_diff_ticks: DistributionStats::from_samples(&exact_diff_samples, "ticks"),
                 hash_checks_sent_total: hc_sent,
+                hash_checks_expected_total: hc_expected,
                 hash_checks_received_total: hc_recv,
                 hash_checks_matched_total: hc_matched,
                 hash_checks_equal_total: hc_eq,
                 hash_checks_mismatched_total: hc_neq,
+                hash_checks_duplicated_total: hc_dup,
+                hash_checks_expired_total: hc_exp,
+                hash_checks_wrong_host_total: hc_wrong_host,
+                hash_checks_stale_epoch_total: hc_stale_epoch,
                 hash_checks_skipped_total: hc_skipped,
                 overall_match_rate,
+                overall_coverage,
                 overall_matched_ratio_of_received,
             },
         );

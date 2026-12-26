@@ -6,7 +6,11 @@ pub mod session;
 pub mod signaling;
 
 pub use matchbox_socket::PeerId;
-pub use session::{ArenaNetSession, SessionEvent};
+pub use session::{
+    ArenaNetSession, HASH_CHECK_TICK_INTERVAL, HASH_HISTORY_CAPACITY, HashCheckResolution,
+    PENDING_CHECK_EXPIRY_TICKS, PENDING_CHECK_MAX_FUTURE_TICKS, PENDING_HASH_CHECK_CAPACITY,
+    SYNC_STALE_AFTER_TICKS, SessionEvent,
+};
 use matchbox_socket::{PeerState, RtcIceServerConfig, WebRtcSocket};
 use sr2_protocol::{DEFAULT_ROOM_ID, NetConnectionState, NetMessage, PlayerId, fnv1a_64};
 

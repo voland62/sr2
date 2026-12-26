@@ -2,6 +2,7 @@ import { create } from "zustand";
 
 export type CameraMode = "strategic" | "first_person";
 export type NetConnectionState = "solo" | "connecting" | "connected" | "error";
+export type SyncStatus = "unknown" | "synced" | "diverged" | "stale" | "recovering";
 
 export interface PlayerHudInfo {
   id: number;
@@ -33,6 +34,8 @@ export interface HudSnapshot {
   is_host?: boolean;
   peer_count?: number;
   sync_ok?: boolean;
+  sync_status?: SyncStatus;
+  sync_last_checked_tick?: number | null;
   players?: PlayerHudInfo[];
 }
 
@@ -77,7 +80,9 @@ const initialSnapshot: HudSnapshot = {
   host_player_id: null,
   is_host: true,
   peer_count: 0,
-  sync_ok: true,
+  sync_ok: false,
+  sync_status: "unknown",
+  sync_last_checked_tick: null,
   players: [],
 };
 

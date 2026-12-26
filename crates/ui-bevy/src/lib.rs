@@ -564,7 +564,7 @@ fn sync_hud_text_and_roster(
         } else {
             "--"
         };
-        let sync_tag = if snap.sync_ok { "SYNC" } else { "DESYNC!" };
+        let sync_tag = snap.sync_status.label();
         telemetry.0 = format!(
             "FPS: {:.0} | Tick: {} ({}Hz) | Peers: {}\nHash: {}... [{}]",
             snap.fps, snap.tick, snap.tick_rate_hz, snap.peer_count, hash_short, sync_tag

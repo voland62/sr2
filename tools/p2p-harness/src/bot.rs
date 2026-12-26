@@ -135,7 +135,7 @@ pub fn run_bot(args: &[String]) -> ExitCode {
                 session.sim().tick,
                 session.peer_count(),
                 host_str,
-                if session.sync_ok() { "OK" } else { "DESYNC" },
+                session.sync_status().label(),
                 roster.join(", "),
             );
 

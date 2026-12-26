@@ -6,9 +6,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use sr2_networking::{ArenaNetSession, NetTrafficStats, SessionEvent};
+use sr2_networking::{ArenaNetSession, HashCheckResolution, NetTrafficStats, SessionEvent};
 use sr2_protocol::{
     ArenaSnapshot, DEFAULT_ROOM_ID, DEFAULT_SIGNALING_URL, MoveInput, NetConnectionState, PlayerId,
+    SyncDiagnostics, SyncStatus,
 };
 
 use crate::bot::DEFAULT_TICK_RATE_HZ;
@@ -66,6 +67,35 @@ fn default_true() -> bool {
     true
 }
 
+/// Serializable mirror of [`HashCheckResolution`] for JSONL artifacts and peer streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerHashResolution {
+    MatchedEqual,
+    MatchedDiverged,
+    QueuedEarly,
+    Duplicate,
+    ExpiredOutOfWindow,
+    IgnoredWrongHost,
+    IgnoredStaleEpoch,
+    IgnoredSelf,
+}
+
+impl From<HashCheckResolution> for PeerHashResolution {
+    fn from(value: HashCheckResolution) -> Self {
+        match value {
+            HashCheckResolution::MatchedEqual => Self::MatchedEqual,
+            HashCheckResolution::MatchedDiverged => Self::MatchedDiverged,
+            HashCheckResolution::QueuedEarly => Self::QueuedEarly,
+            HashCheckResolution::Duplicate => Self::Duplicate,
+            HashCheckResolution::ExpiredOutOfWindow => Self::ExpiredOutOfWindow,
+            HashCheckResolution::IgnoredWrongHost => Self::IgnoredWrongHost,
+            HashCheckResolution::IgnoredStaleEpoch => Self::IgnoredStaleEpoch,
+            HashCheckResolution::IgnoredSelf => Self::IgnoredSelf,
+        }
+    }
+}
+
 /// Synchronous acknowledgment emitted on `stdout` for each `PeerRequest`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerResponse {
@@ -109,6 +139,8 @@ pub struct PeerStatusSnapshot {
     pub tick: u64,
     pub tick_rate_hz: u32,
     pub sync_ok: bool,
+    pub sync_status: SyncStatus,
+    pub sync_diagnostics: SyncDiagnostics,
     pub synced_from_host: bool,
     pub state_hash: String,
     pub player_count: usize,
@@ -134,11 +166,7 @@ pub struct PeerMetricsSnapshot {
     pub tx_bytes: u64,
     pub rx_bytes: u64,
     pub per_peer_traffic: BTreeMap<PlayerId, PeerTrafficRecord>,
-    pub hash_checks_sent: u64,
-    pub hash_checks_received: u64,
-    pub hash_checks_matched_tick: u64,
-    pub hash_checks_equal: u64,
-    pub hash_checks_mismatched: u64,
+    pub sync_diagnostics: SyncDiagnostics,
     pub rss_kb: Option<u64>,
 }
 
@@ -163,6 +191,8 @@ pub enum PeerEvent {
         peer_count: usize,
         connected_player_ids: Vec<PlayerId>,
         sync_ok: bool,
+        sync_status: SyncStatus,
+        sync_diagnostics: SyncDiagnostics,
         synced_from_host: bool,
         state_hash: String,
         snapshot: ArenaSnapshot,
@@ -226,9 +256,19 @@ pub enum PeerEvent {
         local_tick: u64,
         remote_hash: String,
         local_hash_if_matched: Option<String>,
-        matched_tick: bool,
-        hashes_equal: Option<bool>,
-        sync_ok_after: bool,
+        resolution: PeerHashResolution,
+        status_after: SyncStatus,
+    },
+    StateHashCheckResolved {
+        wall_ms: u64,
+        tick: u64,
+        from_player: PlayerId,
+        remote_tick: u64,
+        local_tick: u64,
+        remote_hash: String,
+        local_hash_if_matched: Option<String>,
+        resolution: PeerHashResolution,
+        status_after: SyncStatus,
     },
     HostChanged {
         wall_ms: u64,
@@ -251,45 +291,7 @@ pub enum PeerStdoutLine {
     Event(PeerEvent),
 }
 
-#[derive(Debug, Default)]
-pub struct HashCheckLocalCounters {
-    pub sent: u64,
-    pub received: u64,
-    pub matched_tick: u64,
-    pub equal: u64,
-    pub mismatched: u64,
-}
-
-impl HashCheckLocalCounters {
-    pub fn record_session_event(&mut self, ev: &SessionEvent) {
-        match ev {
-            SessionEvent::StateHashCheckSent { .. } => self.sent += 1,
-            SessionEvent::StateHashCheckReceived {
-                matched_tick,
-                hashes_equal,
-                ..
-            } => {
-                self.received += 1;
-                if *matched_tick {
-                    self.matched_tick += 1;
-                    match hashes_equal {
-                        Some(true) => self.equal += 1,
-                        Some(false) => self.mismatched += 1,
-                        None => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-pub fn session_event_to_peer_event(
-    ev: SessionEvent,
-    wall_ms: u64,
-    tick: u64,
-    sync_ok: bool,
-) -> PeerEvent {
+pub fn session_event_to_peer_event(ev: SessionEvent, wall_ms: u64, tick: u64) -> PeerEvent {
     match ev {
         SessionEvent::LocalAssigned { peer_id, player_id } => PeerEvent::LocalAssigned {
             wall_ms,
@@ -364,8 +366,8 @@ pub fn session_event_to_peer_event(
             local_tick,
             remote_hash,
             local_hash_if_matched,
-            matched_tick,
-            hashes_equal,
+            resolution,
+            status_after,
         } => PeerEvent::StateHashCheckReceived {
             wall_ms,
             tick,
@@ -374,9 +376,27 @@ pub fn session_event_to_peer_event(
             local_tick,
             remote_hash,
             local_hash_if_matched,
-            matched_tick,
-            hashes_equal,
-            sync_ok_after: sync_ok,
+            resolution: resolution.into(),
+            status_after,
+        },
+        SessionEvent::StateHashCheckResolved {
+            from_player,
+            remote_tick,
+            local_tick,
+            remote_hash,
+            local_hash_if_matched,
+            resolution,
+            status_after,
+        } => PeerEvent::StateHashCheckResolved {
+            wall_ms,
+            tick,
+            from_player,
+            remote_tick,
+            local_tick,
+            remote_hash,
+            local_hash_if_matched,
+            resolution: resolution.into(),
+            status_after,
         },
         SessionEvent::HostChanged { previous, current } => PeerEvent::HostChanged {
             wall_ms,
@@ -409,6 +429,8 @@ pub fn build_tick_snapshot_event(session: &ArenaNetSession, wall_ms: u64) -> Pee
         peer_count: session.peer_count(),
         connected_player_ids,
         sync_ok: session.sync_ok(),
+        sync_status: session.sync_status(),
+        sync_diagnostics: session.sync_diagnostics(),
         synced_from_host: session.synced_from_host(),
         state_hash: session.sim().state_hash_hex(),
         snapshot: session.sim().to_snapshot(),
@@ -442,6 +464,8 @@ pub fn build_status_snapshot(
         tick: session.sim().tick,
         tick_rate_hz: session.sim().tick_rate_hz,
         sync_ok: session.sync_ok(),
+        sync_status: session.sync_status(),
+        sync_diagnostics: session.sync_diagnostics(),
         synced_from_host: session.synced_from_host(),
         state_hash: session.sim().state_hash_hex(),
         player_count: session.players().len(),
@@ -453,7 +477,6 @@ pub fn build_metrics_snapshot(
     ticks_executed: u64,
     wall_ms: u64,
     paused: bool,
-    hash_counters: &HashCheckLocalCounters,
 ) -> PeerMetricsSnapshot {
     let traffic = session
         .traffic_stats()
@@ -485,11 +508,7 @@ pub fn build_metrics_snapshot(
         tx_bytes: traffic.tx_bytes,
         rx_bytes: traffic.rx_bytes,
         per_peer_traffic,
-        hash_checks_sent: hash_counters.sent,
-        hash_checks_received: hash_counters.received,
-        hash_checks_matched_tick: hash_counters.matched_tick,
-        hash_checks_equal: hash_counters.equal,
-        hash_checks_mismatched: hash_counters.mismatched,
+        sync_diagnostics: session.sync_diagnostics(),
         rss_kb: read_self_rss_kb(),
     }
 }
@@ -578,7 +597,6 @@ pub fn run_peer(args: &[String]) -> ExitCode {
         i += 1;
     }
 
-    // Spawn dedicated non-blocking stdin reader thread so network polling never stalls.
     let (cmd_tx, cmd_rx) = mpsc::channel::<StdinMsg>();
     thread::Builder::new()
         .name(format!("peer-stdin-{peer_name}"))
@@ -614,7 +632,6 @@ pub fn run_peer(args: &[String]) -> ExitCode {
     };
     let mut paused = false;
     let mut ticks_executed = 0u64;
-    let mut hash_counters = HashCheckLocalCounters::default();
 
     let ready = PeerStdoutLine::Event(PeerEvent::Ready {
         peer_name: peer_name.clone(),
@@ -731,7 +748,6 @@ pub fn run_peer(args: &[String]) -> ExitCode {
                                 ticks_executed,
                                 wall_ms,
                                 paused,
-                                &hash_counters,
                             )));
                         }
                         PeerCommand::Pause => {
@@ -787,10 +803,8 @@ pub fn run_peer(args: &[String]) -> ExitCode {
             let (_, events) = session.poll_network_observed();
             let wall_ms = start.elapsed().as_millis() as u64;
             let tick = session.sim().tick;
-            let sync_ok = session.sync_ok();
             for ev in events {
-                hash_counters.record_session_event(&ev);
-                let peer_ev = session_event_to_peer_event(ev, wall_ms, tick, sync_ok);
+                let peer_ev = session_event_to_peer_event(ev, wall_ms, tick);
                 if emit_line(&mut out, &PeerStdoutLine::Event(peer_ev)).is_err() {
                     return ExitCode::FAILURE;
                 }
@@ -799,17 +813,11 @@ pub fn run_peer(args: &[String]) -> ExitCode {
             session.set_local_input(current_input, dt);
 
             let mut tick_events: Vec<PeerEvent> = Vec::new();
-            session.step_fixed_observed(dt, MAX_FRAME_DT, |sess, maybe_hash_ev| {
+            session.step_fixed_observed(dt, MAX_FRAME_DT, |sess, step_evs| {
                 ticks_executed += 1;
                 let w_ms = start.elapsed().as_millis() as u64;
-                if let Some(ev) = maybe_hash_ev {
-                    hash_counters.record_session_event(&ev);
-                    tick_events.push(session_event_to_peer_event(
-                        ev,
-                        w_ms,
-                        sess.sim().tick,
-                        sess.sync_ok(),
-                    ));
+                for ev in step_evs {
+                    tick_events.push(session_event_to_peer_event(ev, w_ms, sess.sim().tick));
                 }
                 tick_events.push(build_tick_snapshot_event(sess, w_ms));
             });

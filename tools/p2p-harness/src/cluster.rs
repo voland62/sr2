@@ -12,15 +12,15 @@ use sr2_networking::ArenaNetSession;
 use sr2_networking::signaling::spawn_signaling_server;
 use sr2_protocol::{
     ArenaSnapshot, DEFAULT_ROOM_ID, DEFAULT_SIGNALING_URL, MoveInput, NetConnectionState, PlayerId,
+    SyncDiagnostics, SyncStatus,
 };
 
 use crate::bot::short_id;
 use crate::observer::Observer;
 use crate::peer::{
-    HashCheckLocalCounters, PEER_PROTOCOL_VERSION, PeerCommand, PeerEvent, PeerMetricsSnapshot,
-    PeerRequest, PeerResponse, PeerResponsePayload, PeerStatusSnapshot, PeerStdoutLine,
-    build_metrics_snapshot, build_status_snapshot, build_tick_snapshot_event,
-    session_event_to_peer_event,
+    PEER_PROTOCOL_VERSION, PeerCommand, PeerEvent, PeerMetricsSnapshot, PeerRequest, PeerResponse,
+    PeerResponsePayload, PeerStatusSnapshot, PeerStdoutLine, build_metrics_snapshot,
+    build_status_snapshot, build_tick_snapshot_event, session_event_to_peer_event,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(12);
@@ -152,6 +152,8 @@ pub struct PeerLiveView {
     pub peer_count: usize,
     pub connected_player_ids: BTreeSet<PlayerId>,
     pub sync_ok: bool,
+    pub sync_status: SyncStatus,
+    pub sync_diagnostics: SyncDiagnostics,
     pub synced_from_host: bool,
     pub tick: u64,
     pub latest_snapshot: Option<ArenaSnapshot>,
@@ -173,7 +175,9 @@ impl PeerLiveView {
             net_error: None,
             peer_count: 0,
             connected_player_ids: BTreeSet::new(),
-            sync_ok: true,
+            sync_ok: false,
+            sync_status: SyncStatus::Unknown,
+            sync_diagnostics: SyncDiagnostics::default(),
             synced_from_host: false,
             tick: 0,
             latest_snapshot: None,
@@ -197,6 +201,8 @@ impl PeerLiveView {
                 peer_count,
                 connected_player_ids,
                 sync_ok,
+                sync_status,
+                sync_diagnostics,
                 synced_from_host,
                 snapshot,
                 ..
@@ -212,6 +218,8 @@ impl PeerLiveView {
                 self.peer_count = *peer_count;
                 self.connected_player_ids = connected_player_ids.iter().copied().collect();
                 self.sync_ok = *sync_ok;
+                self.sync_status = *sync_status;
+                self.sync_diagnostics = sync_diagnostics.clone();
                 self.synced_from_host = *synced_from_host;
                 self.tick = snapshot.tick;
                 self.latest_snapshot = Some(snapshot.clone());
@@ -241,8 +249,10 @@ impl PeerLiveView {
                 self.host_player_id = *current;
                 self.is_host = self.local_player_id.is_some() && self.local_player_id == *current;
             }
-            PeerEvent::StateHashCheckReceived { sync_ok_after, .. } => {
-                self.sync_ok = *sync_ok_after;
+            PeerEvent::StateHashCheckReceived { status_after, .. }
+            | PeerEvent::StateHashCheckResolved { status_after, .. } => {
+                self.sync_status = *status_after;
+                self.sync_ok = *status_after == SyncStatus::Synced;
             }
             PeerEvent::NetError { error, .. } => {
                 self.net_state = NetConnectionState::Error;
@@ -406,7 +416,6 @@ struct InProcessPeer {
     last_step: Instant,
     paused: bool,
     ticks_executed: u64,
-    hash_counters: HashCheckLocalCounters,
 }
 
 struct ProcessPeer {
@@ -731,7 +740,6 @@ impl Cluster {
                         last_step: Instant::now(),
                         paused: false,
                         ticks_executed: 0,
-                        hash_counters: HashCheckLocalCounters::default(),
                     }),
                     view,
                 }
@@ -1107,7 +1115,6 @@ impl Cluster {
                 p.ticks_executed,
                 wall_ms,
                 p.paused,
-                &p.hash_counters,
             )),
             PeerBackend::Process(p) => {
                 let resp = p.send_command(PeerCommand::Metrics)?;
@@ -1169,31 +1176,21 @@ impl Cluster {
                         if !p.paused {
                             let (_, events) = p.session.poll_network_observed();
                             let tick = p.session.sim().tick;
-                            let sync_ok = p.session.sync_ok();
                             for ev in events {
-                                p.hash_counters.record_session_event(&ev);
-                                emitted.push(session_event_to_peer_event(
-                                    ev,
-                                    host_wall_ms,
-                                    tick,
-                                    sync_ok,
-                                ));
+                                emitted.push(session_event_to_peer_event(ev, host_wall_ms, tick));
                             }
 
                             p.session.set_local_input(p.current_input, dt);
 
                             let mut step_evs = Vec::new();
-                            let counters = &mut p.hash_counters;
                             let ticks_exec = &mut p.ticks_executed;
-                            p.session.step_fixed_observed(dt, MAX_FRAME_DT, |sess, maybe_ev| {
+                            p.session.step_fixed_observed(dt, MAX_FRAME_DT, |sess, evs| {
                                 *ticks_exec += 1;
-                                if let Some(ev) = maybe_ev {
-                                    counters.record_session_event(&ev);
+                                for ev in evs {
                                     step_evs.push(session_event_to_peer_event(
                                         ev,
                                         host_wall_ms,
                                         sess.sim().tick,
-                                        sess.sync_ok(),
                                     ));
                                 }
                                 step_evs.push(build_tick_snapshot_event(sess, host_wall_ms));

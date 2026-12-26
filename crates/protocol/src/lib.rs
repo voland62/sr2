@@ -116,6 +116,59 @@ impl NetConnectionState {
     }
 }
 
+/// Explicit state-hash synchronization status (Phase 1.5 Task 1.5.5).
+///
+/// Never reports `Synced` without an actual matched canonical hash comparison in the current epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncStatus {
+    /// No valid state-hash comparison has occurred yet in this session/epoch (also used for host role).
+    #[default]
+    Unknown,
+    /// Latest valid host check matched the locally saved canonical hash for that tick.
+    Synced,
+    /// Latest valid host check disagreed with the locally saved canonical hash for that tick.
+    Diverged,
+    /// Previously checked or recovering, but no fresh valid check arrived within the staleness window.
+    Stale,
+    /// Waiting for the first valid check after joining, applying `RoomStateSync`, or host migration.
+    Recovering,
+}
+
+impl SyncStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "UNKNOWN",
+            Self::Synced => "SYNCED",
+            Self::Diverged => "DIVERGED",
+            Self::Stale => "STALE",
+            Self::Recovering => "RECOVERING",
+        }
+    }
+}
+
+/// Detailed built-in state-hash diagnostic counters for a peer session.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SyncDiagnostics {
+    pub status: SyncStatus,
+    pub epoch: u64,
+    pub is_host: bool,
+    pub last_checked_tick: Option<u64>,
+    pub last_match_tick: Option<u64>,
+    pub ticks_since_last_check: Option<u64>,
+    pub history_depth: usize,
+    pub pending_checks: usize,
+    pub checks_sent: u64,
+    pub checks_received: u64,
+    pub checks_matched: u64,
+    pub checks_equal: u64,
+    pub checks_mismatched: u64,
+    pub checks_duplicated: u64,
+    pub checks_expired: u64,
+    pub checks_ignored_wrong_host: u64,
+    pub checks_ignored_stale_epoch: u64,
+}
+
 /// Deterministic discrete player movement input for a single simulation tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct MoveInput {
@@ -315,14 +368,15 @@ pub struct HudSnapshot {
     pub is_host: bool,
     #[serde(default)]
     pub peer_count: usize,
-    #[serde(default = "default_true")]
+    /// `true` strictly when `sync_status == SyncStatus::Synced`.
+    #[serde(default)]
     pub sync_ok: bool,
     #[serde(default)]
+    pub sync_status: SyncStatus,
+    #[serde(default)]
+    pub sync_last_checked_tick: Option<u64>,
+    #[serde(default)]
     pub players: Vec<PlayerHudInfo>,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 impl Default for HudSnapshot {
@@ -349,7 +403,9 @@ impl Default for HudSnapshot {
             host_player_id: None,
             is_host: true,
             peer_count: 0,
-            sync_ok: true,
+            sync_ok: false,
+            sync_status: SyncStatus::Unknown,
+            sync_last_checked_tick: None,
             players: Vec::new(),
         }
     }
@@ -523,6 +579,8 @@ mod tests {
             is_host: true,
             peer_count: 2,
             sync_ok: true,
+            sync_status: SyncStatus::Synced,
+            sync_last_checked_tick: Some(990),
             players: vec![PlayerHudInfo {
                 id: 1001,
                 color_index: 0,

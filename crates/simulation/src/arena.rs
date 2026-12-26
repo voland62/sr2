@@ -363,37 +363,17 @@ impl ArenaSim {
         sim
     }
 
-    /// Computes a cross-platform bit-exact SHA-256 hash of all players in ascending `PlayerId` order.
+    /// Computes a cross-platform bit-exact canonical SHA-256 hash of all `ArenaSnapshot` and
+    /// `PlayerCubeState` fields in ascending `PlayerId` order, including `tick_rate_hz`,
+    /// `arena_half_extent`, `input`, and `move_target`.
     pub fn state_hash_hex(&self) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(self.tick.to_le_bytes());
-        hasher.update(self.room_seed.to_le_bytes());
-        hasher.update((self.players.len() as u32).to_le_bytes());
-
-        for player in self.players.values() {
-            hasher.update(player.id.to_le_bytes());
-            hasher.update([player.color_index]);
-            for v in [
-                player.position[0],
-                player.position[1],
-                player.position[2],
-                player.velocity[0],
-                player.velocity[1],
-                player.velocity[2],
-                player.yaw,
-            ] {
-                let bits = if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() };
-                hasher.update(bits.to_le_bytes());
-            }
-        }
-
-        let digest = hasher.finalize();
-        let mut out = String::with_capacity(digest.len() * 2);
-        for byte in digest {
-            use std::fmt::Write;
-            let _ = write!(&mut out, "{byte:02x}");
-        }
-        out
+        hash_arena_fields(
+            self.tick,
+            self.tick_rate_hz,
+            self.room_seed,
+            self.arena_half_extent,
+            self.players.values(),
+        )
     }
 
     fn next_color_index(&self) -> u8 {
@@ -445,6 +425,87 @@ impl ArenaSim {
         };
         (best.0, best.1, wrap_angle(yaw))
     }
+}
+
+/// Canonical IEEE-754 little-endian bit representation for deterministic hashing:
+/// collapses `-0.0` into `+0.0` and normalizes any `NaN` to a single quiet NaN bit pattern.
+#[inline]
+fn canonical_f32_le_bytes(v: f32) -> [u8; 4] {
+    let bits = if v == 0.0 {
+        0.0f32.to_bits()
+    } else if v.is_nan() {
+        0x7fc0_0000u32
+    } else {
+        v.to_bits()
+    };
+    bits.to_le_bytes()
+}
+
+fn hash_arena_fields<'a>(
+    tick: u64,
+    tick_rate_hz: u32,
+    room_seed: u64,
+    arena_half_extent: f32,
+    ordered_players: impl ExactSizeIterator<Item = &'a PlayerCubeState>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(tick.to_le_bytes());
+    hasher.update(tick_rate_hz.to_le_bytes());
+    hasher.update(room_seed.to_le_bytes());
+    hasher.update(canonical_f32_le_bytes(arena_half_extent));
+    hasher.update((ordered_players.len() as u32).to_le_bytes());
+
+    for player in ordered_players {
+        hasher.update(player.id.to_le_bytes());
+        hasher.update([player.color_index]);
+        for v in [
+            player.position[0],
+            player.position[1],
+            player.position[2],
+            player.velocity[0],
+            player.velocity[1],
+            player.velocity[2],
+            player.yaw,
+        ] {
+            hasher.update(canonical_f32_le_bytes(v));
+        }
+        hasher.update([
+            player.input.forward as u8,
+            player.input.strafe as u8,
+            player.input.turn as u8,
+            u8::from(player.input.world_relative),
+        ]);
+        match player.move_target {
+            None => hasher.update([0u8]),
+            Some([tx, tz]) => {
+                hasher.update([1u8]);
+                hasher.update(canonical_f32_le_bytes(tx));
+                hasher.update(canonical_f32_le_bytes(tz));
+            }
+        }
+    }
+
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Computes the canonical SHA-256 hash of any [`ArenaSnapshot`], sorting players by `PlayerId`
+/// so snapshot order cannot cause spurious hash differences.
+pub fn canonical_snapshot_hash_hex(snapshot: &ArenaSnapshot) -> String {
+    let ordered: BTreeMap<PlayerId, &PlayerCubeState> =
+        snapshot.players.iter().map(|p| (p.id, p)).collect();
+    hash_arena_fields(
+        snapshot.tick,
+        snapshot.tick_rate_hz,
+        snapshot.room_seed,
+        snapshot.arena_half_extent,
+        ordered.values().copied(),
+    )
 }
 
 /// Wraps an angle in radians into `[-PI, PI]`.
@@ -624,5 +685,106 @@ mod tests {
         let dist = libm::sqrtf(dx * dx + dz * dz);
         assert!(dist <= MOVE_TARGET_ARRIVAL_RADIUS + 0.1, "dist={dist}");
         assert!(p.move_target.is_none());
+    }
+
+    #[test]
+    fn canonical_hash_detects_every_snapshot_and_player_field() {
+        let mut sim = ArenaSim::for_room(DEFAULT_TICK_RATE_HZ, "hash-fields");
+        sim.spawn_player(10);
+        sim.spawn_player(20);
+        sim.set_move_target(20, 3.5, -2.5);
+        sim.step();
+
+        let base_snap = sim.to_snapshot();
+        let base_hash = sim.state_hash_hex();
+        assert_eq!(base_hash, canonical_snapshot_hash_hex(&base_snap));
+        assert_eq!(base_hash, ArenaSim::from_snapshot(&base_snap).state_hash_hex());
+
+        // Player ordering in snapshot vector must not change canonical hash
+        let mut reordered = base_snap.clone();
+        reordered.players.reverse();
+        assert_eq!(canonical_snapshot_hash_hex(&reordered), base_hash);
+
+        // Signed zero (-0.0) must hash identically to +0.0
+        let mut neg_zero = base_snap.clone();
+        neg_zero.players[0].velocity = [-0.0, -0.0, -0.0];
+        let mut pos_zero = base_snap.clone();
+        pos_zero.players[0].velocity = [0.0, 0.0, 0.0];
+        assert_eq!(
+            canonical_snapshot_hash_hex(&neg_zero),
+            canonical_snapshot_hash_hex(&pos_zero)
+        );
+
+        // Mutating each arena-level and player-level field individually must change the hash,
+        // including identical coordinates with different future commands (`input` / `move_target`).
+        let mut mutations: Vec<(&str, ArenaSnapshot)> = Vec::new();
+
+        let mut s = base_snap.clone();
+        s.tick += 1;
+        mutations.push(("tick", s));
+
+        let mut s = base_snap.clone();
+        s.tick_rate_hz = 60;
+        mutations.push(("tick_rate_hz", s));
+
+        let mut s = base_snap.clone();
+        s.room_seed ^= 1;
+        mutations.push(("room_seed", s));
+
+        let mut s = base_snap.clone();
+        s.arena_half_extent += 1.0;
+        mutations.push(("arena_half_extent", s));
+
+        let mut s = base_snap.clone();
+        s.players[0].color_index = s.players[0].color_index.wrapping_add(1);
+        mutations.push(("color_index", s));
+
+        let mut s = base_snap.clone();
+        s.players[0].position[0] += 0.001;
+        mutations.push(("position", s));
+
+        let mut s = base_snap.clone();
+        s.players[0].velocity[2] += 0.001;
+        mutations.push(("velocity", s));
+
+        let mut s = base_snap.clone();
+        s.players[0].yaw += 0.001;
+        mutations.push(("yaw", s));
+
+        let mut s = base_snap.clone();
+        s.players[0].input.forward = 1;
+        mutations.push(("input.forward", s));
+
+        let mut s = base_snap.clone();
+        s.players[0].input.strafe = -1;
+        mutations.push(("input.strafe", s));
+
+        let mut s = base_snap.clone();
+        s.players[0].input.turn = 1;
+        mutations.push(("input.turn", s));
+
+        let mut s = base_snap.clone();
+        s.players[0].input.world_relative = !s.players[0].input.world_relative;
+        mutations.push(("input.world_relative", s));
+
+        let mut s = base_snap.clone();
+        s.players[0].move_target = Some([5.0, -5.0]);
+        mutations.push(("move_target None->Some", s));
+
+        let mut s = base_snap.clone();
+        s.players[1].move_target = None;
+        mutations.push(("move_target Some->None", s));
+
+        let mut s = base_snap.clone();
+        s.players[1].move_target = Some([3.5, -2.6]);
+        mutations.push(("move_target coords", s));
+
+        for (label, mutated) in mutations {
+            assert_ne!(
+                canonical_snapshot_hash_hex(&mutated),
+                base_hash,
+                "canonical hash failed to detect mutation in field '{label}'"
+            );
+        }
     }
 }

@@ -4,12 +4,13 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use sr2_protocol::{ArenaSnapshot, NetConnectionState, PlayerId};
+use sr2_networking::HASH_CHECK_TICK_INTERVAL;
+use sr2_protocol::{ArenaSnapshot, NetConnectionState, PlayerId, SyncDiagnostics, SyncStatus};
 
 use crate::assertions::{
     FirstDivergenceRecord, MissingTickGap, ToleranceConfig, ToleranceViolation, WindowAnalysis,
 };
-use crate::peer::PeerEvent;
+use crate::peer::{PeerEvent, PeerHashResolution};
 use crate::state_diff::{DistributionStats, FieldDiff, compare_snapshots};
 
 /// Single observed post-tick state captured for a peer.
@@ -25,6 +26,7 @@ pub struct ObservedPeerTick {
     pub peer_count: usize,
     pub connected_player_ids: Vec<PlayerId>,
     pub sync_ok: bool,
+    pub sync_status: SyncStatus,
     pub synced_from_host: bool,
     pub state_hash: String,
     pub snapshot: ArenaSnapshot,
@@ -42,22 +44,43 @@ pub struct PhaseMarker {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PeerHashCheckReport {
     pub sent: u64,
+    pub expected_checks: u64,
+    pub non_host_connected_ticks: u64,
     pub received: u64,
     pub matched_tick: u64,
     pub equal: u64,
     pub mismatched: u64,
+    pub queued_early: u64,
+    pub duplicated: u64,
+    pub expired: u64,
+    pub ignored_wrong_host: u64,
+    pub ignored_stale_epoch: u64,
     pub skipped_tick_mismatch: u64,
     pub tick_deltas_remote_minus_local: Vec<i64>,
     pub one_sec_samples_total: u64,
     pub one_sec_samples_ok: u64,
     pub one_sec_samples_desync: u64,
+    pub one_sec_samples_unknown: u64,
+    pub one_sec_samples_synced: u64,
+    pub one_sec_samples_diverged: u64,
+    pub one_sec_samples_stale: u64,
+    pub one_sec_samples_recovering: u64,
     pub match_rate: Option<f64>,
+    pub coverage: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub final_sync_diagnostics: Option<SyncDiagnostics>,
 }
 
 impl PeerHashCheckReport {
     pub fn finalize(&mut self) {
+        self.expected_checks = self.non_host_connected_ticks / HASH_CHECK_TICK_INTERVAL;
         self.match_rate = if self.matched_tick > 0 {
             Some(self.equal as f64 / self.matched_tick as f64)
+        } else {
+            None
+        };
+        self.coverage = if self.expected_checks > 0 {
+            Some(self.matched_tick as f64 / self.expected_checks as f64)
         } else {
             None
         };
@@ -208,6 +231,8 @@ impl Observer {
                 peer_count,
                 connected_player_ids,
                 sync_ok,
+                sync_status,
+                sync_diagnostics,
                 synced_from_host,
                 state_hash,
                 snapshot,
@@ -224,6 +249,7 @@ impl Observer {
                     peer_count: *peer_count,
                     connected_player_ids: connected_player_ids.clone(),
                     sync_ok: *sync_ok,
+                    sync_status: *sync_status,
                     synced_from_host: *synced_from_host,
                     state_hash: state_hash.clone(),
                     snapshot: snapshot.clone(),
@@ -233,18 +259,30 @@ impl Observer {
                     .or_default()
                     .push(obs);
 
-                // Sample 1-second buckets to reproduce bot's 1Hz `sync=OK/DESYNC` counter accurately.
+                let rep = self.hash_reports.entry(peer_name.to_string()).or_default();
+                if *net_state == NetConnectionState::Connected && !*is_host && *peer_count > 0 {
+                    rep.non_host_connected_ticks += 1;
+                }
+                rep.final_sync_diagnostics = Some(sync_diagnostics.clone());
+
+                // Sample 1-second buckets to track all 5 SyncStatus states over wall time.
                 let bucket = host_wall_ms / 1000;
                 let prev = self.last_one_sec_bucket.get(peer_name).copied();
                 if prev != Some(bucket) {
                     self.last_one_sec_bucket
                         .insert(peer_name.to_string(), bucket);
-                    let rep = self.hash_reports.entry(peer_name.to_string()).or_default();
                     rep.one_sec_samples_total += 1;
                     if *sync_ok {
                         rep.one_sec_samples_ok += 1;
-                    } else {
+                    } else if *sync_status == SyncStatus::Diverged {
                         rep.one_sec_samples_desync += 1;
+                    }
+                    match sync_status {
+                        SyncStatus::Unknown => rep.one_sec_samples_unknown += 1,
+                        SyncStatus::Synced => rep.one_sec_samples_synced += 1,
+                        SyncStatus::Diverged => rep.one_sec_samples_diverged += 1,
+                        SyncStatus::Stale => rep.one_sec_samples_stale += 1,
+                        SyncStatus::Recovering => rep.one_sec_samples_recovering += 1,
                     }
                 }
             }
@@ -268,24 +306,40 @@ impl Observer {
                 from_player,
                 remote_tick,
                 local_tick,
-                matched_tick,
-                hashes_equal,
-                sync_ok_after,
+                resolution,
+                status_after,
                 ..
             } => {
                 let rep = self.hash_reports.entry(peer_name.to_string()).or_default();
                 rep.received += 1;
                 rep.tick_deltas_remote_minus_local
                     .push(*remote_tick as i64 - *local_tick as i64);
-                if *matched_tick {
-                    rep.matched_tick += 1;
-                    match hashes_equal {
-                        Some(true) => rep.equal += 1,
-                        Some(false) => rep.mismatched += 1,
-                        None => {}
+                match resolution {
+                    PeerHashResolution::MatchedEqual => {
+                        rep.matched_tick += 1;
+                        rep.equal += 1;
                     }
-                } else {
-                    rep.skipped_tick_mismatch += 1;
+                    PeerHashResolution::MatchedDiverged => {
+                        rep.matched_tick += 1;
+                        rep.mismatched += 1;
+                    }
+                    PeerHashResolution::QueuedEarly => {
+                        rep.queued_early += 1;
+                    }
+                    PeerHashResolution::Duplicate => {
+                        rep.duplicated += 1;
+                    }
+                    PeerHashResolution::ExpiredOutOfWindow => {
+                        rep.expired += 1;
+                        rep.skipped_tick_mismatch += 1;
+                    }
+                    PeerHashResolution::IgnoredWrongHost => {
+                        rep.ignored_wrong_host += 1;
+                    }
+                    PeerHashResolution::IgnoredStaleEpoch => {
+                        rep.ignored_stale_epoch += 1;
+                    }
+                    PeerHashResolution::IgnoredSelf => {}
                 }
                 self.record_timeline(
                     host_wall_ms,
@@ -296,9 +350,55 @@ impl Observer {
                         "from_player": from_player,
                         "remote_tick": remote_tick,
                         "local_tick": local_tick,
-                        "matched_tick": matched_tick,
-                        "hashes_equal": hashes_equal,
-                        "sync_ok_after": sync_ok_after,
+                        "resolution": resolution,
+                        "status_after": status_after,
+                    }),
+                );
+            }
+            PeerEvent::StateHashCheckResolved {
+                from_player,
+                remote_tick,
+                local_tick,
+                resolution,
+                status_after,
+                ..
+            } => {
+                let rep = self.hash_reports.entry(peer_name.to_string()).or_default();
+                match resolution {
+                    PeerHashResolution::MatchedEqual => {
+                        rep.matched_tick += 1;
+                        rep.equal += 1;
+                    }
+                    PeerHashResolution::MatchedDiverged => {
+                        rep.matched_tick += 1;
+                        rep.mismatched += 1;
+                    }
+                    PeerHashResolution::Duplicate => {
+                        rep.duplicated += 1;
+                    }
+                    PeerHashResolution::ExpiredOutOfWindow => {
+                        rep.expired += 1;
+                        rep.skipped_tick_mismatch += 1;
+                    }
+                    PeerHashResolution::IgnoredWrongHost => {
+                        rep.ignored_wrong_host += 1;
+                    }
+                    PeerHashResolution::IgnoredStaleEpoch => {
+                        rep.ignored_stale_epoch += 1;
+                    }
+                    PeerHashResolution::QueuedEarly | PeerHashResolution::IgnoredSelf => {}
+                }
+                self.record_timeline(
+                    host_wall_ms,
+                    "hash_check_resolved",
+                    Some(peer_name),
+                    Some(*local_tick),
+                    serde_json::json!({
+                        "from_player": from_player,
+                        "remote_tick": remote_tick,
+                        "local_tick": local_tick,
+                        "resolution": resolution,
+                        "status_after": status_after,
                     }),
                 );
             }
@@ -807,6 +907,8 @@ mod tests {
             peer_count: players.len().saturating_sub(1),
             connected_player_ids: players.iter().skip(1).map(|p| p.id).collect(),
             sync_ok: true,
+            sync_status: SyncStatus::Synced,
+            sync_diagnostics: SyncDiagnostics::default(),
             synced_from_host: true,
             state_hash: format!("hash-{tick}"),
             snapshot: ArenaSnapshot {

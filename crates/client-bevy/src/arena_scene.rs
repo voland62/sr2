@@ -601,6 +601,8 @@ fn publish_arena_telemetry(
         is_host: session.is_host(),
         peer_count: session.peer_count(),
         sync_ok: session.sync_ok(),
+        sync_status: session.sync_status(),
+        sync_last_checked_tick: session.sync_diagnostics().last_checked_tick,
         players,
     };
 
