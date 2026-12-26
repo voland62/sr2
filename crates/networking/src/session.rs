@@ -370,17 +370,23 @@ impl ArenaNetSession {
     /// Polls WebRTC peer lifecycle and message events, returning both the significant-change
     /// flag and a structured list of observed [`SessionEvent`]s.
     pub fn poll_network_observed(&mut self) -> (bool, Vec<SessionEvent>) {
+        // Capture elected host BEFORE `net.poll()` mutates `connected_peers`, so `PeerDisconnected`
+        // (e.g., host crash / SIGKILL) reliably triggers `HostChanged` and a fresh sync epoch.
+        let prev_host = self.host_player_id();
         let events = {
             let Some(net) = self.net.as_mut() else {
                 return (false, Vec::new());
             };
             net.poll()
         };
-        self.apply_net_events(events)
+        self.apply_net_events(prev_host, events)
     }
 
-    fn apply_net_events(&mut self, events: Vec<NetEvent>) -> (bool, Vec<SessionEvent>) {
-        let prev_host = self.host_player_id();
+    fn apply_net_events(
+        &mut self,
+        prev_host: Option<PlayerId>,
+        events: Vec<NetEvent>,
+    ) -> (bool, Vec<SessionEvent>) {
         let mut significant_change = false;
         let mut observed = Vec::new();
         let mut sync_applied_this_poll = false;
@@ -1652,45 +1658,53 @@ mod tests {
         session.sim.spawn_player(local_id);
 
         // Peer connects normally -> present in simulation.
-        session.apply_net_events(vec![NetEvent::PeerConnected {
-            peer_id: dead_peer,
-            player_id: dead_player,
-        }]);
+        let prev_host = session.host_player_id();
+        session.apply_net_events(
+            prev_host,
+            vec![NetEvent::PeerConnected {
+                peer_id: dead_peer,
+                player_id: dead_player,
+            }],
+        );
         assert!(session.players().contains_key(&dead_player));
 
         // Same poll batch delivers PeerDisconnected followed by an in-flight PlayerInput and
         // MoveOrder that were buffered on the DataChannel right before SIGKILL.
-        session.apply_net_events(vec![
-            NetEvent::PeerDisconnected {
-                peer_id: dead_peer,
-                player_id: dead_player,
-            },
-            NetEvent::MessageReceived {
-                from_peer: dead_peer,
-                from_player: dead_player,
-                message: NetMessage::PlayerInput {
+        let prev_host = session.host_player_id();
+        session.apply_net_events(
+            prev_host,
+            vec![
+                NetEvent::PeerDisconnected {
+                    peer_id: dead_peer,
                     player_id: dead_player,
-                    tick: 210,
-                    input: MoveInput {
-                        forward: 1,
-                        strafe: 0,
-                        turn: 0,
-                        world_relative: true,
+                },
+                NetEvent::MessageReceived {
+                    from_peer: dead_peer,
+                    from_player: dead_player,
+                    message: NetMessage::PlayerInput {
+                        player_id: dead_player,
+                        tick: 210,
+                        input: MoveInput {
+                            forward: 1,
+                            strafe: 0,
+                            turn: 0,
+                            world_relative: true,
+                        },
+                        position: [1.0, 0.6, 2.0],
+                        velocity: [9.5, 0.0, 0.0],
+                        yaw: 0.0,
                     },
-                    position: [1.0, 0.6, 2.0],
-                    velocity: [9.5, 0.0, 0.0],
-                    yaw: 0.0,
                 },
-            },
-            NetEvent::MessageReceived {
-                from_peer: dead_peer,
-                from_player: dead_player,
-                message: NetMessage::MoveOrder {
-                    player_id: dead_player,
-                    target: [5.0, 5.0],
+                NetEvent::MessageReceived {
+                    from_peer: dead_peer,
+                    from_player: dead_player,
+                    message: NetMessage::MoveOrder {
+                        player_id: dead_player,
+                        target: [5.0, 5.0],
+                    },
                 },
-            },
-        ]);
+            ],
+        );
 
         assert!(
             !session.players().contains_key(&dead_player),
@@ -1739,5 +1753,88 @@ mod tests {
         }
         assert_eq!(follower.sync_status(), SyncStatus::Stale);
         assert!(!follower.sync_ok());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn host_disconnect_triggers_host_changed_and_new_sync_epoch_on_survivors() {
+        use std::time::{Duration, Instant};
+
+        let addr = crate::signaling::spawn_signaling_server("127.0.0.1:0").unwrap();
+        let sig_url = format!("ws://{addr}");
+        let mut sessions = [
+            ArenaNetSession::new_solo(15, "host-mig-epoch", &sig_url),
+            ArenaNetSession::new_solo(15, "host-mig-epoch", &sig_url),
+            ArenaNetSession::new_solo(15, "host-mig-epoch", &sig_url),
+        ];
+        for s in &mut sessions {
+            s.join_room("host-mig-epoch", &sig_url);
+        }
+
+        // Wait until all 3 connect and both followers reach Synced under the initial host.
+        let deadline = Instant::now() + Duration::from_secs(14);
+        let mut initial_ready = false;
+        while Instant::now() < deadline && !initial_ready {
+            for s in &mut sessions {
+                s.poll_network();
+                s.step_tick();
+            }
+            initial_ready = sessions
+                .iter()
+                .all(|s| s.peer_count() == 2 && (s.is_host() || s.sync_status() == SyncStatus::Synced));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(initial_ready, "3-peer session did not converge to Synced");
+
+        let host_idx = sessions.iter().position(|s| s.is_host()).unwrap();
+        let old_host_id = sessions[host_idx].local_player_id().unwrap();
+        let survivor_indices: Vec<usize> = (0..3).filter(|&i| i != host_idx).collect();
+        let pre_epochs: Vec<u64> = survivor_indices
+            .iter()
+            .map(|&i| sessions[i].sync_diagnostics().epoch)
+            .collect();
+
+        // Abruptly drop the host's WebRTC client without sending PlayerLeft (simulating crash).
+        sessions[host_idx].net = None;
+
+        // Survivors must observe PeerDisconnected -> HostChanged + epoch advance + Recovering/Unknown.
+        let mig_deadline = Instant::now() + Duration::from_secs(12);
+        let mut saw_host_changed = [false, false];
+        let mut saw_non_host_recovering = false;
+        while Instant::now() < mig_deadline && !(saw_host_changed[0] && saw_host_changed[1]) {
+            for (pos, &idx) in survivor_indices.iter().enumerate() {
+                let (_, evs) = sessions[idx].poll_network_observed();
+                for ev in evs {
+                    if let SessionEvent::HostChanged { previous, current } = ev
+                        && previous == Some(old_host_id)
+                        && current != Some(old_host_id)
+                    {
+                        saw_host_changed[pos] = true;
+                        if !sessions[idx].is_host()
+                            && sessions[idx].sync_status() == SyncStatus::Recovering
+                        {
+                            saw_non_host_recovering = true;
+                        }
+                    }
+                }
+                sessions[idx].step_tick();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        assert!(
+            saw_host_changed[0] && saw_host_changed[1],
+            "both survivors must emit SessionEvent::HostChanged on host disconnect"
+        );
+        assert!(
+            saw_non_host_recovering,
+            "surviving non-host must transition to SyncStatus::Recovering on host disconnect"
+        );
+        for (pos, &idx) in survivor_indices.iter().enumerate() {
+            assert!(
+                sessions[idx].sync_diagnostics().epoch > pre_epochs[pos],
+                "survivor sync_epoch must advance on host migration"
+            );
+        }
     }
 }
