@@ -1331,10 +1331,19 @@ impl Cluster {
         delta_ticks: u64,
         timeout: Duration,
     ) -> Result<(), String> {
-        let mut targets: BTreeMap<String, u64> = BTreeMap::new();
+        let mut initial_ticks: Vec<(String, u64)> = Vec::with_capacity(names.len());
         for &name in names {
             let v = self.peer_view(name)?;
-            targets.insert(name.to_string(), v.tick + delta_ticks);
+            initial_ticks.push((name.to_string(), v.tick));
+        }
+        let min_init = initial_ticks.iter().map(|(_, t)| *t).min().unwrap_or(0);
+        let max_init = initial_ticks.iter().map(|(_, t)| *t).max().unwrap_or(0);
+        let align_common_target = max_init.saturating_sub(min_init) <= 4;
+
+        let mut targets: BTreeMap<String, u64> = BTreeMap::new();
+        for (name, tick) in initial_ticks {
+            let base = if align_common_target { max_init } else { tick };
+            targets.insert(name, base + delta_ticks);
         }
 
         self.wait_until(timeout, |cluster| {

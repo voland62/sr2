@@ -644,11 +644,6 @@ impl Observer {
         // Allow 1-tick phase slack when aligning wall-clock window edges to fixed ticks.
         let min_wall_expected = expected_ticks_from_wall.saturating_sub(1);
 
-        let per_peer_observed_ticks: BTreeMap<String, usize> = active_peers
-            .iter()
-            .map(|p| (p.clone(), per_peer_by_tick.get(p).map_or(0, BTreeMap::len)))
-            .collect();
-
         // Compute tick lag samples across wall-time synchronized observations (~100ms buckets)
         let mut tick_lag_samples: Vec<f64> = Vec::new();
         if active_peers.len() >= 2 {
@@ -677,10 +672,80 @@ impl Observer {
 
         // Full union tick span across all active peers in the wall-time window
         // (captures missing ticks at BOTH window boundaries, not just interior gaps).
-        let window_tick_span = match (all_ticks.first(), all_ticks.last()) {
+        let mut window_tick_span = match (all_ticks.first(), all_ticks.last()) {
             (Some(&lo), Some(&hi)) => Some((lo, hi)),
             _ => None,
         };
+
+        // Reconcile single-tick clock-phase offsets strictly at the two outer window boundaries
+        // (`lo` and `hi`), bounded to <= 1 tick period + poll jitter. Interior gaps, dropped ticks,
+        // and multi-tick stalls are NEVER masked by this step.
+        let phase_slack_ms = (1000u64 / (tick_rate_hz.max(1) as u64)).max(1) + 20;
+        if let Some((lo, hi)) = window_tick_span {
+            let lead_min_wall = min_wall_ms.saturating_sub(phase_slack_ms);
+            let trail_max_wall = max_wall_ms.saturating_add(phase_slack_ms);
+
+            for peer in active_peers {
+                let Some(list) = self.snapshots_by_peer.get(peer) else {
+                    continue;
+                };
+                let map = per_peer_by_tick.entry(peer.clone()).or_default();
+                if !map.contains_key(&lo)
+                    && let Some(obs) = list.iter().rev().find(|o| {
+                        o.snapshot.tick == lo
+                            && o.wall_ms >= lead_min_wall
+                            && o.wall_ms < min_wall_ms
+                    })
+                {
+                    map.insert(lo, obs);
+                }
+                if !map.contains_key(&hi)
+                    && let Some(obs) = list.iter().find(|o| {
+                        o.snapshot.tick == hi
+                            && o.wall_ms > max_wall_ms
+                            && o.wall_ms <= trail_max_wall
+                    })
+                {
+                    map.insert(hi, obs);
+                }
+            }
+
+            // If `hi` is only missing on peers whose clock was actively ticking (`hi - 1` emitted
+            // within <= 1 tick period of `max_wall_ms`) AND observation ended before they could emit
+            // any tick > `hi - 1`, trim that single incomplete right-edge phase tick.
+            if hi > lo {
+                let missing_hi: Vec<&String> = active_peers
+                    .iter()
+                    .filter(|p| !per_peer_by_tick.get(*p).is_some_and(|m| m.contains_key(&hi)))
+                    .collect();
+                if !missing_hi.is_empty()
+                    && missing_hi.iter().all(|p| {
+                        let has_recent_prev = per_peer_by_tick
+                            .get(*p)
+                            .and_then(|m| m.get(&(hi - 1)))
+                            .is_some_and(|o| {
+                                max_wall_ms.saturating_sub(o.wall_ms) <= phase_slack_ms
+                            });
+                        let never_emitted_past_prev = self
+                            .snapshots_by_peer
+                            .get(*p)
+                            .is_some_and(|list| list.iter().all(|o| o.snapshot.tick <= hi - 1));
+                        has_recent_prev && never_emitted_past_prev
+                    })
+                {
+                    all_ticks.remove(&hi);
+                    for map in per_peer_by_tick.values_mut() {
+                        map.remove(&hi);
+                    }
+                    window_tick_span = Some((lo, hi - 1));
+                }
+            }
+        }
+
+        let per_peer_observed_ticks: BTreeMap<String, usize> = active_peers
+            .iter()
+            .map(|p| (p.clone(), per_peer_by_tick.get(p).map_or(0, BTreeMap::len)))
+            .collect();
 
         // Identify shared ticks where all active_peers have a snapshot
         let shared_ticks: Vec<u64> = all_ticks
@@ -1153,6 +1218,50 @@ mod tests {
         assert_eq!(stall_w.snapshot_coverage, Some(0.0));
         assert!(!evaluate_room_structure(&[stall_w.clone()]).passed);
         assert!(!evaluate_realtime_replication(&[stall_w], &tol).passed);
+    }
+
+    #[test]
+    fn observer_aligns_one_tick_phase_offset_without_hiding_real_boundary_gaps() {
+        let mut obs = Observer::new(None).unwrap();
+        let peers = vec!["A".to_string(), "B".to_string()];
+        let tol = ToleranceConfig::default();
+
+        // Two healthy peers ticking at 15 Hz (~67ms) with a 25ms phase offset between processes.
+        // Window is [1000ms, 2000ms]: A emits tick 15 at 985ms (15ms before start) and ticks 16..=30
+        // inside [1000, 2000]; B emits ticks 15..=29 inside [1000, 2000] and tick 30 at 2015ms.
+        for tick in 14..=31u64 {
+            let wall_a = 918 + (tick - 14) * 67;
+            let wall_b = 943 + (tick - 14) * 67;
+            obs.record_peer_event("A", wall_a, &make_tick_event(tick, wall_a, base_players()));
+            obs.record_peer_event("B", wall_b, &make_tick_event(tick, wall_b, base_players()));
+        }
+
+        let w = obs.analyze_window("phase_aligned", &peers, 1000, 2000, false, &tol);
+        assert_eq!(w.window_tick_span, Some((15, 30)));
+        assert_eq!(w.shared_ticks_compared, 16);
+        assert_eq!(w.expected_ticks_in_range, 16);
+        assert_eq!(w.snapshot_coverage, Some(1.0));
+        assert!(w.missing_tick_gaps.is_empty());
+
+        // Negative control: peer B genuinely DROPPED tick 30 (skipped to tick 31) -> MUST be caught!
+        let mut obs_drop = Observer::new(None).unwrap();
+        for tick in 14..=31u64 {
+            let wall_a = 918 + (tick - 14) * 67;
+            let wall_b = 943 + (tick - 14) * 67;
+            obs_drop.record_peer_event("A", wall_a, &make_tick_event(tick, wall_a, base_players()));
+            if tick != 30 {
+                obs_drop.record_peer_event(
+                    "B",
+                    wall_b,
+                    &make_tick_event(tick, wall_b, base_players()),
+                );
+            }
+        }
+        let w_drop = obs_drop.analyze_window("dropped_edge", &peers, 1000, 2000, false, &tol);
+        assert_eq!(w_drop.missing_tick_gaps.len(), 1);
+        assert_eq!(w_drop.missing_tick_gaps[0].peer, "B");
+        assert_eq!(w_drop.missing_tick_gaps[0].from_tick, 30);
+        assert!(w_drop.snapshot_coverage.unwrap() < 0.95);
     }
 
     #[test]
