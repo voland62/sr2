@@ -575,6 +575,9 @@ fn sync_hud_text_and_roster(
         if let Some(err) = &snap.net_error {
             err_text.0 = format!("Net: {err} (run `just signaling`)");
             err_node.display = Display::Flex;
+        } else if snap.signaling_status == sr2_protocol::SignalingStatus::Lost {
+            err_text.0 = "Signaling lost (active P2P continues; new joins unavailable)".to_string();
+            err_node.display = Display::Flex;
         } else {
             err_text.0.clear();
             err_node.display = Display::None;

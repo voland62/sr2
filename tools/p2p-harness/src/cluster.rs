@@ -12,7 +12,7 @@ use sr2_networking::ArenaNetSession;
 use sr2_networking::signaling::spawn_signaling_server;
 use sr2_protocol::{
     ArenaSnapshot, DEFAULT_ROOM_ID, DEFAULT_SIGNALING_URL, MoveInput, NetConnectionState, PlayerId,
-    SyncDiagnostics, SyncStatus,
+    SignalingStatus, SyncDiagnostics, SyncStatus,
 };
 
 use crate::bot::short_id;
@@ -149,6 +149,8 @@ pub struct PeerLiveView {
     pub is_host: bool,
     pub net_state: NetConnectionState,
     pub net_error: Option<String>,
+    pub signaling_status: SignalingStatus,
+    pub signaling_error: Option<String>,
     pub peer_count: usize,
     pub connected_player_ids: BTreeSet<PlayerId>,
     pub sync_ok: bool,
@@ -173,6 +175,8 @@ impl PeerLiveView {
             is_host: true,
             net_state: NetConnectionState::Solo,
             net_error: None,
+            signaling_status: SignalingStatus::Offline,
+            signaling_error: None,
             peer_count: 0,
             connected_player_ids: BTreeSet::new(),
             sync_ok: false,
@@ -198,6 +202,8 @@ impl PeerLiveView {
                 host_player_id,
                 is_host,
                 net_state,
+                signaling_status,
+                signaling_error,
                 peer_count,
                 connected_player_ids,
                 sync_ok,
@@ -215,6 +221,8 @@ impl PeerLiveView {
                 self.host_player_id = *host_player_id;
                 self.is_host = *is_host;
                 self.net_state = *net_state;
+                self.signaling_status = *signaling_status;
+                self.signaling_error = signaling_error.clone();
                 self.peer_count = *peer_count;
                 self.connected_player_ids = connected_player_ids.iter().copied().collect();
                 self.sync_ok = *sync_ok;
@@ -253,6 +261,10 @@ impl PeerLiveView {
             | PeerEvent::StateHashCheckResolved { status_after, .. } => {
                 self.sync_status = *status_after;
                 self.sync_ok = *status_after == SyncStatus::Synced;
+            }
+            PeerEvent::SignalingStatusChanged { status, error, .. } => {
+                self.signaling_status = *status;
+                self.signaling_error = error.clone();
             }
             PeerEvent::NetError { error, .. } => {
                 self.net_state = NetConnectionState::Error;

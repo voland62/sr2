@@ -596,6 +596,8 @@ fn publish_arena_telemetry(
         signaling_url: session.signaling_url().to_string(),
         net_state: session.net_state(),
         net_error: session.net_error().map(str::to_string),
+        signaling_status: session.signaling_status(),
+        signaling_error: session.signaling_error().map(str::to_string),
         local_player_id,
         host_player_id,
         is_host: session.is_host(),

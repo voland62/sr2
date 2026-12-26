@@ -4,7 +4,9 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use sr2_protocol::{ArenaSnapshot, NetConnectionState, PlayerId, SyncDiagnostics, SyncStatus};
+use sr2_protocol::{
+    ArenaSnapshot, NetConnectionState, PlayerId, SignalingStatus, SyncDiagnostics, SyncStatus,
+};
 
 use crate::assertions::{
     FirstDivergenceRecord, MissingTickGap, ToleranceConfig, ToleranceViolation, WindowAnalysis,
@@ -22,6 +24,8 @@ pub struct ObservedPeerTick {
     pub host_player_id: Option<PlayerId>,
     pub is_host: bool,
     pub net_state: NetConnectionState,
+    #[serde(default)]
+    pub signaling_status: SignalingStatus,
     pub peer_count: usize,
     pub connected_player_ids: Vec<PlayerId>,
     pub sync_ok: bool,
@@ -238,6 +242,7 @@ impl Observer {
                 host_player_id,
                 is_host,
                 net_state,
+                signaling_status,
                 peer_count,
                 connected_player_ids,
                 sync_ok,
@@ -256,6 +261,7 @@ impl Observer {
                     host_player_id: *host_player_id,
                     is_host: *is_host,
                     net_state: *net_state,
+                    signaling_status: *signaling_status,
                     peer_count: *peer_count,
                     connected_player_ids: connected_player_ids.clone(),
                     sync_ok: *sync_ok,
@@ -435,6 +441,20 @@ impl Observer {
                     Some(peer_name),
                     Some(*tick),
                     serde_json::json!({ "peer_id": peer_id, "player_id": player_id }),
+                );
+            }
+            PeerEvent::SignalingStatusChanged {
+                tick,
+                status,
+                error,
+                ..
+            } => {
+                self.record_timeline(
+                    host_wall_ms,
+                    "signaling_status_changed",
+                    Some(peer_name),
+                    Some(*tick),
+                    serde_json::json!({ "status": status, "error": error }),
                 );
             }
             PeerEvent::PeerConnected {
@@ -979,6 +999,8 @@ mod tests {
             host_player_id: players.first().map(|p| p.id),
             is_host: true,
             net_state: NetConnectionState::Connected,
+            signaling_status: SignalingStatus::Connected,
+            signaling_error: None,
             peer_count: players.len().saturating_sub(1),
             connected_player_ids: players.iter().skip(1).map(|p| p.id).collect(),
             sync_ok: true,

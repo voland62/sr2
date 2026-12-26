@@ -2,6 +2,7 @@ import { create } from "zustand";
 
 export type CameraMode = "strategic" | "first_person";
 export type NetConnectionState = "solo" | "connecting" | "connected" | "error";
+export type SignalingStatus = "offline" | "connecting" | "connected" | "lost";
 export type SyncStatus = "unknown" | "synced" | "diverged" | "stale" | "recovering";
 
 export interface PlayerHudInfo {
@@ -29,6 +30,8 @@ export interface HudSnapshot {
   signaling_url?: string;
   net_state?: NetConnectionState;
   net_error?: string | null;
+  signaling_status?: SignalingStatus;
+  signaling_error?: string | null;
   local_player_id?: number | null;
   host_player_id?: number | null;
   is_host?: boolean;
@@ -76,6 +79,8 @@ const initialSnapshot: HudSnapshot = {
   signaling_url: "ws://127.0.0.1:3536",
   net_state: "solo",
   net_error: null,
+  signaling_status: "offline",
+  signaling_error: null,
   local_player_id: null,
   host_player_id: null,
   is_host: true,

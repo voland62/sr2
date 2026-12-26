@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sr2_protocol::{
     ArenaSnapshot, DEFAULT_ROOM_ID, MoveInput, NetConnectionState, NetMessage, PlayerCubeState,
-    PlayerId, SyncDiagnostics, SyncStatus,
+    PlayerId, SignalingStatus, SyncDiagnostics, SyncStatus,
 };
 use sr2_simulation::ArenaSim;
 
@@ -122,6 +122,10 @@ pub enum SessionEvent {
     HostChanged {
         previous: Option<PlayerId>,
         current: Option<PlayerId>,
+    },
+    SignalingStatusChanged {
+        status: SignalingStatus,
+        error: Option<String>,
     },
     NetError(String),
 }
@@ -567,6 +571,9 @@ impl ArenaNetSession {
                         observed.push(ev);
                     }
                 }
+                }
+                NetEvent::SignalingStatusChanged { status, error } => {
+                    observed.push(SessionEvent::SignalingStatusChanged { status, error });
                 }
                 NetEvent::Error(err) => {
                     observed.push(SessionEvent::NetError(err));
@@ -1141,6 +1148,17 @@ impl ArenaNetSession {
 
     pub fn net_error(&self) -> Option<&str> {
         self.net.as_ref().and_then(NetRoomClient::last_error)
+    }
+
+    pub fn signaling_status(&self) -> SignalingStatus {
+        self.net
+            .as_ref()
+            .map(NetRoomClient::signaling_status)
+            .unwrap_or(SignalingStatus::Offline)
+    }
+
+    pub fn signaling_error(&self) -> Option<&str> {
+        self.net.as_ref().and_then(NetRoomClient::signaling_error)
     }
 
     pub fn room_id(&self) -> &str {

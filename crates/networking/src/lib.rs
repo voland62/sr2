@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 pub mod session;
 #[cfg(not(target_arch = "wasm32"))]
@@ -11,8 +12,13 @@ pub use session::{
     PENDING_CHECK_EXPIRY_TICKS, PENDING_CHECK_MAX_FUTURE_TICKS, PENDING_HASH_CHECK_CAPACITY,
     SYNC_STALE_AFTER_TICKS, SessionEvent,
 };
-use matchbox_socket::{PeerState, RtcIceServerConfig, WebRtcSocket};
-use sr2_protocol::{DEFAULT_ROOM_ID, NetConnectionState, NetMessage, PlayerId, fnv1a_64};
+use matchbox_socket::{
+    PeerEvent as MatchboxPeerEvent, PeerRequest as MatchboxPeerRequest, PeerState,
+    RtcIceServerConfig, Signaller, SignallerBuilder, SignalingError, WebRtcSocket,
+};
+use sr2_protocol::{
+    DEFAULT_ROOM_ID, NetConnectionState, NetMessage, PlayerId, SignalingStatus, fnv1a_64,
+};
 
 /// Returns `true` when the signaling URL targets localhost / loopback, where external STUN
 /// servers are unnecessary and can stall browser `wait_for_ice_gathering_complete`.
@@ -90,7 +96,235 @@ pub enum NetEvent {
         from_player: PlayerId,
         message: NetMessage,
     },
+    /// Emitted when the auxiliary signaling WebSocket changes state (e.g., `Connected` -> `Lost`)
+    /// independently of established WebRTC DataChannels.
+    SignalingStatusChanged {
+        status: SignalingStatus,
+        error: Option<String>,
+    },
     Error(String),
+}
+
+#[derive(Debug, Clone)]
+struct SharedSignalingState {
+    status: SignalingStatus,
+    error: Option<String>,
+}
+
+impl SharedSignalingState {
+    fn set(&mut self, status: SignalingStatus, error: Option<String>) {
+        self.status = status;
+        self.error = error;
+    }
+}
+
+#[derive(Debug)]
+struct ObservedSignallerBuilder {
+    state: Arc<Mutex<SharedSignalingState>>,
+}
+
+impl ObservedSignallerBuilder {
+    fn new(state: Arc<Mutex<SharedSignalingState>>) -> Self {
+        Self { state }
+    }
+
+    fn update_state(&self, status: SignalingStatus, error: Option<String>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.set(status, error);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct ObservedNativeSignaller {
+    websocket_stream: async_tungstenite::WebSocketStream<async_tungstenite::smol::ConnectStream>,
+    state: Arc<Mutex<SharedSignalingState>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ObservedNativeSignaller {
+    fn mark_lost(&self, reason: String) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.set(SignalingStatus::Lost, Some(reason));
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[matchbox_socket::async_trait::async_trait]
+impl SignallerBuilder for ObservedSignallerBuilder {
+    async fn new_signaller(
+        &self,
+        mut attempts: Option<u16>,
+        room_url: String,
+    ) -> Result<Box<dyn Signaller>, SignalingError> {
+        self.update_state(SignalingStatus::Connecting, None);
+        let websocket_stream = 'signaling: loop {
+            match async_tungstenite::smol::connect_async(&room_url)
+                .await
+                .map_err(SignalingError::from)
+            {
+                Ok((wss, _)) => break wss,
+                Err(e) => {
+                    if let Some(rem) = attempts.as_mut() {
+                        if *rem <= 1 {
+                            self.update_state(SignalingStatus::Lost, Some(e.to_string()));
+                            return Err(SignalingError::NegotiationFailed(Box::new(e)));
+                        }
+                        *rem -= 1;
+                        smol::Timer::after(Duration::from_secs(3)).await;
+                        continue 'signaling;
+                    }
+                    smol::Timer::after(Duration::from_secs(3)).await;
+                    continue 'signaling;
+                }
+            }
+        };
+        self.update_state(SignalingStatus::Connected, None);
+        Ok(Box::new(ObservedNativeSignaller {
+            websocket_stream,
+            state: Arc::clone(&self.state),
+        }))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[matchbox_socket::async_trait::async_trait]
+impl Signaller for ObservedNativeSignaller {
+    async fn send(&mut self, request: MatchboxPeerRequest) -> Result<(), SignalingError> {
+        let payload = serde_json::to_string(&request).expect("serializing signaling request");
+        match self
+            .websocket_stream
+            .send(async_tungstenite::tungstenite::Message::Text(payload.into()))
+            .await
+            .map_err(SignalingError::from)
+        {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.mark_lost(err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    async fn next_message(&mut self) -> Result<MatchboxPeerEvent, SignalingError> {
+        use async_tungstenite::tungstenite::Message;
+        use futures::StreamExt;
+
+        let text = match self.websocket_stream.next().await {
+            Some(Ok(Message::Text(text))) => Ok(text),
+            Some(Ok(Message::Close(frame))) => {
+                let reason = match frame {
+                    Some(f) => format!("signaling WebSocket closed ({}: {})", f.code, f.reason),
+                    None => "signaling WebSocket closed by server".to_string(),
+                };
+                self.mark_lost(reason);
+                Err(SignalingError::StreamExhausted)
+            }
+            Some(Ok(_)) => Err(SignalingError::UnknownFormat),
+            Some(Err(err)) => {
+                let se = SignalingError::from(err);
+                self.mark_lost(se.to_string());
+                Err(se)
+            }
+            None => {
+                self.mark_lost("signaling WebSocket stream exhausted".to_string());
+                Err(SignalingError::StreamExhausted)
+            }
+        }?;
+        serde_json::from_str(&text).map_err(|_| SignalingError::UnknownFormat)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+struct ObservedWasmSignaller {
+    websocket_stream: futures::stream::Fuse<ws_stream_wasm::WsStream>,
+    state: Arc<Mutex<SharedSignalingState>>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl ObservedWasmSignaller {
+    fn mark_lost(&self, reason: String) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.set(SignalingStatus::Lost, Some(reason));
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[matchbox_socket::async_trait::async_trait(?Send)]
+impl SignallerBuilder for ObservedSignallerBuilder {
+    async fn new_signaller(
+        &self,
+        mut attempts: Option<u16>,
+        room_url: String,
+    ) -> Result<Box<dyn Signaller>, SignalingError> {
+        use futures::StreamExt;
+
+        self.update_state(SignalingStatus::Connecting, None);
+        let websocket_stream = 'signaling: loop {
+            match ws_stream_wasm::WsMeta::connect(&room_url, None)
+                .await
+                .map_err(SignalingError::from)
+            {
+                Ok((_, wss)) => break wss.fuse(),
+                Err(e) => {
+                    if let Some(rem) = attempts.as_mut() {
+                        if *rem <= 1 {
+                            self.update_state(SignalingStatus::Lost, Some(e.to_string()));
+                            return Err(SignalingError::NegotiationFailed(Box::new(e)));
+                        }
+                        *rem -= 1;
+                        futures_timer::Delay::new(Duration::from_secs(3)).await;
+                        continue 'signaling;
+                    }
+                    futures_timer::Delay::new(Duration::from_secs(3)).await;
+                    continue 'signaling;
+                }
+            }
+        };
+        self.update_state(SignalingStatus::Connected, None);
+        Ok(Box::new(ObservedWasmSignaller {
+            websocket_stream,
+            state: Arc::clone(&self.state),
+        }))
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[matchbox_socket::async_trait::async_trait(?Send)]
+impl Signaller for ObservedWasmSignaller {
+    async fn send(&mut self, request: MatchboxPeerRequest) -> Result<(), SignalingError> {
+        use futures::SinkExt;
+
+        let payload = serde_json::to_string(&request).expect("serializing signaling request");
+        match self
+            .websocket_stream
+            .send(ws_stream_wasm::WsMessage::Text(payload))
+            .await
+            .map_err(SignalingError::from)
+        {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.mark_lost(err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    async fn next_message(&mut self) -> Result<MatchboxPeerEvent, SignalingError> {
+        use futures::StreamExt;
+
+        let text = match self.websocket_stream.next().await {
+            Some(ws_stream_wasm::WsMessage::Text(text)) => Ok(text),
+            Some(_) => Err(SignalingError::UnknownFormat),
+            None => {
+                self.mark_lost("signaling WebSocket stream exhausted".to_string());
+                Err(SignalingError::StreamExhausted)
+            }
+        }?;
+        serde_json::from_str(&text).map_err(|_| SignalingError::UnknownFormat)
+    }
 }
 
 /// Application-level payload traffic counters for a single peer (UTF-8 JSON bytes sent/received).
@@ -122,6 +356,9 @@ pub struct NetRoomClient {
     room_url: String,
     state: NetConnectionState,
     last_error: Option<String>,
+    signaling_status: SignalingStatus,
+    signaling_error: Option<String>,
+    shared_signaling_state: Arc<Mutex<SharedSignalingState>>,
     socket: WebRtcSocket,
     local_peer_id: Option<PeerId>,
     local_id: Option<PlayerId>,
@@ -135,8 +372,16 @@ impl NetRoomClient {
     /// Connects to a Matchbox signaling server room and spawns the async WebRTC message loop.
     pub fn connect(signaling_url: &str, room_id: &str) -> Self {
         let room_url = build_room_url(signaling_url, room_id);
+        let shared_signaling_state = Arc::new(Mutex::new(SharedSignalingState {
+            status: SignalingStatus::Connecting,
+            error: None,
+        }));
         let mut builder = WebRtcSocket::builder(&room_url)
             .reconnect_attempts(Some(2))
+            .signaling_keep_alive_interval(Some(Duration::from_secs(5)))
+            .signaller_builder(Arc::new(ObservedSignallerBuilder::new(Arc::clone(
+                &shared_signaling_state,
+            ))))
             .add_reliable_channel();
 
         if is_local_signaling_url(&room_url) {
@@ -182,6 +427,9 @@ impl NetRoomClient {
             room_url,
             state: NetConnectionState::Connecting,
             last_error: None,
+            signaling_status: SignalingStatus::Connecting,
+            signaling_error: None,
+            shared_signaling_state,
             socket,
             local_peer_id: None,
             local_id: None,
@@ -195,6 +443,20 @@ impl NetRoomClient {
     /// Non-blocking poll invoked once per frame from Bevy `Update`.
     pub fn poll(&mut self) -> Vec<NetEvent> {
         let mut events = Vec::new();
+
+        // Sync auxiliary signaling channel status independently from active WebRTC DataChannels.
+        if let Ok(guard) = self.shared_signaling_state.lock() {
+            let next_status = guard.status;
+            let next_error = guard.error.clone();
+            if next_status != self.signaling_status || next_error != self.signaling_error {
+                self.signaling_status = next_status;
+                self.signaling_error = next_error.clone();
+                events.push(NetEvent::SignalingStatusChanged {
+                    status: next_status,
+                    error: next_error,
+                });
+            }
+        }
 
         if let Ok(mut err_guard) = self.loop_error.lock()
             && let Some(err_msg) = err_guard.take()
@@ -339,6 +601,14 @@ impl NetRoomClient {
 
     pub fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
+    }
+
+    pub fn signaling_status(&self) -> SignalingStatus {
+        self.signaling_status
+    }
+
+    pub fn signaling_error(&self) -> Option<&str> {
+        self.signaling_error.as_deref()
     }
 
     pub fn room_id(&self) -> &str {
@@ -505,5 +775,115 @@ mod tests {
         }
 
         assert_eq!(received, Some(hello));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn signaling_loss_surfaces_diagnostic_while_preserving_active_webrtc_channels() {
+        use std::time::{Duration, Instant};
+
+        let mut server = signaling::spawn_signaling_server_handle("127.0.0.1:0")
+            .expect("spawn shutdownable signaling server");
+        let sig_url = format!("ws://{}", server.addr());
+
+        let mut peer_a = NetRoomClient::connect(&sig_url, "net12-unit");
+        let mut peer_b = NetRoomClient::connect(&sig_url, "net12-unit");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && (peer_a.peer_count() < 1 || peer_b.peer_count() < 1) {
+            let _ = peer_a.poll();
+            let _ = peer_b.poll();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(peer_a.peer_count(), 1);
+        assert_eq!(peer_b.peer_count(), 1);
+        assert_eq!(peer_a.signaling_status(), SignalingStatus::Connected);
+        assert_eq!(peer_b.signaling_status(), SignalingStatus::Connected);
+
+        // Kill signaling server without notifying peers via PeerLeft.
+        server.shutdown();
+
+        let loss_deadline = Instant::now() + Duration::from_secs(5);
+        let mut a_saw_event = false;
+        let mut b_saw_event = false;
+        while Instant::now() < loss_deadline
+            && (peer_a.signaling_status() != SignalingStatus::Lost
+                || peer_b.signaling_status() != SignalingStatus::Lost)
+        {
+            for ev in peer_a.poll() {
+                if matches!(
+                    ev,
+                    NetEvent::SignalingStatusChanged {
+                        status: SignalingStatus::Lost,
+                        error: Some(_),
+                    }
+                ) {
+                    a_saw_event = true;
+                }
+            }
+            for ev in peer_b.poll() {
+                if matches!(
+                    ev,
+                    NetEvent::SignalingStatusChanged {
+                        status: SignalingStatus::Lost,
+                        error: Some(_),
+                    }
+                ) {
+                    b_saw_event = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        assert_eq!(peer_a.signaling_status(), SignalingStatus::Lost);
+        assert_eq!(peer_b.signaling_status(), SignalingStatus::Lost);
+        assert!(peer_a.signaling_error().is_some());
+        assert!(peer_b.signaling_error().is_some());
+        assert!(a_saw_event && b_saw_event);
+
+        // Existing WebRTC room must stay Connected with zero fatal net_error.
+        assert_eq!(peer_a.state(), NetConnectionState::Connected);
+        assert_eq!(peer_b.state(), NetConnectionState::Connected);
+        assert!(peer_a.last_error().is_none());
+        assert!(peer_b.last_error().is_none());
+        assert_eq!(peer_a.peer_count(), 1);
+        assert_eq!(peer_b.peer_count(), 1);
+
+        // Active DataChannel must continue delivering game messages after signaling loss.
+        let order = NetMessage::MoveOrder {
+            player_id: peer_a.local_player_id().unwrap(),
+            target: [6.5, -4.25],
+        };
+        peer_a.broadcast(&order);
+
+        let mut received = None;
+        let msg_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < msg_deadline && received.is_none() {
+            let _ = peer_a.poll();
+            for ev in peer_b.poll() {
+                if let NetEvent::MessageReceived { message, .. } = ev {
+                    received = Some(message);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(received, Some(order));
+
+        // Newcomer C cannot join while signaling is down, and must not disturb A or B.
+        let mut peer_c = NetRoomClient::connect(&sig_url, "net12-unit");
+        let c_deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < c_deadline && peer_c.state() != NetConnectionState::Error {
+            let _ = peer_a.poll();
+            let _ = peer_b.poll();
+            let _ = peer_c.poll();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(peer_c.state(), NetConnectionState::Error);
+        assert_eq!(peer_c.signaling_status(), SignalingStatus::Lost);
+        assert_eq!(peer_c.peer_count(), 0);
+        assert_eq!(peer_a.state(), NetConnectionState::Connected);
+        assert_eq!(peer_b.state(), NetConnectionState::Connected);
+        assert_eq!(peer_a.peer_count(), 1);
+        assert_eq!(peer_b.peer_count(), 1);
     }
 }

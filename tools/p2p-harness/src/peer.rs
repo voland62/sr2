@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sr2_networking::{ArenaNetSession, HashCheckResolution, NetTrafficStats, SessionEvent};
 use sr2_protocol::{
     ArenaSnapshot, DEFAULT_ROOM_ID, DEFAULT_SIGNALING_URL, MoveInput, NetConnectionState, PlayerId,
-    SyncDiagnostics, SyncStatus,
+    SignalingStatus, SyncDiagnostics, SyncStatus,
 };
 
 use crate::bot::DEFAULT_TICK_RATE_HZ;
@@ -136,6 +136,10 @@ pub struct PeerStatusSnapshot {
     pub signaling_url: String,
     pub net_state: NetConnectionState,
     pub net_error: Option<String>,
+    #[serde(default)]
+    pub signaling_status: SignalingStatus,
+    #[serde(default)]
+    pub signaling_error: Option<String>,
     pub local_peer_id: Option<String>,
     pub local_player_id: Option<PlayerId>,
     pub host_player_id: Option<PlayerId>,
@@ -194,6 +198,10 @@ pub enum PeerEvent {
         host_player_id: Option<PlayerId>,
         is_host: bool,
         net_state: NetConnectionState,
+        #[serde(default)]
+        signaling_status: SignalingStatus,
+        #[serde(default)]
+        signaling_error: Option<String>,
         peer_count: usize,
         connected_player_ids: Vec<PlayerId>,
         sync_ok: bool,
@@ -281,6 +289,12 @@ pub enum PeerEvent {
         tick: u64,
         previous: Option<PlayerId>,
         current: Option<PlayerId>,
+    },
+    SignalingStatusChanged {
+        wall_ms: u64,
+        tick: u64,
+        status: SignalingStatus,
+        error: Option<String>,
     },
     NetError {
         wall_ms: u64,
@@ -410,6 +424,14 @@ pub fn session_event_to_peer_event(ev: SessionEvent, wall_ms: u64, tick: u64) ->
             previous,
             current,
         },
+        SessionEvent::SignalingStatusChanged { status, error } => {
+            PeerEvent::SignalingStatusChanged {
+                wall_ms,
+                tick,
+                status,
+                error,
+            }
+        }
         SessionEvent::NetError(error) => PeerEvent::NetError {
             wall_ms,
             tick,
@@ -432,6 +454,8 @@ pub fn build_tick_snapshot_event(session: &ArenaNetSession, wall_ms: u64) -> Pee
         host_player_id: session.host_player_id(),
         is_host: session.is_host(),
         net_state: session.net_state(),
+        signaling_status: session.signaling_status(),
+        signaling_error: session.signaling_error().map(str::to_string),
         peer_count: session.peer_count(),
         connected_player_ids,
         sync_ok: session.sync_ok(),
@@ -461,6 +485,8 @@ pub fn build_status_snapshot(
         signaling_url: session.signaling_url().to_string(),
         net_state: session.net_state(),
         net_error: session.net_error().map(str::to_string),
+        signaling_status: session.signaling_status(),
+        signaling_error: session.signaling_error().map(str::to_string),
         local_peer_id: session.local_peer_id().map(|p| p.0.to_string()),
         local_player_id: session.local_player_id(),
         host_player_id: session.host_player_id(),

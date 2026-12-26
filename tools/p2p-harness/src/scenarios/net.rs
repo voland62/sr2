@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use sr2_protocol::{MoveInput, NetConnectionState, PlayerId, SyncStatus};
+use sr2_protocol::{MoveInput, NetConnectionState, PlayerId, SignalingStatus, SyncStatus};
 
 use crate::assertions::{
     WindowAnalysis, evaluate_realtime_replication, evaluate_room_structure,
@@ -1460,6 +1460,12 @@ fn run_net_12(ctx: &ScenarioContext) -> ScenarioOutcome {
         cluster.spawn_and_join(&names, &room)?;
         let _ = cluster.wait_for_convergence(&names, 0.25, 4, Duration::from_secs(20))?;
 
+        let sig_connected_before_kill = names.iter().all(|&n| {
+            cluster
+                .peer_view(n)
+                .is_ok_and(|v| v.signaling_status == SignalingStatus::Connected)
+        });
+
         // Kill signaling server process after 4-peer full-mesh is established.
         cluster.kill_signaling()?;
         cluster.mark_phase("signaling_killed");
@@ -1474,6 +1480,8 @@ fn run_net_12(ctx: &ScenarioContext) -> ScenarioOutcome {
                 serde_json::json!({
                     "net_state": v.net_state,
                     "net_error": v.net_error,
+                    "signaling_status": v.signaling_status,
+                    "signaling_error": v.signaling_error,
                     "peer_count": v.peer_count,
                     "players": v.players_map().len(),
                 }),
@@ -1500,7 +1508,7 @@ fn run_net_12(ctx: &ScenarioContext) -> ScenarioOutcome {
         cluster.run_for_duration(Duration::from_millis(1200), |_, _| Ok(()))?;
 
         let t_rest_s = cluster.wall_ms();
-        cluster.run_for_duration(Duration::from_millis(1000), |_, _| Ok(()))?;
+        cluster.run_for_duration(Duration::from_millis(2000), |_, _| Ok(()))?;
         let t_rest_e = cluster.wall_ms();
 
         let end_pos = cluster.peer_view(mover)?.players_map()[&mover_id].position;
@@ -1535,40 +1543,65 @@ fn run_net_12(ctx: &ScenarioContext) -> ScenarioOutcome {
         // and must NOT disturb the existing 4-peer room.
         cluster.spawn_peer("E")?;
         cluster.join_peer("E", &room)?;
-        cluster.run_for_duration(Duration::from_millis(2000), |_, _| Ok(()))?;
+        let e_deadline = Instant::now() + Duration::from_millis(4500);
+        while Instant::now() < e_deadline {
+            cluster.poll_once()?;
+            if cluster
+                .peer_view("E")
+                .is_ok_and(|v| v.net_state == NetConnectionState::Error)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let e_view = cluster.peer_view("E")?;
-        let new_join_blocked_cleanly =
-            e_view.peer_count == 0 && e_view.net_state != NetConnectionState::Connected;
+        let new_join_blocked_cleanly = e_view.peer_count == 0
+            && e_view.net_state != NetConnectionState::Connected
+            && e_view.signaling_status != SignalingStatus::Connected;
         let e_state_diag = serde_json::json!({
             "net_state": e_view.net_state,
             "net_error": e_view.net_error,
+            "signaling_status": e_view.signaling_status,
+            "signaling_error": e_view.signaling_error,
             "peer_count": e_view.peer_count,
         });
         let _ = cluster.shutdown_peer("E");
 
-        // Check 3: Signaling loss diagnostic surfaced separately while room remains operational.
-        let signaling_error_surfaced = names.iter().all(|&n| {
-            cluster
-                .peer_view(n)
-                .is_ok_and(|v| v.net_error.is_some())
+        // Check 3: Signaling loss diagnostic surfaced via dedicated SignalingStatus::Lost
+        // while existing sessions stay Connected without fatal room error.
+        let signaling_loss_surfaced = names.iter().all(|&n| {
+            cluster.peer_view(n).is_ok_and(|v| {
+                v.signaling_status == SignalingStatus::Lost && v.signaling_error.is_some()
+            })
         });
         let sessions_still_online = names.iter().all(|&n| {
-            cluster
-                .peer_view(n)
-                .is_ok_and(|v| v.net_state == NetConnectionState::Connected)
+            cluster.peer_view(n).is_ok_and(|v| {
+                v.net_state == NetConnectionState::Connected
+                    && v.net_error.is_none()
+                    && v.peer_count == 3
+            })
         });
 
         let mut custom = Vec::new();
+        if !sig_connected_before_kill {
+            custom.push("peers did not report SignalingStatus::Connected before signaling kill".to_string());
+        }
         if !active_channels_ok {
             custom.push(format!(
                 "active WebRTC channels stopped replicating after signaling kill (moved={moved:.2}m, max_remote_err={max_remote_err:.3}m)"
             ));
         }
         if !sessions_still_online {
-            custom.push("existing sessions dropped out of Connected state on signaling kill".to_string());
+            custom.push(
+                "existing sessions dropped out of Connected state or raised fatal net_error on signaling kill"
+                    .to_string(),
+            );
         }
-        if !signaling_error_surfaced {
-            custom.push("signaling loss was not surfaced in peer diagnostics".to_string());
+        if !signaling_loss_surfaced {
+            custom.push(
+                "signaling loss was not surfaced via SignalingStatus::Lost + signaling_error"
+                    .to_string(),
+            );
         }
         if !new_join_blocked_cleanly {
             custom.push("newcomer E unexpectedly connected after signaling kill".to_string());
@@ -1576,13 +1609,14 @@ fn run_net_12(ctx: &ScenarioContext) -> ScenarioOutcome {
 
         Ok(NetRunData {
             summary: format!(
-                "active_channels_ok={active_channels_ok} (moved={moved:.2}m, err={max_remote_err:.3}m), sessions_online={sessions_still_online}, sig_diag={signaling_error_surfaced}, new_join_blocked={new_join_blocked_cleanly}"
+                "active_channels_ok={active_channels_ok} (moved={moved:.2}m, err={max_remote_err:.3}m), sessions_online={sessions_still_online}, sig_lost_diag={signaling_loss_surfaced}, new_join_blocked={new_join_blocked_cleanly}"
             ),
             windows: vec![w_post],
             extra: serde_json::json!({
+                "sig_connected_before_kill": sig_connected_before_kill,
                 "active_channels_ok": active_channels_ok,
                 "sessions_still_online": sessions_still_online,
-                "signaling_error_surfaced": signaling_error_surfaced,
+                "signaling_loss_surfaced": signaling_loss_surfaced,
                 "new_join_blocked_cleanly": new_join_blocked_cleanly,
                 "moved_m": moved,
                 "max_remote_err_m": max_remote_err,

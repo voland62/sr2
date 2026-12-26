@@ -5,12 +5,57 @@ use std::sync::{Arc, Mutex};
 use async_tungstenite::tungstenite::Message;
 use async_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use futures::channel::mpsc::{UnboundedSender, unbounded};
-use futures::StreamExt;
+use futures::channel::oneshot;
+use futures::{FutureExt, StreamExt, select};
 use matchbox_protocol::{JsonPeerEvent, JsonPeerRequest, PeerId};
 use smol::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 
 type RoomMap = BTreeMap<String, BTreeMap<PeerId, UnboundedSender<Message>>>;
+
+/// Handle to a background signaling server spawned in-process that can be explicitly stopped.
+pub struct SignalingServerHandle {
+    addr: SocketAddr,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+}
+
+impl SignalingServerHandle {
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Stops accepting new connections and closes all active client WebSockets.
+    pub fn shutdown(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for SignalingServerHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Starts a full-mesh Matchbox-compatible WebRTC signaling server on `bind_addr` and returns
+/// a [`SignalingServerHandle`] that stops the server and closes client WebSockets on demand.
+pub fn spawn_signaling_server_handle(bind_addr: &str) -> std::io::Result<SignalingServerHandle> {
+    let listener = smol::block_on(TcpListener::bind(bind_addr))?;
+    let local_addr = listener.local_addr()?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+
+    std::thread::Builder::new()
+        .name("sr2-signaling-server".to_string())
+        .spawn(move || {
+            smol::block_on(serve_listener_until(listener, false, Some(shutdown_rx)));
+        })?;
+
+    Ok(SignalingServerHandle {
+        addr: local_addr,
+        shutdown_tx: Some(shutdown_tx),
+    })
+}
 
 /// Starts a full-mesh Matchbox-compatible WebRTC signaling server on `bind_addr`.
 ///
@@ -23,7 +68,7 @@ pub fn spawn_signaling_server(bind_addr: &str) -> std::io::Result<SocketAddr> {
     std::thread::Builder::new()
         .name("sr2-signaling-server".to_string())
         .spawn(move || {
-            smol::block_on(serve_listener(listener, false));
+            smol::block_on(serve_listener_until(listener, false, None));
         })?;
 
     Ok(local_addr)
@@ -37,20 +82,53 @@ pub fn run_signaling_server_blocking(bind_addr: &str) -> std::io::Result<()> {
         println!("SR2 Matchbox Signaling Server listening on ws://{local_addr}/<room_id>");
         println!("No hard peer cap (full-mesh WebRTC). Press Ctrl+C to stop.");
         let _ = std::io::Write::flush(&mut std::io::stdout());
-        serve_listener(listener, true).await;
+        serve_listener_until(listener, true, None).await;
         Ok(())
     })
 }
 
-async fn serve_listener(listener: TcpListener, verbose: bool) {
+async fn serve_listener_until(
+    listener: TcpListener,
+    verbose: bool,
+    shutdown_rx: Option<oneshot::Receiver<()>>,
+) {
     let rooms: Arc<Mutex<RoomMap>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let mut active_tasks: Vec<smol::Task<()>> = Vec::new();
 
-    while let Ok((stream, _peer_addr)) = listener.accept().await {
-        let rooms = Arc::clone(&rooms);
-        smol::spawn(async move {
-            handle_connection(stream, rooms, verbose).await;
-        })
-        .detach();
+    if let Some(shutdown_rx) = shutdown_rx {
+        let mut shutdown_fut = shutdown_rx.fuse();
+        loop {
+            let mut accept_fut = Box::pin(listener.accept()).fuse();
+            select! {
+                _ = shutdown_fut => {
+                    break;
+                }
+                accepted = accept_fut => {
+                    let Ok((stream, _peer_addr)) = accepted else {
+                        break;
+                    };
+                    let rooms = Arc::clone(&rooms);
+                    active_tasks.push(smol::spawn(async move {
+                        handle_connection(stream, rooms, verbose).await;
+                    }));
+                }
+            }
+        }
+        // Simulate server crash/stop: cancel all active WebSocket tasks and drop sockets immediately
+        // without sending PeerLeft so established WebRTC DataChannels stay untouched.
+        for task in active_tasks {
+            let _ = task.cancel().await;
+        }
+        drop(listener);
+        rooms.lock().expect("rooms lock poisoned").clear();
+    } else {
+        while let Ok((stream, _peer_addr)) = listener.accept().await {
+            let rooms = Arc::clone(&rooms);
+            smol::spawn(async move {
+                handle_connection(stream, rooms, verbose).await;
+            })
+            .detach();
+        }
     }
 }
 

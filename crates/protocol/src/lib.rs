@@ -116,6 +116,34 @@ impl NetConnectionState {
     }
 }
 
+/// Connection lifecycle of the auxiliary signaling WebSocket, tracked independently from
+/// established WebRTC DataChannels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignalingStatus {
+    /// Offline / Solo mode (no signaling connection active).
+    #[default]
+    Offline,
+    /// Attempting to connect to the signaling server.
+    Connecting,
+    /// Signaling WebSocket is open and new peers can join the room.
+    Connected,
+    /// Signaling WebSocket disconnected; established WebRTC DataChannels keep running,
+    /// while new peer joins are temporarily unavailable.
+    Lost,
+}
+
+impl SignalingStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Offline => "OFFLINE",
+            Self::Connecting => "CONNECTING",
+            Self::Connected => "CONNECTED",
+            Self::Lost => "SIGNALING LOST",
+        }
+    }
+}
+
 /// Explicit state-hash synchronization status (Phase 1.5 Task 1.5.5).
 ///
 /// Never reports `Synced` without an actual matched canonical hash comparison in the current epoch.
@@ -361,6 +389,10 @@ pub struct HudSnapshot {
     #[serde(default)]
     pub net_error: Option<String>,
     #[serde(default)]
+    pub signaling_status: SignalingStatus,
+    #[serde(default)]
+    pub signaling_error: Option<String>,
+    #[serde(default)]
     pub local_player_id: Option<PlayerId>,
     #[serde(default)]
     pub host_player_id: Option<PlayerId>,
@@ -399,6 +431,8 @@ impl Default for HudSnapshot {
             signaling_url: DEFAULT_SIGNALING_URL.to_string(),
             net_state: NetConnectionState::Solo,
             net_error: None,
+            signaling_status: SignalingStatus::Offline,
+            signaling_error: None,
             local_player_id: None,
             host_player_id: None,
             is_host: true,
@@ -574,6 +608,8 @@ mod tests {
             signaling_url: DEFAULT_SIGNALING_URL.to_string(),
             net_state: NetConnectionState::Connected,
             net_error: None,
+            signaling_status: SignalingStatus::Connected,
+            signaling_error: None,
             local_player_id: Some(1001),
             host_player_id: Some(1001),
             is_host: true,
