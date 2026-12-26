@@ -8,6 +8,11 @@ license.workspace = true
 name = "sr2-signaling"
 path = "src/bin/sr2-signaling.rs"
 
+[features]
+default = []
+# Test-only fault injection hooks enabled solely by external harnesses (never in game builds).
+test-hooks = ["sr2-simulation/test-hooks"]
+
 [dependencies]
 sr2-protocol = { path = "../protocol" }
 sr2-simulation = { path = "../simulation" }

@@ -1198,6 +1198,19 @@ impl ArenaNetSession {
         (self.accumulator / self.sim.dt).clamp(0.0, 1.0)
     }
 
+    /// Test-only hook (never compiled into game builds) that injects a local XZ position
+    /// perturbation on `target_player` to verify built-in and observer divergence detection.
+    #[cfg(feature = "test-hooks")]
+    pub fn test_inject_position_delta(
+        &mut self,
+        target_player: PlayerId,
+        dx: f32,
+        dz: f32,
+    ) -> bool {
+        self.sim
+            .test_inject_player_position_delta(target_player, dx, dz)
+    }
+
     fn make_hello(&self, local_id: PlayerId) -> NetMessage {
         NetMessage::Hello {
             player_id: local_id,

@@ -60,6 +60,12 @@ pub enum PeerCommand {
     Metrics,
     Pause,
     Resume,
+    /// Test-only fault injection (rejected unless `--allow-fault-injection` is passed).
+    InjectPositionDelta {
+        target_player: PlayerId,
+        dx: f32,
+        dz: f32,
+    },
     Shutdown,
 }
 
@@ -541,6 +547,7 @@ pub fn run_peer(args: &[String]) -> ExitCode {
     let mut peer_name = String::from("peer");
     let mut tick_rate_hz = DEFAULT_TICK_RATE_HZ;
     let mut poll_ms = DEFAULT_POLL_MS;
+    let mut allow_fault_injection = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -583,6 +590,9 @@ pub fn run_peer(args: &[String]) -> ExitCode {
                     eprintln!("Missing value for --poll-ms");
                     return ExitCode::FAILURE;
                 }
+            }
+            "--allow-fault-injection" => {
+                allow_fault_injection = true;
             }
             "-h" | "--help" => {
                 print_peer_usage();
@@ -695,6 +705,7 @@ pub fn run_peer(args: &[String]) -> ExitCode {
                     }
 
                     let mut payload = None;
+                    let mut cmd_error: Option<String> = None;
                     match req.command {
                         PeerCommand::Join { room, signaling } => {
                             current_input = MoveInput {
@@ -757,6 +768,22 @@ pub fn run_peer(args: &[String]) -> ExitCode {
                             paused = false;
                             last_step = Instant::now();
                         }
+                        PeerCommand::InjectPositionDelta {
+                            target_player,
+                            dx,
+                            dz,
+                        } => {
+                            if !allow_fault_injection {
+                                cmd_error = Some(
+                                    "fault injection disabled (pass --allow-fault-injection)"
+                                        .to_string(),
+                                );
+                            } else if !session.test_inject_position_delta(target_player, dx, dz) {
+                                cmd_error = Some(format!(
+                                    "target player {target_player} not found for fault injection"
+                                ));
+                            }
+                        }
                         PeerCommand::Shutdown => {
                             should_exit = true;
                         }
@@ -765,10 +792,10 @@ pub fn run_peer(args: &[String]) -> ExitCode {
                     let resp = PeerStdoutLine::Response(PeerResponse {
                         version: PEER_PROTOCOL_VERSION,
                         req_id: req.req_id,
-                        ok: true,
+                        ok: cmd_error.is_none(),
                         tick: session.sim().tick,
                         wall_ms: start.elapsed().as_millis() as u64,
-                        error: None,
+                        error: cmd_error,
                         payload,
                     });
                     if emit_line(&mut out, &resp).is_err() {

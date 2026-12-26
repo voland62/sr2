@@ -428,15 +428,24 @@ struct ProcessPeer {
 }
 
 impl ProcessPeer {
-    fn spawn(harness_exe: &Path, name: &str, tick_rate_hz: u32) -> Result<Self, String> {
-        let mut child = Command::new(harness_exe)
-            .args([
-                "peer",
-                "--name",
-                name,
-                "--tick-rate",
-                &tick_rate_hz.to_string(),
-            ])
+    fn spawn(
+        harness_exe: &Path,
+        name: &str,
+        tick_rate_hz: u32,
+        allow_fault_injection: bool,
+    ) -> Result<Self, String> {
+        let mut cmd = Command::new(harness_exe);
+        cmd.args([
+            "peer",
+            "--name",
+            name,
+            "--tick-rate",
+            &tick_rate_hz.to_string(),
+        ]);
+        if allow_fault_injection {
+            cmd.arg("--allow-fault-injection");
+        }
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -717,6 +726,14 @@ impl Cluster {
     }
 
     pub fn spawn_peer(&mut self, name: &str) -> Result<(), String> {
+        self.spawn_peer_inner(name, false)
+    }
+
+    pub fn spawn_peer_with_fault_injection(&mut self, name: &str) -> Result<(), String> {
+        self.spawn_peer_inner(name, true)
+    }
+
+    fn spawn_peer_inner(&mut self, name: &str, allow_fault_injection: bool) -> Result<(), String> {
         if self.peers.contains_key(name) {
             return Err(format!("peer '{name}' already exists in cluster"));
         }
@@ -749,7 +766,8 @@ impl Cluster {
                     .harness_exe
                     .as_deref()
                     .ok_or_else(|| "missing harness binary path".to_string())?;
-                let proc_peer = ProcessPeer::spawn(exe, name, self.tick_rate_hz)?;
+                let proc_peer =
+                    ProcessPeer::spawn(exe, name, self.tick_rate_hz, allow_fault_injection)?;
                 let pid = proc_peer.pid();
                 ManagedPeer {
                     backend: PeerBackend::Process(proc_peer),
@@ -765,7 +783,7 @@ impl Cluster {
             "peer_spawned",
             Some(name),
             Some(0),
-            serde_json::json!({ "pid": pid }),
+            serde_json::json!({ "pid": pid, "allow_fault_injection": allow_fault_injection }),
         );
         Ok(())
     }
@@ -1124,6 +1142,48 @@ impl Cluster {
                 }
             }
         }
+    }
+
+    /// Injects a test-only local position delta on `name` for `target_player` (STATE-13).
+    /// Returns the peer's simulation tick at the time the injection was applied.
+    pub fn inject_position_delta(
+        &mut self,
+        name: &str,
+        target_player: PlayerId,
+        dx: f32,
+        dz: f32,
+    ) -> Result<u64, String> {
+        let wall_ms = self.wall_ms();
+        let peer = self
+            .peers
+            .get_mut(name)
+            .ok_or_else(|| format!("unknown peer '{name}'"))?;
+        let tick = match &mut peer.backend {
+            PeerBackend::InProcess(p) => {
+                if !p.session.test_inject_position_delta(target_player, dx, dz) {
+                    return Err(format!(
+                        "target player {target_player} not found on peer '{name}'"
+                    ));
+                }
+                p.session.sim().tick
+            }
+            PeerBackend::Process(p) => {
+                p.send_command(PeerCommand::InjectPositionDelta {
+                    target_player,
+                    dx,
+                    dz,
+                })?
+                .tick
+            }
+        };
+        self.observer.record_timeline(
+            wall_ms,
+            "cmd_inject_position_delta",
+            Some(name),
+            Some(tick),
+            serde_json::json!({ "target_player": target_player, "dx": dx, "dz": dz }),
+        );
+        Ok(tick)
     }
 
     pub fn peer_view(&self, name: &str) -> Result<&PeerLiveView, String> {

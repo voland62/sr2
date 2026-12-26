@@ -126,6 +126,20 @@ impl ArenaSim {
         }
     }
 
+    /// Test-only hook (compiled solely when `feature = "test-hooks"` is enabled by harnesses)
+    /// that injects a controlled local XZ position perturbation to verify divergence detection.
+    #[cfg(feature = "test-hooks")]
+    pub fn test_inject_player_position_delta(&mut self, id: PlayerId, dx: f32, dz: f32) -> bool {
+        let limit = self.arena_half_extent - PLAYER_CUBE_HALF_EXTENT;
+        if let Some(player) = self.players.get_mut(&id) {
+            player.position[0] = (player.position[0] + dx).clamp(-limit, limit);
+            player.position[2] = (player.position[2] + dz).clamp(-limit, limit);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Reconciles a remote peer's input and pose hint received over WebRTC.
     ///
     /// Keeps remote movement smooth at 15 Hz while preventing permanent drift caused by packet latency.

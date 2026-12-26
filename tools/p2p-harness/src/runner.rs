@@ -199,11 +199,14 @@ fn select_scenarios(cfg: &RunnerConfig) -> Result<Vec<ScenarioSpec>, String> {
                 continue;
             }
         } else if cfg.scenario.is_none() && cfg.positional_filter.is_none() {
+            // Default per manifest Task 1.5.12:
+            // - `in-process`: fast legacy quick checks
+            // - `process`: full local STATE + NET matrix with matrix peer counts
             if cfg.mode == ExecutionMode::InProcess && spec.suite != ScenarioSuite::Legacy {
                 continue;
             }
             if cfg.mode == ExecutionMode::Process
-                && matches!(spec.suite, ScenarioSuite::Stress | ScenarioSuite::Repro)
+                && !matches!(spec.suite, ScenarioSuite::State | ScenarioSuite::Net)
             {
                 continue;
             }

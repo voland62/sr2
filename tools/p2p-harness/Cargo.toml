@@ -10,8 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 sr2-protocol = { path = "../../crates/protocol" }
-sr2-simulation = { path = "../../crates/simulation" }
-sr2-networking = { path = "../../crates/networking" }
+sr2-simulation = { path = "../../crates/simulation", features = ["test-hooks"] }
+sr2-networking = { path = "../../crates/networking", features = ["test-hooks"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 rand_chacha = { workspace = true }
