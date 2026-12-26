@@ -159,6 +159,8 @@ pub struct ArenaNetSession {
     hash_history: BTreeMap<u64, LocalHashEntry>,
     pending_hash_checks: BTreeMap<(PlayerId, u64), PendingHashCheck>,
     matched_check_keys: BTreeSet<(PlayerId, u64)>,
+    departed_peers: BTreeSet<PeerId>,
+    departed_players: BTreeSet<PlayerId>,
     checks_sent: u64,
     checks_received: u64,
     checks_matched: u64,
@@ -209,6 +211,8 @@ impl ArenaNetSession {
             hash_history: BTreeMap::new(),
             pending_hash_checks: BTreeMap::new(),
             matched_check_keys: BTreeSet::new(),
+            departed_peers: BTreeSet::new(),
+            departed_players: BTreeSet::new(),
             checks_sent: 0,
             checks_received: 0,
             checks_matched: 0,
@@ -236,6 +240,8 @@ impl ArenaNetSession {
         self.hash_history.clear();
         self.pending_hash_checks.clear();
         self.matched_check_keys.clear();
+        self.departed_peers.clear();
+        self.departed_players.clear();
         self.checks_sent = 0;
         self.checks_received = 0;
         self.checks_matched = 0;
@@ -360,14 +366,17 @@ impl ArenaNetSession {
     /// Polls WebRTC peer lifecycle and message events, returning both the significant-change
     /// flag and a structured list of observed [`SessionEvent`]s.
     pub fn poll_network_observed(&mut self) -> (bool, Vec<SessionEvent>) {
-        let prev_host = self.host_player_id();
         let events = {
             let Some(net) = self.net.as_mut() else {
                 return (false, Vec::new());
             };
             net.poll()
         };
+        self.apply_net_events(events)
+    }
 
+    fn apply_net_events(&mut self, events: Vec<NetEvent>) -> (bool, Vec<SessionEvent>) {
+        let prev_host = self.host_player_id();
         let mut significant_change = false;
         let mut observed = Vec::new();
         let mut sync_applied_this_poll = false;
@@ -376,6 +385,7 @@ impl ArenaNetSession {
             match event {
                 NetEvent::LocalAssigned { local_id } => {
                     self.local_player_id = Some(local_id);
+                    self.departed_players.remove(&local_id);
                     self.sim.spawn_player(local_id);
                     self.prev_players = self.sim.players().clone();
                     let hello = self.make_hello(local_id);
@@ -390,6 +400,8 @@ impl ArenaNetSession {
                     significant_change = true;
                 }
                 NetEvent::PeerConnected { peer_id, player_id } => {
+                    self.departed_peers.remove(&peer_id);
+                    self.departed_players.remove(&player_id);
                     self.sim.spawn_player(player_id);
                     if let Some(local_id) = self.local_player_id {
                         let hello = self.make_hello(local_id);
@@ -401,6 +413,8 @@ impl ArenaNetSession {
                     significant_change = true;
                 }
                 NetEvent::PeerDisconnected { peer_id, player_id } => {
+                    self.departed_peers.insert(peer_id);
+                    self.departed_players.insert(player_id);
                     self.sim.remove_player(player_id);
                     self.prev_players.remove(&player_id);
                     observed.push(SessionEvent::PeerDisconnected { peer_id, player_id });
@@ -410,12 +424,23 @@ impl ArenaNetSession {
                     from_peer,
                     from_player,
                     message,
-                } => match message {
+                } => {
+                    if self.departed_peers.contains(&from_peer)
+                        || self.departed_players.contains(&from_player)
+                    {
+                        // Drop stale in-flight messages drained after PeerDisconnected / PlayerLeft
+                        // so a departed peer cannot be resurrected in ArenaSim.
+                        continue;
+                    }
+                    match message {
                     NetMessage::Hello {
                         player_id,
                         tick: remote_tick,
                         has_active_room: remote_active,
                     } => {
+                        if self.departed_players.contains(&player_id) {
+                            continue;
+                        }
                         let authoritative =
                             self.should_send_sync_on_hello(player_id, remote_tick, remote_active);
 
@@ -443,6 +468,15 @@ impl ArenaNetSession {
                             let prev_local_tick = self.sim.tick;
                             let snapshot_tick = snapshot.tick;
                             self.sim.apply_snapshot(&snapshot);
+                            // Prune any already-departed players that were still present in an
+                            // in-flight snapshot sent right before they disconnected.
+                            let departed: Vec<PlayerId> =
+                                self.departed_players.iter().copied().collect();
+                            for departed_id in departed {
+                                if Some(departed_id) != self.local_player_id {
+                                    self.sim.remove_player(departed_id);
+                                }
+                            }
                             self.synced_from_host = true;
 
                             if let Some(local_id) = self.local_player_id {
@@ -490,29 +524,35 @@ impl ArenaNetSession {
                         yaw,
                         ..
                     } => {
-                        if Some(player_id) != self.local_player_id {
+                        if Some(player_id) != self.local_player_id
+                            && !self.departed_players.contains(&player_id)
+                        {
                             self.sim.apply_remote_input_update(
                                 player_id, input, position, velocity, yaw,
                             );
                         }
                     }
                     NetMessage::MoveOrder { player_id, target } => {
-                        self.sim.set_player_input(
-                            player_id,
-                            MoveInput {
-                                world_relative: true,
-                                ..MoveInput::default()
-                            },
-                        );
-                        self.sim.set_move_target(player_id, target[0], target[1]);
-                        observed.push(SessionEvent::MoveOrderReceived {
-                            from_player,
-                            player_id,
-                            target,
-                        });
+                        if !self.departed_players.contains(&player_id) {
+                            self.sim.set_player_input(
+                                player_id,
+                                MoveInput {
+                                    world_relative: true,
+                                    ..MoveInput::default()
+                                },
+                            );
+                            self.sim.set_move_target(player_id, target[0], target[1]);
+                            observed.push(SessionEvent::MoveOrderReceived {
+                                from_player,
+                                player_id,
+                                target,
+                            });
+                        }
                     }
                     NetMessage::PlayerLeft { player_id } => {
                         if Some(player_id) != self.local_player_id {
+                            self.departed_peers.insert(from_peer);
+                            self.departed_players.insert(player_id);
                             self.sim.remove_player(player_id);
                             self.prev_players.remove(&player_id);
                             if let Some(net) = self.net.as_mut() {
@@ -526,7 +566,8 @@ impl ArenaNetSession {
                         let ev = self.process_incoming_hash_check(from_player, tick, state_hash);
                         observed.push(ev);
                     }
-                },
+                }
+                }
                 NetEvent::Error(err) => {
                     observed.push(SessionEvent::NetError(err));
                     significant_change = true;
@@ -1565,6 +1606,66 @@ mod tests {
         assert_eq!(diag.last_checked_tick, None);
         assert_eq!(diag.last_match_tick, None);
         assert_eq!(diag.ticks_since_last_check, None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn disconnected_peer_is_never_resurrected_by_in_flight_player_input_or_move_order() {
+        let dead_peer = PeerId(uuid::Uuid::new_v4());
+        let dead_player = crate::peer_id_to_player_id(dead_peer);
+        let local_id = 0xCAFE_0001;
+
+        let mut session = ArenaNetSession::new_solo(15, "ghost-repro", DEFAULT_SIGNALING_URL);
+        session.local_player_id = Some(local_id);
+        session.sim.remove_player(SOLO_PLAYER_ID);
+        session.sim.spawn_player(local_id);
+
+        // Peer connects normally -> present in simulation.
+        session.apply_net_events(vec![NetEvent::PeerConnected {
+            peer_id: dead_peer,
+            player_id: dead_player,
+        }]);
+        assert!(session.players().contains_key(&dead_player));
+
+        // Same poll batch delivers PeerDisconnected followed by an in-flight PlayerInput and
+        // MoveOrder that were buffered on the DataChannel right before SIGKILL.
+        session.apply_net_events(vec![
+            NetEvent::PeerDisconnected {
+                peer_id: dead_peer,
+                player_id: dead_player,
+            },
+            NetEvent::MessageReceived {
+                from_peer: dead_peer,
+                from_player: dead_player,
+                message: NetMessage::PlayerInput {
+                    player_id: dead_player,
+                    tick: 210,
+                    input: MoveInput {
+                        forward: 1,
+                        strafe: 0,
+                        turn: 0,
+                        world_relative: true,
+                    },
+                    position: [1.0, 0.6, 2.0],
+                    velocity: [9.5, 0.0, 0.0],
+                    yaw: 0.0,
+                },
+            },
+            NetEvent::MessageReceived {
+                from_peer: dead_peer,
+                from_player: dead_player,
+                message: NetMessage::MoveOrder {
+                    player_id: dead_player,
+                    target: [5.0, 5.0],
+                },
+            },
+        ]);
+
+        assert!(
+            !session.players().contains_key(&dead_player),
+            "dead peer must never be resurrected as a ghost player by in-flight messages"
+        );
+        assert_eq!(session.players().len(), 1);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

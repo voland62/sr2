@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 pub mod session;
@@ -126,6 +126,7 @@ pub struct NetRoomClient {
     local_peer_id: Option<PeerId>,
     local_id: Option<PlayerId>,
     connected_peers: BTreeMap<PeerId, PlayerId>,
+    disconnected_peers: BTreeSet<PeerId>,
     traffic: NetTrafficStats,
     loop_error: Arc<Mutex<Option<String>>>,
 }
@@ -185,6 +186,7 @@ impl NetRoomClient {
             local_peer_id: None,
             local_id: None,
             connected_peers: BTreeMap::new(),
+            disconnected_peers: BTreeSet::new(),
             traffic: NetTrafficStats::default(),
             loop_error,
         }
@@ -223,11 +225,13 @@ impl NetRoomClient {
                     let player_id = peer_id_to_player_id(peer_id);
                     match peer_state {
                         PeerState::Connected => {
+                            self.disconnected_peers.remove(&peer_id);
                             self.connected_peers.insert(peer_id, player_id);
                             events.push(NetEvent::PeerConnected { peer_id, player_id });
                         }
                         PeerState::Disconnected => {
                             self.connected_peers.remove(&peer_id);
+                            self.disconnected_peers.insert(peer_id);
                             events.push(NetEvent::PeerDisconnected { peer_id, player_id });
                         }
                     }
@@ -254,6 +258,11 @@ impl NetRoomClient {
 
         let incoming = self.socket.channel_mut(0).receive();
         for (from_peer, packet) in incoming {
+            if self.disconnected_peers.contains(&from_peer) {
+                // Ignore stale in-flight DataChannel packets drained after PeerDisconnected / PlayerLeft
+                // so a departed peer can never be resurrected in ArenaSim.
+                continue;
+            }
             let from_player = self
                 .connected_peers
                 .get(&from_peer)
@@ -382,6 +391,7 @@ impl NetRoomClient {
     /// Immediately removes a peer from the connected peer set (e.g., upon explicit `PlayerLeft`).
     pub fn forget_peer(&mut self, peer_id: PeerId) {
         self.connected_peers.remove(&peer_id);
+        self.disconnected_peers.insert(peer_id);
     }
 }
 
