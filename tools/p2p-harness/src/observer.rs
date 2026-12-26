@@ -1,0 +1,728 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sr2_protocol::{ArenaSnapshot, NetConnectionState, PlayerId};
+
+use crate::assertions::{
+    FirstDivergenceRecord, MissingTickGap, ToleranceConfig, ToleranceViolation, WindowAnalysis,
+};
+use crate::peer::PeerEvent;
+use crate::state_diff::{DistributionStats, FieldDiff, compare_snapshots};
+
+/// Single observed post-tick state captured for a peer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservedPeerTick {
+    pub wall_ms: u64,
+    pub room_id: String,
+    pub local_peer_id: Option<String>,
+    pub local_player_id: Option<PlayerId>,
+    pub host_player_id: Option<PlayerId>,
+    pub is_host: bool,
+    pub net_state: NetConnectionState,
+    pub peer_count: usize,
+    pub connected_player_ids: Vec<PlayerId>,
+    pub sync_ok: bool,
+    pub synced_from_host: bool,
+    pub state_hash: String,
+    pub snapshot: ArenaSnapshot,
+}
+
+/// Phase marker recorded on the run timeline for window slicing and replay correlation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhaseMarker {
+    pub label: String,
+    pub wall_ms: u64,
+    pub peer_ticks: BTreeMap<String, u64>,
+}
+
+/// Per-peer summary of built-in `StateHashCheck` protocol activity observed during the run.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PeerHashCheckReport {
+    pub sent: u64,
+    pub received: u64,
+    pub matched_tick: u64,
+    pub equal: u64,
+    pub mismatched: u64,
+    pub skipped_tick_mismatch: u64,
+    pub tick_deltas_remote_minus_local: Vec<i64>,
+    pub one_sec_samples_total: u64,
+    pub one_sec_samples_ok: u64,
+    pub one_sec_samples_desync: u64,
+    pub match_rate: Option<f64>,
+}
+
+impl PeerHashCheckReport {
+    pub fn finalize(&mut self) {
+        self.match_rate = if self.matched_tick > 0 {
+            Some(self.equal as f64 / self.matched_tick as f64)
+        } else {
+            None
+        };
+    }
+}
+
+/// Entry streamed to `timeline.jsonl`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimelineRecord {
+    pub seq: u64,
+    pub wall_ms: u64,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tick: Option<u64>,
+    pub detail: serde_json::Value,
+}
+
+/// Entry streamed to `peer-<name>.jsonl`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerArtifactRecord {
+    pub peer: String,
+    pub host_wall_ms: u64,
+    pub event: PeerEvent,
+}
+
+/// Independent observer collecting all per-tick snapshots & events and streaming artifacts.
+pub struct Observer {
+    run_dir: Option<PathBuf>,
+    timeline_writer: Option<BufWriter<File>>,
+    peer_writers: BTreeMap<String, BufWriter<File>>,
+    seq: u64,
+    /// Per logical peer name: tick -> latest observed state for that tick.
+    /// Note: if a peer resets its tick (e.g. RoomStateSync), we also track epoch increments.
+    snapshots_by_peer: BTreeMap<String, Vec<ObservedPeerTick>>,
+    hash_reports: BTreeMap<String, PeerHashCheckReport>,
+    last_one_sec_bucket: BTreeMap<String, u64>,
+    phase_markers: Vec<PhaseMarker>,
+}
+
+impl Observer {
+    pub fn new(run_dir: Option<PathBuf>) -> Result<Self, String> {
+        let timeline_writer = if let Some(ref dir) = run_dir {
+            fs::create_dir_all(dir)
+                .map_err(|e| format!("failed to create artifact dir {}: {e}", dir.display()))?;
+            let file = File::create(dir.join("timeline.jsonl"))
+                .map_err(|e| format!("failed to create timeline.jsonl: {e}"))?;
+            Some(BufWriter::new(file))
+        } else {
+            None
+        };
+
+        Ok(Self {
+            run_dir,
+            timeline_writer,
+            peer_writers: BTreeMap::new(),
+            seq: 0,
+            snapshots_by_peer: BTreeMap::new(),
+            hash_reports: BTreeMap::new(),
+            last_one_sec_bucket: BTreeMap::new(),
+            phase_markers: Vec::new(),
+        })
+    }
+
+    pub fn run_dir(&self) -> Option<&Path> {
+        self.run_dir.as_deref()
+    }
+
+    pub fn record_timeline(
+        &mut self,
+        wall_ms: u64,
+        kind: &str,
+        peer: Option<&str>,
+        tick: Option<u64>,
+        detail: serde_json::Value,
+    ) {
+        self.seq += 1;
+        let rec = TimelineRecord {
+            seq: self.seq,
+            wall_ms,
+            kind: kind.to_string(),
+            peer: peer.map(str::to_string),
+            tick,
+            detail,
+        };
+        if let Some(writer) = self.timeline_writer.as_mut() {
+            let _ = serde_json::to_writer(&mut *writer, &rec);
+            let _ = writer.write_all(b"\n");
+        }
+    }
+
+    pub fn mark_phase(&mut self, label: impl Into<String>, wall_ms: u64, peer_ticks: BTreeMap<String, u64>) {
+        let label = label.into();
+        self.record_timeline(
+            wall_ms,
+            "phase_marker",
+            None,
+            None,
+            serde_json::json!({
+                "label": label,
+                "peer_ticks": peer_ticks,
+            }),
+        );
+        self.phase_markers.push(PhaseMarker {
+            label,
+            wall_ms,
+            peer_ticks,
+        });
+    }
+
+    pub fn phase_markers(&self) -> &[PhaseMarker] {
+        &self.phase_markers
+    }
+
+    pub fn record_peer_event(&mut self, peer_name: &str, host_wall_ms: u64, event: &PeerEvent) {
+        if let Some(ref dir) = self.run_dir {
+            if !self.peer_writers.contains_key(peer_name) {
+                let sanitized: String = peer_name
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' })
+                    .collect();
+                let path = dir.join(format!("peer-{sanitized}.jsonl"));
+                if let Ok(file) = File::create(path) {
+                    self.peer_writers
+                        .insert(peer_name.to_string(), BufWriter::new(file));
+                }
+            }
+            if let Some(writer) = self.peer_writers.get_mut(peer_name) {
+                let rec = PeerArtifactRecord {
+                    peer: peer_name.to_string(),
+                    host_wall_ms,
+                    event: event.clone(),
+                };
+                let _ = serde_json::to_writer(&mut *writer, &rec);
+                let _ = writer.write_all(b"\n");
+            }
+        }
+
+        match event {
+            PeerEvent::TickSnapshot {
+                room_id,
+                local_peer_id,
+                local_player_id,
+                host_player_id,
+                is_host,
+                net_state,
+                peer_count,
+                connected_player_ids,
+                sync_ok,
+                synced_from_host,
+                state_hash,
+                snapshot,
+                ..
+            } => {
+                let obs = ObservedPeerTick {
+                    wall_ms: host_wall_ms,
+                    room_id: room_id.clone(),
+                    local_peer_id: local_peer_id.clone(),
+                    local_player_id: *local_player_id,
+                    host_player_id: *host_player_id,
+                    is_host: *is_host,
+                    net_state: *net_state,
+                    peer_count: *peer_count,
+                    connected_player_ids: connected_player_ids.clone(),
+                    sync_ok: *sync_ok,
+                    synced_from_host: *synced_from_host,
+                    state_hash: state_hash.clone(),
+                    snapshot: snapshot.clone(),
+                };
+                self.snapshots_by_peer
+                    .entry(peer_name.to_string())
+                    .or_default()
+                    .push(obs);
+
+                // Sample 1-second buckets to reproduce bot's 1Hz `sync=OK/DESYNC` counter accurately.
+                let bucket = host_wall_ms / 1000;
+                let prev = self.last_one_sec_bucket.get(peer_name).copied();
+                if prev != Some(bucket) {
+                    self.last_one_sec_bucket
+                        .insert(peer_name.to_string(), bucket);
+                    let rep = self.hash_reports.entry(peer_name.to_string()).or_default();
+                    rep.one_sec_samples_total += 1;
+                    if *sync_ok {
+                        rep.one_sec_samples_ok += 1;
+                    } else {
+                        rep.one_sec_samples_desync += 1;
+                    }
+                }
+            }
+            PeerEvent::StateHashCheckSent {
+                check_tick,
+                state_hash,
+                tick,
+                ..
+            } => {
+                let rep = self.hash_reports.entry(peer_name.to_string()).or_default();
+                rep.sent += 1;
+                self.record_timeline(
+                    host_wall_ms,
+                    "hash_check_sent",
+                    Some(peer_name),
+                    Some(*tick),
+                    serde_json::json!({ "check_tick": check_tick, "state_hash": state_hash }),
+                );
+            }
+            PeerEvent::StateHashCheckReceived {
+                from_player,
+                remote_tick,
+                local_tick,
+                matched_tick,
+                hashes_equal,
+                sync_ok_after,
+                ..
+            } => {
+                let rep = self.hash_reports.entry(peer_name.to_string()).or_default();
+                rep.received += 1;
+                rep.tick_deltas_remote_minus_local
+                    .push(*remote_tick as i64 - *local_tick as i64);
+                if *matched_tick {
+                    rep.matched_tick += 1;
+                    match hashes_equal {
+                        Some(true) => rep.equal += 1,
+                        Some(false) => rep.mismatched += 1,
+                        None => {}
+                    }
+                } else {
+                    rep.skipped_tick_mismatch += 1;
+                }
+                self.record_timeline(
+                    host_wall_ms,
+                    "hash_check_received",
+                    Some(peer_name),
+                    Some(*local_tick),
+                    serde_json::json!({
+                        "from_player": from_player,
+                        "remote_tick": remote_tick,
+                        "local_tick": local_tick,
+                        "matched_tick": matched_tick,
+                        "hashes_equal": hashes_equal,
+                        "sync_ok_after": sync_ok_after,
+                    }),
+                );
+            }
+            PeerEvent::LocalAssigned {
+                tick,
+                peer_id,
+                player_id,
+                ..
+            } => {
+                self.record_timeline(
+                    host_wall_ms,
+                    "local_assigned",
+                    Some(peer_name),
+                    Some(*tick),
+                    serde_json::json!({ "peer_id": peer_id, "player_id": player_id }),
+                );
+            }
+            PeerEvent::PeerConnected {
+                tick,
+                peer_id,
+                player_id,
+                ..
+            } => {
+                self.record_timeline(
+                    host_wall_ms,
+                    "peer_connected",
+                    Some(peer_name),
+                    Some(*tick),
+                    serde_json::json!({ "peer_id": peer_id, "player_id": player_id }),
+                );
+            }
+            PeerEvent::PeerDisconnected {
+                tick,
+                peer_id,
+                player_id,
+                ..
+            } => {
+                self.record_timeline(
+                    host_wall_ms,
+                    "peer_disconnected",
+                    Some(peer_name),
+                    Some(*tick),
+                    serde_json::json!({ "peer_id": peer_id, "player_id": player_id }),
+                );
+            }
+            PeerEvent::RoomStateSyncApplied {
+                tick,
+                from_player,
+                snapshot_tick,
+                prev_local_tick,
+                player_count,
+                ..
+            } => {
+                self.record_timeline(
+                    host_wall_ms,
+                    "room_state_sync_applied",
+                    Some(peer_name),
+                    Some(*tick),
+                    serde_json::json!({
+                        "from_player": from_player,
+                        "snapshot_tick": snapshot_tick,
+                        "prev_local_tick": prev_local_tick,
+                        "player_count": player_count,
+                    }),
+                );
+            }
+            PeerEvent::HostChanged {
+                tick,
+                previous,
+                current,
+                ..
+            } => {
+                self.record_timeline(
+                    host_wall_ms,
+                    "host_changed",
+                    Some(peer_name),
+                    Some(*tick),
+                    serde_json::json!({ "previous": previous, "current": current }),
+                );
+            }
+            PeerEvent::NetError { tick, error, .. } => {
+                self.record_timeline(
+                    host_wall_ms,
+                    "net_error",
+                    Some(peer_name),
+                    Some(*tick),
+                    serde_json::json!({ "error": error }),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    pub fn hash_reports(&self) -> BTreeMap<String, PeerHashCheckReport> {
+        let mut out = self.hash_reports.clone();
+        for rep in out.values_mut() {
+            rep.finalize();
+        }
+        out
+    }
+
+    pub fn snapshots_for(&self, peer_name: &str) -> &[ObservedPeerTick] {
+        self.snapshots_by_peer
+            .get(peer_name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Analyzes all pairwise observer comparisons for `active_peers` inside a host wall-time window.
+    pub fn analyze_window(
+        &self,
+        window_name: &str,
+        active_peers: &[String],
+        min_wall_ms: u64,
+        max_wall_ms: u64,
+        is_motion_window: bool,
+        tolerances: &ToleranceConfig,
+    ) -> WindowAnalysis {
+        let mut per_peer_by_tick: BTreeMap<String, BTreeMap<u64, &ObservedPeerTick>> =
+            BTreeMap::new();
+        let mut all_ticks: BTreeSet<u64> = BTreeSet::new();
+
+        for peer in active_peers {
+            let map = per_peer_by_tick.entry(peer.clone()).or_default();
+            if let Some(list) = self.snapshots_by_peer.get(peer) {
+                for obs in list {
+                    if obs.wall_ms >= min_wall_ms && obs.wall_ms <= max_wall_ms {
+                        // Keep latest observation for a tick if RoomStateSync rolled tick backwards.
+                        map.insert(obs.snapshot.tick, obs);
+                        all_ticks.insert(obs.snapshot.tick);
+                    }
+                }
+            }
+        }
+
+        // Compute tick lag samples across wall-time synchronized observations (~100ms buckets)
+        let mut tick_lag_samples: Vec<f64> = Vec::new();
+        if active_peers.len() >= 2 {
+            let mut bucket_ticks: BTreeMap<u64, BTreeMap<&str, u64>> = BTreeMap::new();
+            for peer in active_peers {
+                if let Some(list) = self.snapshots_by_peer.get(peer) {
+                    for obs in list {
+                        if obs.wall_ms >= min_wall_ms && obs.wall_ms <= max_wall_ms {
+                            let bucket = obs.wall_ms / 100;
+                            bucket_ticks
+                                .entry(bucket)
+                                .or_default()
+                                .insert(peer.as_str(), obs.snapshot.tick);
+                        }
+                    }
+                }
+            }
+            for ticks in bucket_ticks.values() {
+                if ticks.len() == active_peers.len() {
+                    let min_t = *ticks.values().min().unwrap();
+                    let max_t = *ticks.values().max().unwrap();
+                    tick_lag_samples.push((max_t - min_t) as f64);
+                }
+            }
+        }
+
+        // Identify shared ticks where all active_peers have a snapshot
+        let shared_ticks: Vec<u64> = all_ticks
+            .iter()
+            .copied()
+            .filter(|t| {
+                active_peers
+                    .iter()
+                    .all(|p| per_peer_by_tick.get(p).is_some_and(|m| m.contains_key(t)))
+            })
+            .collect();
+
+        let tick_range_compared = match (shared_ticks.first(), shared_ticks.last()) {
+            (Some(&lo), Some(&hi)) => Some((lo, hi)),
+            _ => None,
+        };
+
+        let expected_ticks_in_range = match tick_range_compared {
+            Some((lo, hi)) => (hi - lo + 1) as usize,
+            None => 0,
+        };
+
+        // Detect missing tick gaps per peer within the compared tick range
+        let mut missing_tick_gaps = Vec::new();
+        if let Some((lo, hi)) = tick_range_compared {
+            for peer in active_peers {
+                let map = &per_peer_by_tick[peer];
+                let mut gap_start: Option<u64> = None;
+                for t in lo..=hi {
+                    if !map.contains_key(&t) {
+                        if gap_start.is_none() {
+                            gap_start = Some(t);
+                        }
+                    } else if let Some(gs) = gap_start.take() {
+                        missing_tick_gaps.push(MissingTickGap {
+                            peer: peer.clone(),
+                            from_tick: gs,
+                            to_tick: t - 1,
+                            missing_count: t - gs,
+                        });
+                    }
+                }
+                if let Some(gs) = gap_start {
+                    missing_tick_gaps.push(MissingTickGap {
+                        peer: peer.clone(),
+                        from_tick: gs,
+                        to_tick: hi,
+                        missing_count: hi - gs + 1,
+                    });
+                }
+            }
+        }
+
+        let pos_limit = if is_motion_window {
+            tolerances.motion_pos_err_m
+        } else {
+            tolerances.rest_pos_err_m
+        };
+        let yaw_limit = if is_motion_window {
+            tolerances.motion_yaw_err_rad
+        } else {
+            tolerances.rest_yaw_err_rad
+        };
+
+        let mut pairwise_comparisons = 0usize;
+        let mut exact_diff_ticks = 0usize;
+        let mut exact_diff_fields_total = 0usize;
+        let mut roster_mismatch_ticks = 0usize;
+        let mut color_mismatch_ticks = 0usize;
+        let mut input_mismatch_events = 0usize;
+        let mut move_target_mismatch_events = 0usize;
+        let mut pos_samples: Vec<f64> = Vec::new();
+        let mut vel_samples: Vec<f64> = Vec::new();
+        let mut yaw_samples: Vec<f64> = Vec::new();
+        let mut first_exact_diff: Option<FieldDiff> = None;
+        let mut first_tolerance_violation: Option<ToleranceViolation> = None;
+
+        for &tick in &shared_ticks {
+            let mut tick_had_exact_diff = false;
+            let mut tick_had_roster_mismatch = false;
+            let mut tick_had_color_mismatch = false;
+
+            for i in 0..active_peers.len() {
+                for j in (i + 1)..active_peers.len() {
+                    let pa = &active_peers[i];
+                    let pb = &active_peers[j];
+                    let obs_a = per_peer_by_tick[pa][&tick];
+                    let obs_b = per_peer_by_tick[pb][&tick];
+                    let diff = compare_snapshots(tick, pa, &obs_a.snapshot, pb, &obs_b.snapshot);
+                    pairwise_comparisons += 1;
+
+                    pos_samples.push(diff.max_pos_err_xz_m);
+                    vel_samples.push(diff.max_vel_err_xz_mps);
+                    yaw_samples.push(diff.max_yaw_err_rad);
+                    input_mismatch_events += diff.input_mismatches;
+                    move_target_mismatch_events += diff.move_target_mismatches;
+
+                    if diff.roster_mismatch {
+                        tick_had_roster_mismatch = true;
+                    }
+                    if diff.color_mismatch {
+                        tick_had_color_mismatch = true;
+                    }
+                    if !diff.exact_diffs.is_empty() {
+                        tick_had_exact_diff = true;
+                        exact_diff_fields_total += diff.exact_diffs.len();
+                        if first_exact_diff.is_none() {
+                            first_exact_diff = diff.exact_diffs.first().cloned();
+                        }
+                    }
+
+                    if first_tolerance_violation.is_none() {
+                        if diff.max_pos_err_xz_m > pos_limit {
+                            let pos_diff = diff
+                                .exact_diffs
+                                .iter()
+                                .find(|d| d.field_path.ends_with(".position"))
+                                .cloned();
+                            first_tolerance_violation = Some(ToleranceViolation {
+                                tick,
+                                window: window_name.to_string(),
+                                peer_a: pa.clone(),
+                                peer_b: pb.clone(),
+                                metric: "position_xz_error".to_string(),
+                                observed: diff.max_pos_err_xz_m,
+                                limit: pos_limit,
+                                unit: "m".to_string(),
+                                field_diff: pos_diff,
+                            });
+                        } else if diff.max_yaw_err_rad > yaw_limit {
+                            let yaw_diff = diff
+                                .exact_diffs
+                                .iter()
+                                .find(|d| d.field_path.ends_with(".yaw"))
+                                .cloned();
+                            first_tolerance_violation = Some(ToleranceViolation {
+                                tick,
+                                window: window_name.to_string(),
+                                peer_a: pa.clone(),
+                                peer_b: pb.clone(),
+                                metric: "yaw_error".to_string(),
+                                observed: diff.max_yaw_err_rad,
+                                limit: yaw_limit,
+                                unit: "rad".to_string(),
+                                field_diff: yaw_diff,
+                            });
+                        }
+                    }
+                }
+            }
+
+            if tick_had_exact_diff {
+                exact_diff_ticks += 1;
+            }
+            if tick_had_roster_mismatch {
+                roster_mismatch_ticks += 1;
+            }
+            if tick_had_color_mismatch {
+                color_mismatch_ticks += 1;
+            }
+        }
+
+        let snapshot_coverage = if expected_ticks_in_range > 0 {
+            Some(shared_ticks.len() as f64 / expected_ticks_in_range as f64)
+        } else {
+            None
+        };
+
+        WindowAnalysis {
+            window_name: window_name.to_string(),
+            active_peers: active_peers.to_vec(),
+            is_motion_window,
+            tick_range_compared,
+            shared_ticks_compared: shared_ticks.len(),
+            expected_ticks_in_range,
+            snapshot_coverage,
+            missing_tick_gaps,
+            pairwise_comparisons,
+            exact_diff_ticks,
+            exact_diff_fields_total,
+            roster_mismatch_ticks,
+            color_mismatch_ticks,
+            input_mismatch_events,
+            move_target_mismatch_events,
+            pos_err_xz_m: DistributionStats::from_samples(&pos_samples, "m"),
+            vel_err_xz_mps: DistributionStats::from_samples(&vel_samples, "m/s"),
+            yaw_err_rad: DistributionStats::from_samples(&yaw_samples, "rad"),
+            tick_lag_ticks: DistributionStats::from_samples(&tick_lag_samples, "ticks"),
+            first_exact_diff,
+            first_tolerance_violation,
+        }
+    }
+
+    pub fn flush(&mut self) {
+        if let Some(w) = self.timeline_writer.as_mut() {
+            let _ = w.flush();
+        }
+        for w in self.peer_writers.values_mut() {
+            let _ = w.flush();
+        }
+    }
+
+    pub fn write_json_artifact<T: Serialize>(&self, filename: &str, value: &T) -> Result<(), String> {
+        let Some(ref dir) = self.run_dir else {
+            return Ok(());
+        };
+        let path = dir.join(filename);
+        let bytes = serde_json::to_vec_pretty(value)
+            .map_err(|e| format!("failed to serialize {filename}: {e}"))?;
+        fs::write(&path, bytes)
+            .map_err(|e| format!("failed to write {}: {e}", path.display()))
+    }
+
+    pub fn write_first_divergence_if_any(
+        &self,
+        scenario: &str,
+        windows: &[WindowAnalysis],
+    ) -> Result<Option<FirstDivergenceRecord>, String> {
+        let mut first_exact: Option<FieldDiff> = None;
+        let mut first_viol: Option<ToleranceViolation> = None;
+        let mut all_gaps = Vec::new();
+
+        for w in windows {
+            all_gaps.extend(w.missing_tick_gaps.clone());
+            if let Some(ref d) = w.first_exact_diff {
+                if first_exact.as_ref().is_none_or(|cur| d.tick < cur.tick) {
+                    first_exact = Some(d.clone());
+                }
+            }
+            if let Some(ref v) = w.first_tolerance_violation {
+                if first_viol.as_ref().is_none_or(|cur| v.tick < cur.tick) {
+                    first_viol = Some(v.clone());
+                }
+            }
+        }
+
+        if first_exact.is_none() && first_viol.is_none() {
+            return Ok(None);
+        }
+
+        let history_complete = all_gaps.is_empty();
+        let record = FirstDivergenceRecord {
+            scenario: scenario.to_string(),
+            history_complete,
+            observation_note: if history_complete {
+                "Continuous tick snapshots observed across all active peers in compared windows."
+                    .to_string()
+            } else {
+                "First OBSERVED divergence; tick history contains gaps (see missing_tick_gaps)."
+                    .to_string()
+            },
+            attribution_note: "Two peer replicas differed at the same tick; no single peer is blamed without external ground truth.".to_string(),
+            missing_tick_gaps: all_gaps,
+            first_exact_diff: first_exact,
+            first_tolerance_violation: first_viol,
+        };
+
+        self.write_json_artifact("first-divergence.json", &record)?;
+        Ok(Some(record))
+    }
+}
+
+impl Drop for Observer {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}

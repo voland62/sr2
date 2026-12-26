@@ -6,7 +6,7 @@ pub mod session;
 pub mod signaling;
 
 pub use matchbox_socket::PeerId;
-pub use session::ArenaNetSession;
+pub use session::{ArenaNetSession, SessionEvent};
 use matchbox_socket::{PeerState, RtcIceServerConfig, WebRtcSocket};
 use sr2_protocol::{DEFAULT_ROOM_ID, NetConnectionState, NetMessage, PlayerId, fnv1a_64};
 
@@ -89,6 +89,25 @@ pub enum NetEvent {
     Error(String),
 }
 
+/// Application-level payload traffic counters for a single peer (UTF-8 JSON bytes sent/received).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PeerTrafficStats {
+    pub tx_messages: u64,
+    pub rx_messages: u64,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+}
+
+/// Aggregated and per-peer application-layer traffic counters for [`NetRoomClient`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetTrafficStats {
+    pub tx_messages: u64,
+    pub rx_messages: u64,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub per_peer: BTreeMap<PlayerId, PeerTrafficStats>,
+}
+
 /// Cross-platform WebRTC P2P room client built on `matchbox_socket`.
 ///
 /// Works identically on Web (`wasm32`, browser WebRTC) and Native Linux (`webrtc-rs` + `rustls`),
@@ -100,8 +119,10 @@ pub struct NetRoomClient {
     state: NetConnectionState,
     last_error: Option<String>,
     socket: WebRtcSocket,
+    local_peer_id: Option<PeerId>,
     local_id: Option<PlayerId>,
     connected_peers: BTreeMap<PeerId, PlayerId>,
+    traffic: NetTrafficStats,
     loop_error: Arc<Mutex<Option<String>>>,
 }
 
@@ -157,8 +178,10 @@ impl NetRoomClient {
             state: NetConnectionState::Connecting,
             last_error: None,
             socket,
+            local_peer_id: None,
             local_id: None,
             connected_peers: BTreeMap::new(),
+            traffic: NetTrafficStats::default(),
             loop_error,
         }
     }
@@ -184,6 +207,7 @@ impl NetRoomClient {
             && let Some(peer_id) = self.socket.id()
         {
             let local_id = peer_id_to_player_id(peer_id);
+            self.local_peer_id = Some(peer_id);
             self.local_id = Some(local_id);
             self.state = NetConnectionState::Connected;
             events.push(NetEvent::LocalAssigned { local_id });
@@ -218,6 +242,7 @@ impl NetRoomClient {
             && let Some(peer_id) = self.socket.id()
         {
             let local_id = peer_id_to_player_id(peer_id);
+            self.local_peer_id = Some(peer_id);
             self.local_id = Some(local_id);
             self.state = NetConnectionState::Connected;
             events.push(NetEvent::LocalAssigned { local_id });
@@ -230,6 +255,13 @@ impl NetRoomClient {
                 .get(&from_peer)
                 .copied()
                 .unwrap_or_else(|| peer_id_to_player_id(from_peer));
+            let byte_len = packet.len() as u64;
+            self.traffic.rx_messages += 1;
+            self.traffic.rx_bytes += byte_len;
+            let entry = self.traffic.per_peer.entry(from_player).or_default();
+            entry.rx_messages += 1;
+            entry.rx_bytes += byte_len;
+
             if let Ok(message) = decode_message(&packet) {
                 events.push(NetEvent::MessageReceived {
                     from_peer,
@@ -248,6 +280,17 @@ impl NetRoomClient {
             return;
         }
         if let Ok(bytes) = encode_message(msg) {
+            let byte_len = bytes.len() as u64;
+            let target_player = self
+                .connected_peers
+                .get(&peer_id)
+                .copied()
+                .unwrap_or_else(|| peer_id_to_player_id(peer_id));
+            self.traffic.tx_messages += 1;
+            self.traffic.tx_bytes += byte_len;
+            let entry = self.traffic.per_peer.entry(target_player).or_default();
+            entry.tx_messages += 1;
+            entry.tx_bytes += byte_len;
             self.socket.channel_mut(0).send(bytes.into(), peer_id);
         }
     }
@@ -260,9 +303,19 @@ impl NetRoomClient {
         let Ok(bytes) = encode_message(msg) else {
             return;
         };
-        let peers: Vec<PeerId> = self.connected_peers.keys().copied().collect();
+        let byte_len = bytes.len() as u64;
+        let peers: Vec<(PeerId, PlayerId)> = self
+            .connected_peers
+            .iter()
+            .map(|(&pid, &plid)| (pid, plid))
+            .collect();
         let channel = self.socket.channel_mut(0);
-        for peer_id in peers {
+        for (peer_id, player_id) in peers {
+            self.traffic.tx_messages += 1;
+            self.traffic.tx_bytes += byte_len;
+            let entry = self.traffic.per_peer.entry(player_id).or_default();
+            entry.tx_messages += 1;
+            entry.tx_bytes += byte_len;
             channel.send(bytes.clone().into(), peer_id);
         }
     }
@@ -287,6 +340,10 @@ impl NetRoomClient {
         &self.room_url
     }
 
+    pub fn local_peer_id(&self) -> Option<PeerId> {
+        self.local_peer_id
+    }
+
     pub fn local_player_id(&self) -> Option<PlayerId> {
         self.local_id
     }
@@ -295,8 +352,16 @@ impl NetRoomClient {
         self.connected_peers.len()
     }
 
+    pub fn connected_peers(&self) -> &BTreeMap<PeerId, PlayerId> {
+        &self.connected_peers
+    }
+
     pub fn connected_player_ids(&self) -> Vec<PlayerId> {
         self.connected_peers.values().copied().collect()
+    }
+
+    pub fn traffic_stats(&self) -> &NetTrafficStats {
+        &self.traffic
     }
 
     pub fn host_player_id(&self) -> Option<PlayerId> {

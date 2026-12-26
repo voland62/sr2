@@ -6,7 +6,62 @@ use sr2_protocol::{
 };
 use sr2_simulation::ArenaSim;
 
-use crate::{NetEvent, NetRoomClient};
+use crate::{NetEvent, NetRoomClient, NetTrafficStats, PeerId};
+
+/// Purely observational lifecycle & protocol events emitted by [`ArenaNetSession`]
+/// for external harnesses and telemetry without altering replication behavior.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SessionEvent {
+    LocalAssigned {
+        peer_id: Option<PeerId>,
+        player_id: PlayerId,
+    },
+    PeerConnected {
+        peer_id: PeerId,
+        player_id: PlayerId,
+    },
+    PeerDisconnected {
+        peer_id: PeerId,
+        player_id: PlayerId,
+    },
+    RoomStateSyncSent {
+        target_player: PlayerId,
+        tick: u64,
+        player_count: usize,
+    },
+    RoomStateSyncApplied {
+        from_player: PlayerId,
+        snapshot_tick: u64,
+        prev_local_tick: u64,
+        player_count: usize,
+    },
+    MoveOrderReceived {
+        from_player: PlayerId,
+        player_id: PlayerId,
+        target: [f32; 2],
+    },
+    PlayerLeftReceived {
+        player_id: PlayerId,
+    },
+    StateHashCheckSent {
+        tick: u64,
+        state_hash: String,
+    },
+    StateHashCheckReceived {
+        from_player: PlayerId,
+        remote_tick: u64,
+        local_tick: u64,
+        remote_hash: String,
+        local_hash_if_matched: Option<String>,
+        matched_tick: bool,
+        hashes_equal: Option<bool>,
+    },
+    HostChanged {
+        previous: Option<PlayerId>,
+        current: Option<PlayerId>,
+    },
+    NetError(String),
+}
 
 /// Deterministic local player ID used while running offline in Solo mode.
 pub const SOLO_PLAYER_ID: PlayerId = 0x5010_0001;
@@ -135,14 +190,22 @@ impl ArenaNetSession {
     /// Returns `true` if any state- or roster-changing network event was processed
     /// (useful for triggering immediate HUD telemetry refresh).
     pub fn poll_network(&mut self) -> bool {
+        self.poll_network_observed().0
+    }
+
+    /// Polls WebRTC peer lifecycle and message events, returning both the significant-change
+    /// flag and a structured list of observed [`SessionEvent`]s.
+    pub fn poll_network_observed(&mut self) -> (bool, Vec<SessionEvent>) {
+        let prev_host = self.host_player_id();
         let events = {
             let Some(net) = self.net.as_mut() else {
-                return false;
+                return (false, Vec::new());
             };
             net.poll()
         };
 
         let mut significant_change = false;
+        let mut observed = Vec::new();
 
         for event in events {
             match event {
@@ -151,9 +214,14 @@ impl ArenaNetSession {
                     self.sim.spawn_player(local_id);
                     self.prev_players = self.sim.players().clone();
                     let hello = self.make_hello(local_id);
+                    let local_peer = self.local_peer_id();
                     if let Some(net) = self.net.as_mut() {
                         net.broadcast(&hello);
                     }
+                    observed.push(SessionEvent::LocalAssigned {
+                        peer_id: local_peer,
+                        player_id: local_id,
+                    });
                     significant_change = true;
                 }
                 NetEvent::PeerConnected { peer_id, player_id } => {
@@ -164,11 +232,13 @@ impl ArenaNetSession {
                             net.send_to(peer_id, &hello);
                         }
                     }
+                    observed.push(SessionEvent::PeerConnected { peer_id, player_id });
                     significant_change = true;
                 }
-                NetEvent::PeerDisconnected { player_id, .. } => {
+                NetEvent::PeerDisconnected { peer_id, player_id } => {
                     self.sim.remove_player(player_id);
                     self.prev_players.remove(&player_id);
+                    observed.push(SessionEvent::PeerDisconnected { peer_id, player_id });
                     significant_change = true;
                 }
                 NetEvent::MessageReceived {
@@ -187,9 +257,16 @@ impl ArenaNetSession {
                         if authoritative {
                             self.sim.spawn_player(player_id);
                             let snapshot = self.sim.to_snapshot();
+                            let snap_tick = snapshot.tick;
+                            let player_count = snapshot.players.len();
                             if let Some(net) = self.net.as_mut() {
                                 net.broadcast(&NetMessage::RoomStateSync { snapshot });
                             }
+                            observed.push(SessionEvent::RoomStateSyncSent {
+                                target_player: player_id,
+                                tick: snap_tick,
+                                player_count,
+                            });
                         } else {
                             // Ensure peer is visible even before the authoritative snapshot arrives
                             self.sim.spawn_player(player_id);
@@ -198,6 +275,8 @@ impl ArenaNetSession {
                     }
                     NetMessage::RoomStateSync { snapshot } => {
                         if self.should_apply_sync(from_player, &snapshot) {
+                            let prev_local_tick = self.sim.tick;
+                            let snapshot_tick = snapshot.tick;
                             self.sim.apply_snapshot(&snapshot);
                             self.synced_from_host = true;
 
@@ -221,6 +300,12 @@ impl ArenaNetSession {
                                 }
                             }
                             self.prev_players = self.sim.players().clone();
+                            observed.push(SessionEvent::RoomStateSyncApplied {
+                                from_player,
+                                snapshot_tick,
+                                prev_local_tick,
+                                player_count: self.sim.player_count(),
+                            });
                             significant_change = true;
                         }
                     }
@@ -247,6 +332,11 @@ impl ArenaNetSession {
                             },
                         );
                         self.sim.set_move_target(player_id, target[0], target[1]);
+                        observed.push(SessionEvent::MoveOrderReceived {
+                            from_player,
+                            player_id,
+                            target,
+                        });
                     }
                     NetMessage::PlayerLeft { player_id } => {
                         if Some(player_id) != self.local_player_id {
@@ -255,22 +345,49 @@ impl ArenaNetSession {
                             if let Some(net) = self.net.as_mut() {
                                 net.forget_peer(from_peer);
                             }
+                            observed.push(SessionEvent::PlayerLeftReceived { player_id });
                             significant_change = true;
                         }
                     }
                     NetMessage::StateHashCheck { tick, state_hash } => {
-                        if tick == self.sim.tick && Some(from_player) != self.local_player_id {
-                            self.sync_ok = state_hash == self.sim.state_hash_hex();
-                        }
+                        let local_tick = self.sim.tick;
+                        let matched_tick =
+                            tick == local_tick && Some(from_player) != self.local_player_id;
+                        let (local_hash_if_matched, hashes_equal) = if matched_tick {
+                            let local_hash = self.sim.state_hash_hex();
+                            let eq = state_hash == local_hash;
+                            self.sync_ok = eq;
+                            (Some(local_hash), Some(eq))
+                        } else {
+                            (None, None)
+                        };
+                        observed.push(SessionEvent::StateHashCheckReceived {
+                            from_player,
+                            remote_tick: tick,
+                            local_tick,
+                            remote_hash: state_hash,
+                            local_hash_if_matched,
+                            matched_tick,
+                            hashes_equal,
+                        });
                     }
                 },
-                NetEvent::Error(_) => {
+                NetEvent::Error(err) => {
+                    observed.push(SessionEvent::NetError(err));
                     significant_change = true;
                 }
             }
         }
 
-        significant_change
+        let new_host = self.host_player_id();
+        if new_host != prev_host {
+            observed.push(SessionEvent::HostChanged {
+                previous: prev_host,
+                current: new_host,
+            });
+        }
+
+        (significant_change, observed)
     }
 
     /// Sets the local player's movement input and broadcasts updates on change or periodic heartbeat.
@@ -333,6 +450,12 @@ impl ArenaNetSession {
 
     /// Advances the arena simulation by one fixed tick and broadcasts periodic host SHA-256 checks.
     pub fn step_tick(&mut self) {
+        let _ = self.step_tick_observed();
+    }
+
+    /// Advances the arena simulation by one fixed tick and returns an observed
+    /// `SessionEvent::StateHashCheckSent` if this peer broadcast a periodic hash check.
+    pub fn step_tick_observed(&mut self) -> Option<SessionEvent> {
         self.prev_players = self.sim.players().clone();
         self.sim.step();
 
@@ -344,27 +467,45 @@ impl ArenaNetSession {
                 && net.is_host()
                 && net.peer_count() > 0
             {
-                net.broadcast(&NetMessage::StateHashCheck { tick, state_hash });
+                net.broadcast(&NetMessage::StateHashCheck {
+                    tick,
+                    state_hash: state_hash.clone(),
+                });
+                return Some(SessionEvent::StateHashCheckSent { tick, state_hash });
             }
         }
+        None
     }
 
     /// Advances the fixed-timestep accumulator by `raw_dt` (clamped to `max_frame_dt`).
     ///
     /// Returns `(interpolation_alpha, last_tick_ms)`.
     pub fn step_fixed(&mut self, raw_dt: f32, max_frame_dt: f32) -> (f32, f32) {
+        self.step_fixed_observed(raw_dt, max_frame_dt, |_, _| {})
+    }
+
+    /// Advances the fixed-timestep accumulator by `raw_dt`, invoking `on_tick` immediately
+    /// after **every** fixed step (including multiple steps in a single frame).
+    pub fn step_fixed_observed(
+        &mut self,
+        raw_dt: f32,
+        max_frame_dt: f32,
+        mut on_tick: impl FnMut(&Self, Option<SessionEvent>),
+    ) -> (f32, f32) {
         let fixed_dt = self.sim.dt;
         self.accumulator += raw_dt.clamp(0.0, max_frame_dt.max(0.0));
         while self.accumulator >= fixed_dt {
             #[cfg(not(target_arch = "wasm32"))]
             let t0 = std::time::Instant::now();
 
-            self.step_tick();
+            let ev = self.step_tick_observed();
 
             #[cfg(not(target_arch = "wasm32"))]
             {
                 self.last_tick_ms = t0.elapsed().as_secs_f32() * 1000.0;
             }
+
+            on_tick(self, ev);
 
             self.accumulator -= fixed_dt;
         }
@@ -379,8 +520,28 @@ impl ArenaNetSession {
         &self.prev_players
     }
 
+    pub fn local_peer_id(&self) -> Option<PeerId> {
+        self.net.as_ref().and_then(NetRoomClient::local_peer_id)
+    }
+
     pub fn local_player_id(&self) -> Option<PlayerId> {
         self.local_player_id
+    }
+
+    pub fn connected_peers(&self) -> Vec<(PeerId, PlayerId)> {
+        self.net
+            .as_ref()
+            .map(|n| {
+                n.connected_peers()
+                    .iter()
+                    .map(|(&peer, &player)| (peer, player))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn traffic_stats(&self) -> Option<&NetTrafficStats> {
+        self.net.as_ref().map(NetRoomClient::traffic_stats)
     }
 
     pub fn host_player_id(&self) -> Option<PlayerId> {

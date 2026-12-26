@@ -36,6 +36,7 @@ pub fn run_signaling_server_blocking(bind_addr: &str) -> std::io::Result<()> {
         let local_addr = listener.local_addr()?;
         println!("SR2 Matchbox Signaling Server listening on ws://{local_addr}/<room_id>");
         println!("No hard peer cap (full-mesh WebRTC). Press Ctrl+C to stop.");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
         serve_listener(listener, true).await;
         Ok(())
     })

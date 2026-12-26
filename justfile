@@ -24,9 +24,9 @@ test-determinism ticks="1000":
     cargo run -p sr2-app-desktop -- --smoke-check --ticks {{ticks}} --cubes 300 --tick-rate 60
     cargo run -p sr2-app-desktop -- --smoke-check --ticks {{ticks}} --cubes 300 --tick-rate 15
 
-# Level 2.5: Dedicated headless P2P WebRTC E2E harness (zero-Bevy, optional scenario filter)
-test-p2p filter="":
-    cargo run -p sr2-p2p-harness -- suite {{ if filter != "" { filter } else { "" } }}
+# Level 2.5: Dedicated headless P2P WebRTC E2E harness (zero-Bevy; accepts filter or flags)
+test-p2p *args="":
+    cargo run -p sr2-p2p-harness -- {{args}}
 
 # Level 4: Cross-browser + Native Linux 1000-tick bit-exact determinism check (Chromium + Firefox + x86_64)
 test-e2e ticks="1000" cubes="300":

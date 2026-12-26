@@ -6408,6 +6408,11 @@ dependencies = [
 name = "sr2-p2p-harness"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "rand_chacha",
+ "serde",
+ "serde_json",
+ "sha2",
  "sr2-networking",
  "sr2-protocol",
  "sr2-simulation",

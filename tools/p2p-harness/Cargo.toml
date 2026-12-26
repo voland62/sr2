@@ -12,3 +12,10 @@ path = "src/main.rs"
 sr2-protocol = { path = "../../crates/protocol" }
 sr2-simulation = { path = "../../crates/simulation" }
 sr2-networking = { path = "../../crates/networking" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rand_chacha = { workspace = true }
+sha2 = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
