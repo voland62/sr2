@@ -83,9 +83,13 @@ pub struct RunConfigArtifact {
 }
 
 /// Aggregated statistics across `--repeat` iterations for a single scenario (or variant).
+/// Includes partial observations from failed/aborted iterations while explicitly tracking
+/// `completed_runs` vs `aborted_runs`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepeatAggregateEntry {
     pub runs: usize,
+    pub completed_runs: usize,
+    pub aborted_runs: usize,
     pub passed: usize,
     pub failed: usize,
     pub skipped: usize,
@@ -248,6 +252,8 @@ fn aggregate_repeat_summary(outcomes: &[ScenarioOutcome]) -> BTreeMap<String, Re
 
     let mut summary = BTreeMap::new();
     for (key, group) in grouped {
+        let mut completed_runs = 0usize;
+        let mut aborted_runs = 0usize;
         let mut passed = 0usize;
         let mut failed = 0usize;
         let mut skipped = 0usize;
@@ -275,6 +281,16 @@ fn aggregate_repeat_summary(outcomes: &[ScenarioOutcome]) -> BTreeMap<String, Re
         let mut hc_skipped = 0u64;
 
         for o in &group {
+            let is_aborted = o
+                .extra
+                .get("aborted")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or_else(|| o.status == ScenarioStatus::Fail && o.room_structure.is_none());
+            if is_aborted {
+                aborted_runs += 1;
+            } else if o.status != ScenarioStatus::Skip {
+                completed_runs += 1;
+            }
             match o.status {
                 ScenarioStatus::Pass => passed += 1,
                 ScenarioStatus::Fail => failed += 1,
@@ -373,6 +389,8 @@ fn aggregate_repeat_summary(outcomes: &[ScenarioOutcome]) -> BTreeMap<String, Re
             key,
             RepeatAggregateEntry {
                 runs: group.len(),
+                completed_runs,
+                aborted_runs,
                 passed,
                 failed,
                 skipped,
@@ -606,9 +624,11 @@ pub fn run_suite(cfg: RunnerConfig) -> ExitCode {
         println!("=== Repeat Aggregate Summary ===");
         for (name, agg) in &repeat_summary {
             println!(
-                "  {name}: pass={}/{}, struct={}/{}, repl={}/{}, det={}/{}, max_pos_err_max={:?}m, min_cov_min={:?}, hc(sent={}, recv={}, matched={}, eq={}, neq={}, skipped={})",
+                "  {name}: pass={}/{} (completed={}, aborted={}), struct={}/{}, repl={}/{}, det={}/{}, max_pos_err_max={:?}m, min_cov_p50={:?}, hc(sent={}, exp={}, recv={}, matched={}, eq={}, neq={}, cov={:?}, match_rate={:?})",
                 agg.passed,
                 agg.runs,
+                agg.completed_runs,
+                agg.aborted_runs,
                 agg.room_structure_passed,
                 agg.runs,
                 agg.replication_passed,
@@ -618,11 +638,13 @@ pub fn run_suite(cfg: RunnerConfig) -> ExitCode {
                 agg.max_pos_err_m.max,
                 agg.min_snapshot_coverage.p50,
                 agg.hash_checks_sent_total,
+                agg.hash_checks_expected_total,
                 agg.hash_checks_received_total,
                 agg.hash_checks_matched_total,
                 agg.hash_checks_equal_total,
                 agg.hash_checks_mismatched_total,
-                agg.hash_checks_skipped_total,
+                agg.overall_coverage,
+                agg.overall_match_rate,
             );
         }
     }

@@ -4,7 +4,6 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use sr2_networking::HASH_CHECK_TICK_INTERVAL;
 use sr2_protocol::{ArenaSnapshot, NetConnectionState, PlayerId, SyncDiagnostics, SyncStatus};
 
 use crate::assertions::{
@@ -72,8 +71,8 @@ pub struct PeerHashCheckReport {
 }
 
 impl PeerHashCheckReport {
-    pub fn finalize(&mut self) {
-        self.expected_checks = self.non_host_connected_ticks / HASH_CHECK_TICK_INTERVAL;
+    pub fn finalize(&mut self, expected_checks: u64) {
+        self.expected_checks = expected_checks;
         self.match_rate = if self.matched_tick > 0 {
             Some(self.equal as f64 / self.matched_tick as f64)
         } else {
@@ -85,6 +84,15 @@ impl PeerHashCheckReport {
             None
         };
     }
+}
+
+#[derive(Debug, Clone)]
+struct HostHashBroadcast {
+    host_peer: String,
+    host_player_id: Option<PlayerId>,
+    room_id: Option<String>,
+    check_tick: u64,
+    wall_ms: u64,
 }
 
 /// Entry streamed to `timeline.jsonl`.
@@ -118,6 +126,7 @@ pub struct Observer {
     /// Note: if a peer resets its tick (e.g. RoomStateSync), we also track epoch increments.
     snapshots_by_peer: BTreeMap<String, Vec<ObservedPeerTick>>,
     hash_reports: BTreeMap<String, PeerHashCheckReport>,
+    host_broadcasts: Vec<HostHashBroadcast>,
     last_one_sec_bucket: BTreeMap<String, u64>,
     phase_markers: Vec<PhaseMarker>,
 }
@@ -141,6 +150,7 @@ impl Observer {
             seq: 0,
             snapshots_by_peer: BTreeMap::new(),
             hash_reports: BTreeMap::new(),
+            host_broadcasts: Vec::new(),
             last_one_sec_bucket: BTreeMap::new(),
             phase_markers: Vec::new(),
         })
@@ -294,6 +304,17 @@ impl Observer {
             } => {
                 let rep = self.hash_reports.entry(peer_name.to_string()).or_default();
                 rep.sent += 1;
+                let latest_host_obs = self
+                    .snapshots_by_peer
+                    .get(peer_name)
+                    .and_then(|v| v.last());
+                self.host_broadcasts.push(HostHashBroadcast {
+                    host_peer: peer_name.to_string(),
+                    host_player_id: latest_host_obs.and_then(|o| o.local_player_id),
+                    room_id: latest_host_obs.map(|o| o.room_id.clone()),
+                    check_tick: *check_tick,
+                    wall_ms: host_wall_ms,
+                });
                 self.record_timeline(
                     host_wall_ms,
                     "hash_check_sent",
@@ -492,10 +513,64 @@ impl Observer {
         }
     }
 
+    /// Computes expected checks for `receiver_peer` directly from the observed host broadcast
+    /// schedule (`StateHashCheckSent`) intersected with `receiver_peer`'s active non-host
+    /// participation intervals in the same room.
+    fn expected_checks_for_peer(&self, receiver_peer: &str) -> u64 {
+        let Some(snaps) = self.snapshots_by_peer.get(receiver_peer) else {
+            return 0;
+        };
+        if snaps.is_empty() {
+            return 0;
+        }
+
+        let mut expected = 0u64;
+        for b in &self.host_broadcasts {
+            if b.host_peer == receiver_peer {
+                continue;
+            }
+            // Find the receiver snapshot closest in wall-time to the host's broadcast.
+            let closest = snaps
+                .iter()
+                .min_by_key(|s| s.wall_ms.abs_diff(b.wall_ms));
+            let Some(obs) = closest else {
+                continue;
+            };
+            // Must be actively connected as a non-host in the same room around that broadcast
+            // (within 1000ms wall-time so post-disconnect/pre-join broadcasts are excluded).
+            if obs.wall_ms.abs_diff(b.wall_ms) > 1000 {
+                continue;
+            }
+            if obs.net_state != NetConnectionState::Connected || obs.is_host || obs.peer_count == 0
+            {
+                continue;
+            }
+            if let Some(ref host_room) = b.room_id
+                && &obs.room_id != host_room
+            {
+                continue;
+            }
+            if let Some(host_pid) = b.host_player_id
+                && obs.host_player_id != Some(host_pid)
+            {
+                continue;
+            }
+            // Receiver must also reach or have observed ticks near `check_tick` (not killed before
+            // the broadcast tick could be processed).
+            let max_obs_tick = snaps.last().map_or(0, |s| s.snapshot.tick);
+            if max_obs_tick < b.check_tick {
+                continue;
+            }
+            expected += 1;
+        }
+        expected
+    }
+
     pub fn hash_reports(&self) -> BTreeMap<String, PeerHashCheckReport> {
         let mut out = self.hash_reports.clone();
-        for rep in out.values_mut() {
-            rep.finalize();
+        for (peer_name, rep) in out.iter_mut() {
+            let expected = self.expected_checks_for_peer(peer_name);
+            rep.finalize(expected);
         }
         out
     }
@@ -1056,5 +1131,83 @@ mod tests {
         assert_eq!(stall_w.snapshot_coverage, Some(0.0));
         assert!(!evaluate_room_structure(&[stall_w.clone()]).passed);
         assert!(!evaluate_realtime_replication(&[stall_w], &tol).passed);
+    }
+
+    #[test]
+    fn hash_check_coverage_uses_host_broadcast_schedule_and_membership_periods() {
+        let mut obs = Observer::new(None).unwrap();
+        let players = base_players();
+
+        // Host A (player 1) and follower B (player 2) run ticks 1..=90.
+        // Host A broadcasts StateHashCheck at ticks 30, 60, 90 (3 broadcasts).
+        // Follower B matches 2 of them and misses 1 -> expected=3, matched=2, coverage=2/3.
+        for tick in [30u64, 60, 90] {
+            let wall_ms = tick * 67;
+            let mut host_ev = make_tick_event(tick, wall_ms, players.clone());
+            if let PeerEvent::TickSnapshot {
+                ref mut local_player_id,
+                ref mut host_player_id,
+                ref mut is_host,
+                ..
+            } = host_ev
+            {
+                *local_player_id = Some(1);
+                *host_player_id = Some(1);
+                *is_host = true;
+            }
+            let mut follower_ev = make_tick_event(tick, wall_ms, players.clone());
+            if let PeerEvent::TickSnapshot {
+                ref mut local_player_id,
+                ref mut host_player_id,
+                ref mut is_host,
+                ..
+            } = follower_ev
+            {
+                *local_player_id = Some(2);
+                *host_player_id = Some(1);
+                *is_host = false;
+            }
+            obs.record_peer_event("A", wall_ms, &host_ev);
+            obs.record_peer_event("B", wall_ms, &follower_ev);
+            obs.record_peer_event(
+                "A",
+                wall_ms,
+                &PeerEvent::StateHashCheckSent {
+                    wall_ms,
+                    tick,
+                    check_tick: tick,
+                    state_hash: format!("h-{tick}"),
+                },
+            );
+            if tick != 60 {
+                obs.record_peer_event(
+                    "B",
+                    wall_ms + 5,
+                    &PeerEvent::StateHashCheckReceived {
+                        wall_ms: wall_ms + 5,
+                        tick,
+                        from_player: 1,
+                        remote_tick: tick,
+                        local_tick: tick,
+                        remote_hash: format!("h-{tick}"),
+                        local_hash_if_matched: Some(format!("h-{tick}")),
+                        resolution: PeerHashResolution::MatchedEqual,
+                        status_after: SyncStatus::Synced,
+                    },
+                );
+            }
+        }
+
+        let reports = obs.hash_reports();
+        // Host has 0 expected incoming checks -> coverage is None (not 0.0 or >1.0)
+        assert_eq!(reports["A"].sent, 3);
+        assert_eq!(reports["A"].expected_checks, 0);
+        assert_eq!(reports["A"].coverage, None);
+        // Follower has exact expected=3 from host schedule, matched=2 -> coverage=2/3
+        assert_eq!(reports["B"].expected_checks, 3);
+        assert_eq!(reports["B"].matched_tick, 2);
+        assert_eq!(reports["B"].match_rate, Some(1.0));
+        let cov = reports["B"].coverage.expect("coverage");
+        assert!((cov - (2.0 / 3.0)).abs() < 1e-6, "got {cov}");
     }
 }

@@ -249,10 +249,13 @@ impl ArenaNetSession {
     }
 
     /// Advances the diagnostic epoch on `RoomStateSync` or host migration without wiping
-    /// cumulative session counters, invalidating stale pending checks from the prior epoch.
+    /// cumulative session counters, invalidating stale pending checks and clearing prior-epoch
+    /// check metadata so old host ticks never leak into the new epoch.
     fn begin_new_sync_epoch(&mut self, clear_history: bool) {
         self.sync_epoch = self.sync_epoch.wrapping_add(1);
         self.epoch_start_local_tick = self.sim.tick;
+        self.last_checked_tick = None;
+        self.last_match_tick = None;
         self.last_check_local_tick = None;
         if !self.pending_hash_checks.is_empty() {
             self.checks_ignored_stale_epoch += self.pending_hash_checks.len() as u64;
@@ -734,17 +737,41 @@ impl ArenaNetSession {
     ) -> HashCheckResolution {
         self.matched_check_keys.insert((from_player, remote_tick));
         self.checks_matched += 1;
-        self.last_checked_tick = Some(remote_tick);
-        self.last_check_local_tick = Some(self.sim.tick);
 
-        if remote_hash == local_hash {
+        let is_equal = remote_hash == local_hash;
+        if is_equal {
             self.checks_equal += 1;
-            self.last_match_tick = Some(remote_tick);
-            self.sync_status = SyncStatus::Synced;
-            HashCheckResolution::MatchedEqual
+            if self.last_match_tick.is_none_or(|prev| remote_tick >= prev) {
+                self.last_match_tick = Some(remote_tick);
+            }
         } else {
             self.checks_mismatched += 1;
-            self.sync_status = SyncStatus::Diverged;
+        }
+
+        // Only advance `last_checked_tick` and update `sync_status` when this check is at least
+        // as recent as the latest already-verified tick; never let an out-of-order older check
+        // overwrite a newer verification result.
+        let is_newest_checked = self
+            .last_checked_tick
+            .is_none_or(|prev| remote_tick >= prev);
+        if is_newest_checked {
+            self.last_checked_tick = Some(remote_tick);
+            self.last_check_local_tick = Some(self.sim.tick);
+            let verified_age = self.sim.tick.saturating_sub(remote_tick);
+            if verified_age > SYNC_STALE_AFTER_TICKS {
+                // The verified tick itself is already older than the staleness window:
+                // record the comparison honestly, but do not present stale data as fresh `Synced`.
+                self.sync_status = SyncStatus::Stale;
+            } else if is_equal {
+                self.sync_status = SyncStatus::Synced;
+            } else {
+                self.sync_status = SyncStatus::Diverged;
+            }
+        }
+
+        if is_equal {
+            HashCheckResolution::MatchedEqual
+        } else {
             HashCheckResolution::MatchedDiverged
         }
     }
@@ -864,8 +891,11 @@ impl ArenaNetSession {
         let current_tick = self.sim.tick;
         match self.sync_status {
             SyncStatus::Synced | SyncStatus::Diverged => {
-                if let Some(last_local) = self.last_check_local_tick
-                    && current_tick.saturating_sub(last_local) > SYNC_STALE_AFTER_TICKS
+                // Measure staleness against the actual verified tick (`last_checked_tick`),
+                // falling back to `last_check_local_tick` only if absent.
+                let ref_tick = self.last_checked_tick.or(self.last_check_local_tick);
+                if let Some(checked) = ref_tick
+                    && current_tick.saturating_sub(checked) > SYNC_STALE_AFTER_TICKS
                 {
                     self.sync_status = SyncStatus::Stale;
                 }
@@ -1092,7 +1122,7 @@ impl ArenaNetSession {
 
     pub fn sync_diagnostics(&self) -> SyncDiagnostics {
         let ticks_since_last_check = self
-            .last_check_local_tick
+            .last_checked_tick
             .map(|t| self.sim.tick.saturating_sub(t));
         SyncDiagnostics {
             status: self.sync_status,
@@ -1461,6 +1491,80 @@ mod tests {
             session.step_tick();
         }
         assert_eq!(session.sync_diagnostics().history_depth, HASH_HISTORY_CAPACITY);
+    }
+
+    #[test]
+    fn out_of_order_and_stale_late_checks_preserve_freshness_and_epoch_resets_metadata() {
+        let host_id = 100;
+        let local_id = 200;
+        let mut session = make_session_with_saved_history(local_id, host_id);
+
+        let mut hashes = BTreeMap::new();
+        for _ in 0..130 {
+            session.sim.step();
+            let t = session.sim.tick;
+            let h = session.sim.state_hash_hex();
+            hashes.insert(t, h.clone());
+            session.hash_history.insert(
+                t,
+                LocalHashEntry {
+                    state_hash: h,
+                    expected_host: Some(host_id),
+                    epoch: session.sync_epoch,
+                },
+            );
+        }
+
+        // 1. A late check whose verified tick age exceeds SYNC_STALE_AFTER_TICKS (130 - 10 = 120 > 90)
+        //    must be counted as matched/equal, but MUST NOT present stale data as fresh `Synced`!
+        let old_ev = session.process_incoming_hash_check(host_id, 10, hashes[&10].clone());
+        assert!(matches!(
+            old_ev,
+            SessionEvent::StateHashCheckReceived {
+                resolution: HashCheckResolution::MatchedEqual,
+                status_after: SyncStatus::Stale,
+                ..
+            }
+        ));
+        assert_eq!(session.sync_status(), SyncStatus::Stale);
+        assert!(!session.sync_ok());
+        assert_eq!(session.sync_diagnostics().last_checked_tick, Some(10));
+        assert_eq!(session.sync_diagnostics().ticks_since_last_check, Some(120));
+
+        // 2. Fresh check at tick 120 transitions to Synced.
+        let fresh_ev = session.process_incoming_hash_check(host_id, 120, hashes[&120].clone());
+        assert!(matches!(
+            fresh_ev,
+            SessionEvent::StateHashCheckReceived {
+                resolution: HashCheckResolution::MatchedEqual,
+                status_after: SyncStatus::Synced,
+                ..
+            }
+        ));
+        assert_eq!(session.sync_status(), SyncStatus::Synced);
+        assert_eq!(session.sync_diagnostics().last_checked_tick, Some(120));
+
+        // 3. An out-of-order older check (tick 90 < 120) with a mismatch MUST be counted in
+        //    mismatched/matched, but MUST NOT regress `last_checked_tick` or overwrite `Synced`!
+        let older_ev = session.process_incoming_hash_check(host_id, 90, "wrong_old".to_string());
+        assert!(matches!(
+            older_ev,
+            SessionEvent::StateHashCheckReceived {
+                resolution: HashCheckResolution::MatchedDiverged,
+                status_after: SyncStatus::Synced,
+                ..
+            }
+        ));
+        assert_eq!(session.sync_status(), SyncStatus::Synced);
+        assert_eq!(session.sync_diagnostics().last_checked_tick, Some(120));
+        assert_eq!(session.sync_diagnostics().checks_mismatched, 1);
+
+        // 4. Epoch reset clears prior-epoch check metadata completely.
+        session.begin_new_sync_epoch(false);
+        let diag = session.sync_diagnostics();
+        assert_eq!(diag.last_checked_tick, None);
+        assert_eq!(diag.last_match_tick, None);
+        assert_eq!(diag.ticks_since_last_check, None);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
