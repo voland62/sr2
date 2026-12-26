@@ -126,11 +126,14 @@ fn select_scenarios(cfg: &RunnerConfig) -> Result<Vec<ScenarioSpec>, String> {
             }
         } else if cfg.scenario.is_none() && cfg.positional_filter.is_none() {
             // Default when no --suite/--scenario/filter is passed:
-            // run legacy quick checks in in-process; run available non-stress scenarios in process.
+            // run legacy quick checks in in-process; in process mode run local matrix
+            // (legacy until STATE/NET are added; repro & stress are invoked explicitly).
             if cfg.mode == ExecutionMode::InProcess && spec.suite != ScenarioSuite::Legacy {
                 continue;
             }
-            if cfg.mode == ExecutionMode::Process && spec.suite == ScenarioSuite::Stress {
+            if cfg.mode == ExecutionMode::Process
+                && matches!(spec.suite, ScenarioSuite::Stress | ScenarioSuite::Repro)
+            {
                 continue;
             }
         }

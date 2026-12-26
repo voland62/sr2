@@ -1,3 +1,4 @@
+pub mod desync_repro;
 pub mod legacy;
 
 use std::collections::BTreeMap;
@@ -129,5 +130,7 @@ impl ScenarioSpec {
 }
 
 pub fn all_scenarios() -> Vec<ScenarioSpec> {
-    legacy::scenarios()
+    let mut out = legacy::scenarios();
+    out.extend(desync_repro::scenarios());
+    out
 }

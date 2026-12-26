@@ -726,3 +726,108 @@ impl Drop for Observer {
         self.flush();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sr2_protocol::{MoveInput, PlayerCubeState};
+
+    fn make_tick_event(tick: u64, wall_ms: u64, players: Vec<PlayerCubeState>) -> PeerEvent {
+        PeerEvent::TickSnapshot {
+            wall_ms,
+            room_id: "test-room".to_string(),
+            local_peer_id: None,
+            local_player_id: players.first().map(|p| p.id),
+            host_player_id: players.first().map(|p| p.id),
+            is_host: true,
+            net_state: NetConnectionState::Connected,
+            peer_count: players.len().saturating_sub(1),
+            connected_player_ids: players.iter().skip(1).map(|p| p.id).collect(),
+            sync_ok: true,
+            synced_from_host: true,
+            state_hash: format!("hash-{tick}"),
+            snapshot: ArenaSnapshot {
+                tick,
+                tick_rate_hz: 15,
+                room_seed: 42,
+                arena_half_extent: 24.0,
+                players,
+            },
+        }
+    }
+
+    fn base_players() -> Vec<PlayerCubeState> {
+        vec![
+            PlayerCubeState {
+                id: 1,
+                color_index: 0,
+                position: [1.0, 0.6, 2.0],
+                velocity: [0.0, 0.0, 0.0],
+                yaw: 0.0,
+                input: MoveInput::default(),
+                move_target: None,
+            },
+            PlayerCubeState {
+                id: 2,
+                color_index: 1,
+                position: [-3.0, 0.6, 4.0],
+                velocity: [0.0, 0.0, 0.0],
+                yaw: 0.5,
+                input: MoveInput::default(),
+                move_target: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn observer_window_positive_and_negative_control_with_gap_detection() {
+        let mut obs = Observer::new(None).unwrap();
+        let peers = vec!["A".to_string(), "B".to_string(), "C".to_string()];
+        let tol = ToleranceConfig::default();
+
+        for tick in 10..=20u64 {
+            let wall_ms = tick * 67;
+            let players_a = base_players();
+            let mut players_b = base_players();
+            let players_c = base_players();
+
+            if tick == 15 {
+                // Sub-tolerance exact diff (0.02m < 0.25m)
+                players_b[0].position[2] += 0.02;
+            }
+            if tick == 18 {
+                // Exceeds rest tolerance (0.40m > 0.25m)
+                players_b[0].position[0] += 0.40;
+            }
+
+            obs.record_peer_event("A", wall_ms, &make_tick_event(tick, wall_ms, players_a));
+            obs.record_peer_event("B", wall_ms, &make_tick_event(tick, wall_ms, players_b));
+            if tick != 12 {
+                // Intentional missing tick gap on peer C
+                obs.record_peer_event("C", wall_ms, &make_tick_event(tick, wall_ms, players_c));
+            }
+        }
+
+        let analysis = obs.analyze_window("ctrl", &peers, 0, 5000, false, &tol);
+        assert_eq!(analysis.tick_range_compared, Some((10, 20)));
+        assert_eq!(analysis.shared_ticks_compared, 10); // 11 ticks minus tick 12
+        assert_eq!(analysis.expected_ticks_in_range, 11);
+        assert_eq!(analysis.missing_tick_gaps.len(), 1);
+        assert_eq!(analysis.missing_tick_gaps[0].peer, "C");
+        assert_eq!(analysis.missing_tick_gaps[0].from_tick, 12);
+        assert_eq!(analysis.missing_tick_gaps[0].to_tick, 12);
+
+        let exact = analysis.first_exact_diff.as_ref().expect("expected exact diff");
+        assert_eq!(exact.tick, 15);
+        assert_eq!(exact.player_id, Some(1));
+        assert!(exact.field_path.ends_with(".position"));
+
+        let viol = analysis
+            .first_tolerance_violation
+            .as_ref()
+            .expect("expected tolerance violation");
+        assert_eq!(viol.tick, 18);
+        assert_eq!(viol.metric, "position_xz_error");
+        assert!(viol.observed > 0.39 && viol.observed < 0.41);
+    }
+}
