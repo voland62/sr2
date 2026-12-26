@@ -29,8 +29,11 @@ pub struct PairwiseSnapshotDiff {
     pub peer_b: String,
     pub exact_diffs: Vec<FieldDiff>,
     pub max_pos_err_xz_m: f64,
+    pub worst_pos_player: Option<PlayerId>,
     pub max_vel_err_xz_mps: f64,
+    pub worst_vel_player: Option<PlayerId>,
     pub max_yaw_err_rad: f64,
+    pub worst_yaw_player: Option<PlayerId>,
     pub roster_mismatch: bool,
     pub color_mismatch: bool,
     pub input_mismatches: usize,
@@ -40,6 +43,12 @@ pub struct PairwiseSnapshotDiff {
 impl PairwiseSnapshotDiff {
     pub fn is_bit_exact(&self) -> bool {
         self.exact_diffs.is_empty()
+    }
+
+    pub fn field_diff_for(&self, player_id: PlayerId, suffix: &str) -> Option<&FieldDiff> {
+        self.exact_diffs
+            .iter()
+            .find(|d| d.player_id == Some(player_id) && d.field_path.ends_with(suffix))
     }
 }
 
@@ -136,8 +145,11 @@ pub fn compare_snapshots(
 ) -> PairwiseSnapshotDiff {
     let mut exact_diffs = Vec::new();
     let mut max_pos_err_xz_m = 0.0f64;
+    let mut worst_pos_player: Option<PlayerId> = None;
     let mut max_vel_err_xz_mps = 0.0f64;
+    let mut worst_vel_player: Option<PlayerId> = None;
     let mut max_yaw_err_rad = 0.0f64;
+    let mut worst_yaw_player: Option<PlayerId> = None;
     let mut roster_mismatch = false;
     let mut color_mismatch = false;
     let mut input_mismatches = 0usize;
@@ -243,7 +255,10 @@ pub fn compare_snapshots(
                     && f32_exact_eq(pa.position[1], pb.position[1])
                     && f32_exact_eq(pa.position[2], pb.position[2]);
                 let pos_err = dist_xz_f64(pa.position, pb.position);
-                max_pos_err_xz_m = max_pos_err_xz_m.max(pos_err);
+                if pos_err > max_pos_err_xz_m || (pos_err > 0.0 && worst_pos_player.is_none()) {
+                    max_pos_err_xz_m = pos_err;
+                    worst_pos_player = Some(pid);
+                }
                 if !pos_same {
                     exact_diffs.push(FieldDiff {
                         tick,
@@ -262,7 +277,10 @@ pub fn compare_snapshots(
                     && f32_exact_eq(pa.velocity[1], pb.velocity[1])
                     && f32_exact_eq(pa.velocity[2], pb.velocity[2]);
                 let vel_err = dist_xz_f64(pa.velocity, pb.velocity);
-                max_vel_err_xz_mps = max_vel_err_xz_mps.max(vel_err);
+                if vel_err > max_vel_err_xz_mps || (vel_err > 0.0 && worst_vel_player.is_none()) {
+                    max_vel_err_xz_mps = vel_err;
+                    worst_vel_player = Some(pid);
+                }
                 if !vel_same {
                     exact_diffs.push(FieldDiff {
                         tick,
@@ -278,7 +296,10 @@ pub fn compare_snapshots(
                 }
 
                 let yaw_err = wrap_angle(pa.yaw - pb.yaw).abs() as f64;
-                max_yaw_err_rad = max_yaw_err_rad.max(yaw_err);
+                if yaw_err > max_yaw_err_rad || (yaw_err > 0.0 && worst_yaw_player.is_none()) {
+                    max_yaw_err_rad = yaw_err;
+                    worst_yaw_player = Some(pid);
+                }
                 if !f32_exact_eq(pa.yaw, pb.yaw) {
                     exact_diffs.push(FieldDiff {
                         tick,
@@ -346,8 +367,11 @@ pub fn compare_snapshots(
         peer_b: peer_b.to_string(),
         exact_diffs,
         max_pos_err_xz_m,
+        worst_pos_player,
         max_vel_err_xz_mps,
+        worst_vel_player,
         max_yaw_err_rad,
+        worst_yaw_player,
         roster_mismatch,
         color_mismatch,
         input_mismatches,

@@ -408,6 +408,10 @@ impl Observer {
     }
 
     /// Analyzes all pairwise observer comparisons for `active_peers` inside a host wall-time window.
+    ///
+    /// Coverage is measured over the full union tick span observed across all active peers
+    /// (and cross-checked against wall-clock duration at `tick_rate_hz`), so leading, interior,
+    /// and trailing boundary gaps are never hidden by intersecting ticks.
     pub fn analyze_window(
         &self,
         window_name: &str,
@@ -420,12 +424,16 @@ impl Observer {
         let mut per_peer_by_tick: BTreeMap<String, BTreeMap<u64, &ObservedPeerTick>> =
             BTreeMap::new();
         let mut all_ticks: BTreeSet<u64> = BTreeSet::new();
+        let mut observed_tick_rate_hz: Option<u32> = None;
 
         for peer in active_peers {
             let map = per_peer_by_tick.entry(peer.clone()).or_default();
             if let Some(list) = self.snapshots_by_peer.get(peer) {
                 for obs in list {
                     if obs.wall_ms >= min_wall_ms && obs.wall_ms <= max_wall_ms {
+                        if observed_tick_rate_hz.is_none() {
+                            observed_tick_rate_hz = Some(obs.snapshot.tick_rate_hz);
+                        }
                         // Keep latest observation for a tick if RoomStateSync rolled tick backwards.
                         map.insert(obs.snapshot.tick, obs);
                         all_ticks.insert(obs.snapshot.tick);
@@ -433,6 +441,18 @@ impl Observer {
                 }
             }
         }
+
+        let tick_rate_hz = observed_tick_rate_hz.unwrap_or(15);
+        let window_duration_ms = max_wall_ms.saturating_sub(min_wall_ms);
+        let expected_ticks_from_wall =
+            ((window_duration_ms as u128 * tick_rate_hz as u128) / 1000) as usize;
+        // Allow 1-tick phase slack when aligning wall-clock window edges to fixed ticks.
+        let min_wall_expected = expected_ticks_from_wall.saturating_sub(1);
+
+        let per_peer_observed_ticks: BTreeMap<String, usize> = active_peers
+            .iter()
+            .map(|p| (p.clone(), per_peer_by_tick.get(p).map_or(0, BTreeMap::len)))
+            .collect();
 
         // Compute tick lag samples across wall-time synchronized observations (~100ms buckets)
         let mut tick_lag_samples: Vec<f64> = Vec::new();
@@ -460,6 +480,13 @@ impl Observer {
             }
         }
 
+        // Full union tick span across all active peers in the wall-time window
+        // (captures missing ticks at BOTH window boundaries, not just interior gaps).
+        let window_tick_span = match (all_ticks.first(), all_ticks.last()) {
+            (Some(&lo), Some(&hi)) => Some((lo, hi)),
+            _ => None,
+        };
+
         // Identify shared ticks where all active_peers have a snapshot
         let shared_ticks: Vec<u64> = all_ticks
             .iter()
@@ -476,14 +503,15 @@ impl Observer {
             _ => None,
         };
 
-        let expected_ticks_in_range = match tick_range_compared {
-            Some((lo, hi)) => (hi - lo + 1) as usize,
-            None => 0,
+        let expected_ticks_in_range = match window_tick_span {
+            Some((lo, hi)) => ((hi - lo + 1) as usize).max(min_wall_expected),
+            None => expected_ticks_from_wall,
         };
 
-        // Detect missing tick gaps per peer within the compared tick range
+        // Detect missing tick gaps per peer over the FULL union window_tick_span [lo, hi],
+        // including leading and trailing boundary gaps.
         let mut missing_tick_gaps = Vec::new();
-        if let Some((lo, hi)) = tick_range_compared {
+        if let Some((lo, hi)) = window_tick_span {
             for peer in active_peers {
                 let map = &per_peer_by_tick[peer];
                 let mut gap_start: Option<u64> = None;
@@ -522,10 +550,12 @@ impl Observer {
         } else {
             tolerances.rest_yaw_err_rad
         };
+        let rest_vel_limit = tolerances.rest_vel_err_mps;
 
         let mut pairwise_comparisons = 0usize;
         let mut exact_diff_ticks = 0usize;
         let mut exact_diff_fields_total = 0usize;
+        let mut tolerance_violation_count = 0usize;
         let mut roster_mismatch_ticks = 0usize;
         let mut color_mismatch_ticks = 0usize;
         let mut input_mismatch_events = 0usize;
@@ -570,40 +600,67 @@ impl Observer {
                         }
                     }
 
-                    if first_tolerance_violation.is_none() {
-                        if diff.max_pos_err_xz_m > pos_limit {
-                            let pos_diff = diff
-                                .exact_diffs
-                                .iter()
-                                .find(|d| d.field_path.ends_with(".position"))
+                    // Attribute each tolerance violation to the exact player whose error exceeded the limit.
+                    if diff.max_pos_err_xz_m > pos_limit {
+                        tolerance_violation_count += 1;
+                        if first_tolerance_violation.is_none() {
+                            let culprit_pid = diff.worst_pos_player;
+                            let pos_diff = culprit_pid
+                                .and_then(|pid| diff.field_diff_for(pid, ".position"))
                                 .cloned();
                             first_tolerance_violation = Some(ToleranceViolation {
                                 tick,
                                 window: window_name.to_string(),
                                 peer_a: pa.clone(),
                                 peer_b: pb.clone(),
+                                player_id: culprit_pid,
                                 metric: "position_xz_error".to_string(),
                                 observed: diff.max_pos_err_xz_m,
                                 limit: pos_limit,
                                 unit: "m".to_string(),
                                 field_diff: pos_diff,
                             });
-                        } else if diff.max_yaw_err_rad > yaw_limit {
-                            let yaw_diff = diff
-                                .exact_diffs
-                                .iter()
-                                .find(|d| d.field_path.ends_with(".yaw"))
+                        }
+                    }
+                    if diff.max_yaw_err_rad > yaw_limit {
+                        tolerance_violation_count += 1;
+                        if first_tolerance_violation.is_none() {
+                            let culprit_pid = diff.worst_yaw_player;
+                            let yaw_diff = culprit_pid
+                                .and_then(|pid| diff.field_diff_for(pid, ".yaw"))
                                 .cloned();
                             first_tolerance_violation = Some(ToleranceViolation {
                                 tick,
                                 window: window_name.to_string(),
                                 peer_a: pa.clone(),
                                 peer_b: pb.clone(),
+                                player_id: culprit_pid,
                                 metric: "yaw_error".to_string(),
                                 observed: diff.max_yaw_err_rad,
                                 limit: yaw_limit,
                                 unit: "rad".to_string(),
                                 field_diff: yaw_diff,
+                            });
+                        }
+                    }
+                    if !is_motion_window && diff.max_vel_err_xz_mps > rest_vel_limit {
+                        tolerance_violation_count += 1;
+                        if first_tolerance_violation.is_none() {
+                            let culprit_pid = diff.worst_vel_player;
+                            let vel_diff = culprit_pid
+                                .and_then(|pid| diff.field_diff_for(pid, ".velocity"))
+                                .cloned();
+                            first_tolerance_violation = Some(ToleranceViolation {
+                                tick,
+                                window: window_name.to_string(),
+                                peer_a: pa.clone(),
+                                peer_b: pb.clone(),
+                                player_id: culprit_pid,
+                                metric: "velocity_xz_error".to_string(),
+                                observed: diff.max_vel_err_xz_mps,
+                                limit: rest_vel_limit,
+                                unit: "m/s".to_string(),
+                                field_diff: vel_diff,
                             });
                         }
                     }
@@ -622,7 +679,7 @@ impl Observer {
         }
 
         let snapshot_coverage = if expected_ticks_in_range > 0 {
-            Some(shared_ticks.len() as f64 / expected_ticks_in_range as f64)
+            Some((shared_ticks.len() as f64 / expected_ticks_in_range as f64).min(1.0))
         } else {
             None
         };
@@ -631,14 +688,20 @@ impl Observer {
             window_name: window_name.to_string(),
             active_peers: active_peers.to_vec(),
             is_motion_window,
+            window_duration_ms,
+            tick_rate_hz,
+            window_tick_span,
             tick_range_compared,
             shared_ticks_compared: shared_ticks.len(),
+            expected_ticks_from_wall,
             expected_ticks_in_range,
+            per_peer_observed_ticks,
             snapshot_coverage,
             missing_tick_gaps,
             pairwise_comparisons,
             exact_diff_ticks,
             exact_diff_fields_total,
+            tolerance_violation_count,
             roster_mismatch_ticks,
             color_mismatch_ticks,
             input_mismatch_events,
@@ -808,7 +871,8 @@ mod tests {
             }
         }
 
-        let analysis = obs.analyze_window("ctrl", &peers, 0, 5000, false, &tol);
+        let analysis = obs.analyze_window("ctrl", &peers, 670, 1340, false, &tol);
+        assert_eq!(analysis.window_tick_span, Some((10, 20)));
         assert_eq!(analysis.tick_range_compared, Some((10, 20)));
         assert_eq!(analysis.shared_ticks_compared, 10); // 11 ticks minus tick 12
         assert_eq!(analysis.expected_ticks_in_range, 11);
@@ -827,7 +891,68 @@ mod tests {
             .as_ref()
             .expect("expected tolerance violation");
         assert_eq!(viol.tick, 18);
+        assert_eq!(viol.player_id, Some(1));
         assert_eq!(viol.metric, "position_xz_error");
         assert!(viol.observed > 0.39 && viol.observed < 0.41);
+    }
+
+    #[test]
+    fn observer_detects_boundary_gaps_stall_and_attributes_exact_violating_player() {
+        use crate::assertions::{evaluate_realtime_replication, evaluate_room_structure};
+
+        let mut obs = Observer::new(None).unwrap();
+        let peers = vec!["A".to_string(), "B".to_string()];
+        let tol = ToleranceConfig::default();
+
+        // A observes ticks 10..=29 (20 ticks), B misses leading ticks 10..=11 AND trailing 28..=29!
+        // On tick 16, player 1 has a tiny 0.02m diff, while player 2 has a 0.42m diff (> 0.25m).
+        for tick in 10..=29u64 {
+            let wall_ms = (tick - 10) * 67;
+            let players_a = base_players();
+            let mut players_b = base_players();
+            if tick == 16 {
+                players_b[0].position[0] += 0.02; // player 1: below limit
+                players_b[1].position[2] += 0.42; // player 2: exceeds 0.25m limit!
+            }
+            obs.record_peer_event("A", wall_ms, &make_tick_event(tick, wall_ms, players_a));
+            if (12..=27).contains(&tick) {
+                obs.record_peer_event("B", wall_ms, &make_tick_event(tick, wall_ms, players_b));
+            }
+        }
+
+        let w = obs.analyze_window("boundary-test", &peers, 0, 1340, false, &tol);
+        assert_eq!(w.window_tick_span, Some((10, 29)));
+        assert_eq!(w.tick_range_compared, Some((12, 27)));
+        assert_eq!(w.shared_ticks_compared, 16);
+        assert_eq!(w.expected_ticks_in_range, 20);
+        let cov = w.snapshot_coverage.expect("coverage");
+        assert!((cov - 0.80).abs() < 1e-6, "expected 16/20 = 0.80, got {cov}");
+        assert_eq!(w.missing_tick_gaps.len(), 2);
+        assert_eq!((w.missing_tick_gaps[0].from_tick, w.missing_tick_gaps[0].to_tick), (10, 11));
+        assert_eq!((w.missing_tick_gaps[1].from_tick, w.missing_tick_gaps[1].to_tick), (28, 29));
+
+        // Must attribute the violation to player 2 (0.42m), NOT player 1 (0.02m)!
+        let viol = w.first_tolerance_violation.as_ref().expect("violation");
+        assert_eq!(viol.tick, 16);
+        assert_eq!(viol.player_id, Some(2));
+        let fd = viol.field_diff.as_ref().expect("field_diff");
+        assert_eq!(fd.player_id, Some(2));
+        assert!(fd.magnitude.unwrap() > 0.41 && fd.magnitude.unwrap() < 0.43);
+
+        // Room structure passed (no roster/color mismatch), but replication MUST fail independently!
+        let struct_v = evaluate_room_structure(&[w.clone()]);
+        let repl_v = evaluate_realtime_replication(&[w], &tol);
+        assert!(struct_v.passed);
+        assert!(!repl_v.passed);
+        assert!(repl_v.failures.len() >= 2); // both coverage < 0.95 AND position tolerance violation
+
+        // Total stall over 4000ms window must report 0% coverage (not None).
+        let empty_obs = Observer::new(None).unwrap();
+        let stall_w = empty_obs.analyze_window("stall", &peers, 0, 4000, false, &tol);
+        assert_eq!(stall_w.shared_ticks_compared, 0);
+        assert_eq!(stall_w.expected_ticks_from_wall, 60);
+        assert_eq!(stall_w.snapshot_coverage, Some(0.0));
+        assert!(!evaluate_room_structure(&[stall_w.clone()]).passed);
+        assert!(!evaluate_realtime_replication(&[stall_w], &tol).passed);
     }
 }

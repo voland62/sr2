@@ -107,20 +107,35 @@ fn wrap_outcome(
             } else {
                 (Default::default(), None)
             };
+            let det_ok = det
+                .as_ref()
+                .is_some_and(|d| d.evaluated && d.passed == Some(true));
+            let passed = det_ok;
             ScenarioOutcome {
                 id: id.to_string(),
                 name: name.to_string(),
                 suite: ScenarioSuite::Legacy,
                 mode: ctx.mode,
+                iteration: ctx.iteration,
+                seed: ctx.seed,
                 peers_expected,
-                status: ScenarioStatus::Pass,
+                status: if passed {
+                    ScenarioStatus::Pass
+                } else {
+                    ScenarioStatus::Fail
+                },
                 duration_secs,
                 summary: summary.clone(),
-                error: None,
+                error: if passed {
+                    None
+                } else {
+                    Some("determinism control check did not pass".to_string())
+                },
                 artifact_dir: artifact_str,
                 room_structure: Some(RoomStructureVerdict {
                     passed: true,
                     details: summary,
+                    failures: Vec::new(),
                 }),
                 replication: None,
                 determinism: det,
@@ -141,6 +156,8 @@ fn wrap_outcome(
                 name: name.to_string(),
                 suite: ScenarioSuite::Legacy,
                 mode: ctx.mode,
+                iteration: ctx.iteration,
+                seed: ctx.seed,
                 peers_expected,
                 status: ScenarioStatus::Fail,
                 duration_secs,

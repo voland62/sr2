@@ -7,7 +7,7 @@ use sr2_protocol::{MoveInput, PlayerId};
 
 use crate::assertions::{
     DeterminismVerdict, RealtimeReplicationVerdict, RoomStructureVerdict, WindowAnalysis,
-    verify_simulation_determinism_control,
+    evaluate_realtime_replication, evaluate_room_structure, verify_simulation_determinism_control,
 };
 use crate::bot::{short_id, walk_pattern_input};
 use crate::cluster::Cluster;
@@ -46,6 +46,8 @@ struct VariantReport {
     host_migration_ms: u64,
     surviving_peers: Vec<String>,
     peer_identities: BTreeMap<String, Option<PlayerId>>,
+    room_structure: RoomStructureVerdict,
+    replication: RealtimeReplicationVerdict,
     windows: Vec<WindowAnalysis>,
     hash_checks: BTreeMap<String, PeerHashCheckReport>,
     determinism_control: Option<DeterminismVerdict>,
@@ -289,6 +291,8 @@ fn run_single_variant(
     );
 
     let windows = vec![w_pre_late, w_abc, w_post_mig];
+    let room_structure = evaluate_room_structure(&windows);
+    let replication = evaluate_realtime_replication(&windows, &ctx.tolerances);
     let first_div = cluster
         .observer()
         .write_first_divergence_if_any(&format!("desync-repro/{variant_name}"), &windows)?;
@@ -310,6 +314,8 @@ fn run_single_variant(
         host_migration_ms,
         surviving_peers: surv_vec,
         peer_identities,
+        room_structure,
+        replication,
         windows,
         hash_checks,
         determinism_control,
@@ -384,26 +390,6 @@ fn run_desync_repro(ctx: &ScenarioContext) -> ScenarioOutcome {
             let idle_sum = summarize_variant(&idle);
             let walk_sum = summarize_variant(&walk);
 
-            // Check that structural invariants held across all post-ready windows and
-            // that the standalone determinism control passed bit-exact.
-            let structure_ok = idle
-                .windows
-                .iter()
-                .chain(walk.windows.iter())
-                .all(|w| w.roster_mismatch_ticks == 0 && w.color_mismatch_ticks == 0 && w.shared_ticks_compared > 0);
-
-            let det_ok = idle
-                .determinism_control
-                .as_ref()
-                .is_none_or(|d| d.passed == Some(true))
-                && walk
-                    .determinism_control
-                    .as_ref()
-                    .is_none_or(|d| d.passed == Some(true));
-
-            let idle_exact_all = idle.windows.iter().all(|w| w.exact_diff_ticks == 0);
-            let walk_exact_all = walk.windows.iter().all(|w| w.exact_diff_ticks == 0);
-
             let mut combined_windows = Vec::new();
             for mut w in idle.windows.clone() {
                 w.window_name = format!("idle/{}", w.window_name);
@@ -422,13 +408,60 @@ fn run_desync_repro(ctx: &ScenarioContext) -> ScenarioOutcome {
                 combined_hc.insert(format!("walk/{k}"), v.clone());
             }
 
-            let passed = structure_ok && det_ok;
-            let error = if !passed {
-                Some(format!(
-                    "desync-repro invariant failed (structure_ok={structure_ok}, det_ok={det_ok})"
-                ))
-            } else {
+            // Evaluate all three verdict layers independently (no false PASS).
+            let room_structure = evaluate_room_structure(&combined_windows);
+            let replication = evaluate_realtime_replication(&combined_windows, &ctx.tolerances);
+
+            let det_idle_ok = idle
+                .determinism_control
+                .as_ref()
+                .is_some_and(|d| d.evaluated && d.passed == Some(true));
+            let det_walk_ok = walk
+                .determinism_control
+                .as_ref()
+                .is_some_and(|d| d.evaluated && d.passed == Some(true));
+            let det_ok = det_idle_ok && det_walk_ok;
+            let total_det_ticks = idle
+                .determinism_control
+                .as_ref()
+                .map_or(0, |d| d.ticks_checked)
+                + walk
+                    .determinism_control
+                    .as_ref()
+                    .map_or(0, |d| d.ticks_checked);
+            let det_first_diff = idle
+                .determinism_control
+                .as_ref()
+                .and_then(|d| d.first_diff.clone())
+                .or_else(|| {
+                    walk.determinism_control
+                        .as_ref()
+                        .and_then(|d| d.first_diff.clone())
+                });
+            let determinism = DeterminismVerdict {
+                evaluated: idle.determinism_control.is_some() && walk.determinism_control.is_some(),
+                passed: Some(det_ok),
+                ticks_checked: total_det_ticks,
+                first_diff: det_first_diff,
+                details: format!("idle_det_ok={det_idle_ok}, walk_det_ok={det_walk_ok}"),
+            };
+
+            let mut failure_reasons = Vec::new();
+            if !room_structure.passed {
+                failure_reasons.push(format!("room_structure: {}", room_structure.details));
+            }
+            if !replication.passed {
+                failure_reasons.push(format!("replication: {}", replication.details));
+            }
+            if !det_ok {
+                failure_reasons.push(format!("determinism: {}", determinism.details));
+            }
+
+            let passed = failure_reasons.is_empty();
+            let error = if passed {
                 None
+            } else {
+                Some(failure_reasons.join(" | "))
             };
 
             ScenarioOutcome {
@@ -436,6 +469,8 @@ fn run_desync_repro(ctx: &ScenarioContext) -> ScenarioOutcome {
                 name: "desync-repro".to_string(),
                 suite: ScenarioSuite::Repro,
                 mode: ctx.mode,
+                iteration: ctx.iteration,
+                seed: ctx.seed,
                 peers_expected: 3,
                 status: if passed {
                     ScenarioStatus::Pass
@@ -446,18 +481,9 @@ fn run_desync_repro(ctx: &ScenarioContext) -> ScenarioOutcome {
                 summary: format!("{idle_sum} || {walk_sum}"),
                 error,
                 artifact_dir: artifact_str,
-                room_structure: Some(RoomStructureVerdict {
-                    passed: structure_ok,
-                    details: "Verified 3-peer composition, unique matching colors, and post-SIGKILL host election in both variants.".to_string(),
-                }),
-                replication: Some(RealtimeReplicationVerdict {
-                    passed: structure_ok,
-                    exact_state_matched_all_ticks: idle_exact_all && walk_exact_all,
-                    details: format!(
-                        "idle_bit_exact={idle_exact_all}, walk_bit_exact={walk_exact_all} (baseline diagnostic capture)"
-                    ),
-                }),
-                determinism: walk.determinism_control.clone(),
+                room_structure: Some(room_structure),
+                replication: Some(replication),
+                determinism: Some(determinism),
                 windows: combined_windows,
                 hash_checks: combined_hc,
                 extra: serde_json::json!({
@@ -471,6 +497,8 @@ fn run_desync_repro(ctx: &ScenarioContext) -> ScenarioOutcome {
             name: "desync-repro".to_string(),
             suite: ScenarioSuite::Repro,
             mode: ctx.mode,
+            iteration: ctx.iteration,
+            seed: ctx.seed,
             peers_expected: 3,
             status: ScenarioStatus::Fail,
             duration_secs,
