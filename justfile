@@ -115,6 +115,12 @@ test-web-lightyear *args="": wasm-lightyear
     CARGO_INCREMENTAL=0 cargo build --locked -p sr2-p2p-harness --no-default-features --features net-lightyear
     node scripts/test-web-linux-lightyear.mjs {{args}}
 
+# Run real Browser WASM <-> Native Linux strict Lockstep bit-exact verification (KP-2)
+test-web-lightyear-lockstep *args="": wasm-lightyear
+    CARGO_INCREMENTAL=0 cargo build --locked -p sr2-networking --bin sr2-signaling
+    CARGO_INCREMENTAL=0 cargo build --locked -p sr2-p2p-harness --no-default-features --features net-lightyear
+    node scripts/test-web-linux-lightyear.mjs --scenario WEB-LINUX-LOCKSTEP --sync lockstep --prediction-window 0 {{args}}
+
 # Build Web WASM package (size-optimized wasm-release profile + wasm-opt -Oz)
 wasm-release:
     wasm-pack build crates/app-web --target web --profile wasm-release --no-opt --out-dir pkg --out-name sr2_app_web

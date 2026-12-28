@@ -21,6 +21,9 @@
         prediction_window_ticks: Number.parseInt(params.get("window") || "8", 10),
         p2p_start_delay_ticks: Number.parseInt(params.get("startDelay") || "10", 10),
         handshake_timeout_ms: Number.parseInt(params.get("handshakeTimeoutMs") || "12000", 10),
+        room_seed_override: params.has("seed") ? Number.parseInt(params.get("seed"), 10) : null,
+        player_id_override: params.get("playerId") || null,
+        end_tick: params.has("endTick") ? Number.parseInt(params.get("endTick"), 10) : null,
         script: params.get("script") || "collision-b",
         duration_ms: Number.parseInt(params.get("durationMs") || "7000", 10),
         report_url: params.get("reportUrl") || "/peer-report",
@@ -34,6 +37,9 @@
       let readyNotified = false;
       let readyWallMs = null;
       let scriptCommandsSent = false;
+      let lockstepOrder1Sent = false;
+      let lockstepOrder2Sent = false;
+      let endTickReachedMs = null;
       let postReturnOrderSent = false;
       let sawHidden = false;
       let postReturnOrderPending = false;
@@ -158,6 +164,11 @@
           ch1_rx_messages: obs ? obs.ch1_rx_messages : 0,
           ch1_tx_bytes: obs ? obs.ch1_tx_bytes : 0,
           ch1_rx_bytes: obs ? obs.ch1_rx_bytes : 0,
+          substep_count: obs ? obs.substep_count : 0,
+          lockstep_pause_count: obs ? obs.lockstep_pause_count : 0,
+          lockstep_total_pause_ms: obs ? obs.lockstep_total_pause_ms : 0,
+          lockstep_polls_while_paused: obs ? obs.lockstep_polls_while_paused : 0,
+          ledger_stats: obs ? obs.ledger_stats : null,
           local_displacement_m: localDisp,
           remote_displacement_m: remoteDisp,
           order_applied_events: orderAppliedEvents,
@@ -172,30 +183,46 @@
           error: errorText || (obs ? obs.last_error : null),
         };
 
+        let lockstepTickRecords = [];
+        let lockstepPauses = [];
+        if (session && cfg.sync_mode === "lockstep") {
+          try {
+            lockstepTickRecords = JSON.parse(session.lockstep_tick_records_json());
+            lockstepPauses = JSON.parse(session.lockstep_pauses_json());
+          } catch (_err) {}
+        }
+
         statusEl.textContent = JSON.stringify(report, null, 2);
         await postJson(cfg.report_url, {
           report,
           tick_samples: tickSamples,
           frame_observations: frameObservations,
           visibility_events: visibilityEvents,
+          lockstep_tick_records: lockstepTickRecords,
+          lockstep_pauses: lockstepPauses,
         });
       }
 
       async function main() {
         try {
           await init();
-          session = new WebLightyearSession(
-            JSON.stringify({
-              signaling_url: cfg.signaling_url,
-              sync_mode: cfg.sync_mode,
-              tick_rate_hz: cfg.tick_rate_hz,
-              expected_peers: cfg.expected_peers,
-              input_delay_ticks: cfg.input_delay_ticks,
-              prediction_window_ticks: cfg.prediction_window_ticks,
-              p2p_start_delay_ticks: cfg.p2p_start_delay_ticks,
-              handshake_timeout_ms: cfg.handshake_timeout_ms,
-            })
-          );
+          const sessionCfg = {
+            signaling_url: cfg.signaling_url,
+            sync_mode: cfg.sync_mode,
+            tick_rate_hz: cfg.tick_rate_hz,
+            expected_peers: cfg.expected_peers,
+            input_delay_ticks: cfg.input_delay_ticks,
+            prediction_window_ticks: cfg.prediction_window_ticks,
+            p2p_start_delay_ticks: cfg.p2p_start_delay_ticks,
+            handshake_timeout_ms: cfg.handshake_timeout_ms,
+          };
+          if (cfg.room_seed_override !== null && Number.isFinite(cfg.room_seed_override)) {
+            sessionCfg.room_seed_override = cfg.room_seed_override;
+          }
+          if (cfg.player_id_override !== null) {
+            sessionCfg.player_id_override = cfg.player_id_override;
+          }
+          session = new WebLightyearSession(JSON.stringify(sessionCfg));
           session.join(cfg.room);
         } catch (err) {
           errorText = `init/join failed: ${String(err)}`;
@@ -262,6 +289,26 @@
               }
             }
 
+            if (cfg.script === "web-linux-lockstep-b") {
+              const calc = obs.calculated_tick ?? 0;
+              const sepTick = Math.max(20, Math.floor((cfg.tick_rate_hz * 5) / 2));
+              if (!lockstepOrder1Sent && calc >= 1) {
+                lockstepOrder1Sent = true;
+                const remoteId = obs.roster.find((id) => id !== obs.local_player_id);
+                const remoteInit = remoteId ? initialPositions.get(remoteId) : null;
+                if (remoteInit) {
+                  session.submit_move_order(201, remoteInit[0], remoteInit[2]);
+                }
+              }
+              if (!lockstepOrder2Sent && calc >= sepTick) {
+                lockstepOrder2Sent = true;
+                const localInit = initialPositions.get(obs.local_player_id);
+                if (localInit) {
+                  session.submit_move_order(202, localInit[0], localInit[2]);
+                }
+              }
+            }
+
             if (postReturnOrderPending && !postReturnOrderSent) {
               postReturnOrderPending = false;
               postReturnOrderSent = true;
@@ -274,15 +321,34 @@
 
             const rawStepMs = Math.max(0, nowMs - lastStepMs);
             lastStepMs = nowMs;
-            // Clamp per-frame simulation delta like a standard game loop while recording rawGapMs honestly.
-            const stepMs = Math.min(rawStepMs, 100);
-            try {
-              session.advance_ms(stepMs);
-            } catch (err) {
-              errorText = `advance_ms failed: ${String(err)}`;
-              clearInterval(watchdog);
-              finalizeAndReport();
-              return;
+            const reachedEndTick =
+              cfg.end_tick !== null &&
+              obs.calculated_tick !== null &&
+              obs.calculated_tick >= cfg.end_tick;
+            if (reachedEndTick) {
+              if (endTickReachedMs === null) {
+                endTickReachedMs = nowMs;
+              }
+              if (nowMs - endTickReachedMs >= 450) {
+                clearInterval(watchdog);
+                finalizeAndReport();
+                return;
+              }
+            } else {
+              // Clamp per-frame simulation delta like a standard game loop while recording rawGapMs honestly.
+              const maxStepMs =
+                cfg.script === "web-linux-lockstep-b"
+                  ? Math.max(1, Math.floor(1000 / cfg.tick_rate_hz))
+                  : 100;
+              const stepMs = Math.min(rawStepMs, maxStepMs);
+              try {
+                session.advance_ms(stepMs);
+              } catch (err) {
+                errorText = `advance_ms failed: ${String(err)}`;
+                clearInterval(watchdog);
+                finalizeAndReport();
+                return;
+              }
             }
 
             const drained = JSON.parse(session.drain_events_json());

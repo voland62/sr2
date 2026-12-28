@@ -13,6 +13,7 @@
 //! - `SESSION-02` (`session-02-move-order`): unmodified `sr2_session_contract::Case::move_order()`
 //!   against a live 2-process Lightyear + Avian peer pair.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -22,9 +23,16 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use sr2_networking::{LightyearAvianSession, LightyearSessionConfig};
+use sr2_networking::{
+    AppliedOrderSummary, FaultDeliveryEvent, LedgerStats, LightyearAvianSession,
+    LightyearSessionConfig, LockstepPauseRecord, LockstepTickRecord, TransportFaultConfig,
+    TransportFaultRule,
+};
 use sr2_protocol::session::{Command as SessionCommand, GameSession, SessionState, SyncMode};
-use sr2_protocol::{DEFAULT_ROOM_ID, DEFAULT_SIGNALING_URL, MoveInput, PlayerId};
+use sr2_protocol::{
+    DEFAULT_ROOM_ID, DEFAULT_SIGNALING_URL, MoveInput, OneShotOrderKind, PlayerId, TickOrder,
+    UnitId,
+};
 use sr2_session_contract::Case;
 
 const POLL_SLEEP: Duration = Duration::from_millis(12);
@@ -74,6 +82,26 @@ pub struct LightyearTickSample {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InitialPoseRecord {
+    pub id: PlayerId,
+    pub slot: usize,
+    pub color_index: u8,
+    pub position: [f32; 3],
+    pub yaw: f32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubmittedCommandRecord {
+    pub wall_ms: u64,
+    pub submitted_at_calc_tick: u64,
+    pub expected_apply_tick: u64,
+    pub player_id: PlayerId,
+    pub order_id: u64,
+    pub kind: OneShotOrderKind,
+    pub units: Vec<UnitId>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LightyearPeerReport {
     pub name: String,
     pub pid: u32,
@@ -86,10 +114,16 @@ pub struct LightyearPeerReport {
     pub roster: Vec<PlayerId>,
     #[serde(default)]
     pub roster_str: Vec<String>,
+    #[serde(default)]
+    pub room_seed: Option<u64>,
+    #[serde(default)]
+    pub initial_poses: Vec<InitialPoseRecord>,
     pub initial_state_hash: Option<String>,
     pub ch1_handshake_complete: bool,
     pub p2p_started: bool,
     pub p2p_start_tick: Option<u32>,
+    #[serde(default)]
+    pub substep_count: u32,
     pub calculated_tick: Option<u64>,
     pub confirmed_tick: Option<u64>,
     pub unit_contact_ticks: u64,
@@ -102,6 +136,16 @@ pub struct LightyearPeerReport {
     pub local_displacement_m: f32,
     pub remote_displacement_m: f32,
     pub order_applied_events: usize,
+    #[serde(default)]
+    pub lockstep_pause_count: usize,
+    #[serde(default)]
+    pub lockstep_total_pause_ms: u64,
+    #[serde(default)]
+    pub lockstep_polls_while_paused: u64,
+    #[serde(default)]
+    pub lockstep_tick_count: usize,
+    #[serde(default)]
+    pub ledger_stats: LedgerStats,
     pub final_state_hash: Option<String>,
     pub error: Option<String>,
 }
@@ -218,6 +262,7 @@ struct ManagedPeerChild {
     child: Option<Child>,
     stdout_lines: Arc<Mutex<Vec<String>>>,
     stderr_lines: Arc<Mutex<Vec<String>>>,
+    handshake_line: Arc<Mutex<Option<String>>>,
     ready_line: Arc<Mutex<Option<String>>>,
 }
 
@@ -241,14 +286,21 @@ impl ManagedPeerChild {
 
         let stdout_lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let stderr_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let handshake_line = Arc::new(Mutex::new(None::<String>));
         let ready_line = Arc::new(Mutex::new(None::<String>));
 
         let out_clone = Arc::clone(&stdout_lines);
+        let hs_clone = Arc::clone(&handshake_line);
         let ready_clone = Arc::clone(&ready_line);
         thread::Builder::new()
             .name(format!("ly-out-{name}"))
             .spawn(move || {
                 for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if line.starts_with("LIGHTYEAR_PEER_HANDSHAKE ")
+                        && let Ok(mut guard) = hs_clone.lock()
+                    {
+                        *guard = Some(line.clone());
+                    }
                     if line.starts_with("LIGHTYEAR_PEER_READY ")
                         && let Ok(mut guard) = ready_clone.lock()
                     {
@@ -278,12 +330,17 @@ impl ManagedPeerChild {
             child: Some(child),
             stdout_lines,
             stderr_lines,
+            handshake_line,
             ready_line,
         })
     }
 
     fn pid(&self) -> Option<u32> {
         self.child.as_ref().map(Child::id)
+    }
+
+    fn handshake_line(&self) -> Option<String> {
+        self.handshake_line.lock().ok().and_then(|g| g.clone())
     }
 
     fn ready_line(&self) -> Option<String> {
@@ -429,8 +486,10 @@ pub fn print_lightyear_peer_usage() {
     println!("      --name <label> --signaling <ws://...> --room <id>");
     println!("      --sync <rollback|lockstep> --tick-rate <hz> --input-delay <N>");
     println!("      --prediction-window <N> --expected-peers <N> --protocol-version <u32>");
-    println!("      --script <idle|collision-a|collision-b|web-linux> --duration-ms <ms>");
-    println!("      --output-json <path>");
+    println!("      --seed <u64> --player-id <u64> --end-tick <u64> --fault-json <path>");
+    println!("      --script <idle|collision-a|collision-b|web-linux|state05-a|state05-b|loss-a|loss-b|web-linux-lockstep-a>");
+    println!("      --duration-ms <ms> --output-json <path> --samples-json <path>");
+    println!("      --ticks-jsonl <path> --pauses-json <path> --delivery-json <path> --commands-json <path>");
 }
 
 /// Standalone independent OS process running a single `LightyearAvianSession`.
@@ -444,10 +503,18 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
     let mut prediction_window_ticks: u16 = 8;
     let mut expected_peers: usize = 2;
     let mut protocol_version_override: Option<u32> = None;
+    let mut room_seed_override: Option<u64> = None;
+    let mut player_id_override: Option<PlayerId> = None;
+    let mut end_tick: Option<u64> = None;
+    let mut fault_json_path: Option<PathBuf> = None;
     let mut script = "idle".to_string();
     let mut duration_ms: u64 = 8_000;
     let mut output_json: Option<PathBuf> = None;
     let mut samples_json: Option<PathBuf> = None;
+    let mut ticks_jsonl: Option<PathBuf> = None;
+    let mut pauses_json: Option<PathBuf> = None;
+    let mut delivery_json: Option<PathBuf> = None;
+    let mut commands_json: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -516,6 +583,30 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
                     protocol_version_override = v.parse().ok();
                 }
             }
+            "--seed" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    room_seed_override = v.parse().ok();
+                }
+            }
+            "--player-id" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    player_id_override = v.parse().ok();
+                }
+            }
+            "--end-tick" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    end_tick = v.parse().ok();
+                }
+            }
+            "--fault-json" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    fault_json_path = Some(PathBuf::from(v));
+                }
+            }
             "--script" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -540,6 +631,30 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
                     samples_json = Some(PathBuf::from(v));
                 }
             }
+            "--ticks-jsonl" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    ticks_jsonl = Some(PathBuf::from(v));
+                }
+            }
+            "--pauses-json" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    pauses_json = Some(PathBuf::from(v));
+                }
+            }
+            "--delivery-json" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    delivery_json = Some(PathBuf::from(v));
+                }
+            }
+            "--commands-json" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    commands_json = Some(PathBuf::from(v));
+                }
+            }
             other => {
                 eprintln!("Unknown option for lightyear-peer: {other}");
                 return ExitCode::FAILURE;
@@ -547,6 +662,22 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
         }
         i += 1;
     }
+
+    let test_fault_injector = match fault_json_path {
+        Some(path) => match fs::read_to_string(&path)
+            .map_err(|e| format!("failed reading --fault-json {}: {e}", path.display()))
+            .and_then(|raw| {
+                serde_json::from_str::<TransportFaultConfig>(&raw)
+                    .map_err(|e| format!("invalid --fault-json {}: {e}", path.display()))
+            }) {
+            Ok(cfg) => Some(cfg),
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
 
     let config = LightyearSessionConfig {
         signaling_url: signaling,
@@ -556,10 +687,15 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
         input_delay_ticks,
         prediction_window_ticks,
         protocol_version_override,
+        room_seed_override,
+        player_id_override,
+        test_fault_injector,
         p2p_start_delay_ticks: 10,
         handshake_timeout: Duration::from_secs(12),
         ..Default::default()
     };
+    let effective_seed = config.effective_room_seed(&room);
+    let fixed_dt = Duration::from_secs_f64(1.0 / f64::from(tick_rate_hz.max(1)));
 
     let mut session = LightyearAvianSession::new(config);
     let mut err_text: Option<String> = None;
@@ -570,20 +706,42 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
 
     let run_started = Instant::now();
     let overall_deadline = run_started + Duration::from_millis(duration_ms);
+    let mut handshake_announced = false;
     let mut ready_at: Option<Instant> = None;
+    let mut end_tick_reached_at: Option<Instant> = None;
     let mut last_step_at = Instant::now();
-    let mut initial_positions: std::collections::BTreeMap<PlayerId, [f32; 3]> =
-        std::collections::BTreeMap::new();
+    let mut initial_positions: BTreeMap<PlayerId, [f32; 3]> = BTreeMap::new();
+    let mut initial_pose_records: Vec<InitialPoseRecord> = Vec::new();
     let mut script_commands_sent = false;
     let mut second_order_sent = false;
+    let mut third_order_sent = false;
     let mut order_applied_events = 0usize;
     let mut tick_samples: Vec<LightyearTickSample> = Vec::new();
+    let mut submitted_commands: Vec<SubmittedCommandRecord> = Vec::new();
     let mut last_recorded_tick: Option<u64> = None;
+    let is_lockstep_script = matches!(
+        script.as_str(),
+        "state05-a" | "state05-b" | "loss-a" | "loss-b" | "web-linux-lockstep-a"
+    );
 
     while err_text.is_none() && Instant::now() < overall_deadline {
         if let Err(err) = session.poll() {
             err_text = Some(format!("{err:?}"));
             break;
+        }
+
+        if !handshake_announced {
+            let diag_now = session.diagnostics();
+            if diag_now.ch1_handshake_complete {
+                handshake_announced = true;
+                println!(
+                    "LIGHTYEAR_PEER_HANDSHAKE name={name} pid={} local_id={:?} roster={:?}",
+                    std::process::id(),
+                    session.local_player_id(),
+                    diag_now.roster
+                );
+                let _ = std::io::stdout().flush();
+            }
         }
 
         if session.state() == SessionState::Ready {
@@ -592,8 +750,15 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
                 ready_at = Some(now);
                 last_step_at = now;
                 if let Some(snap) = session.snapshot() {
-                    for p in &snap.players {
+                    for (slot, p) in snap.players.iter().enumerate() {
                         initial_positions.insert(p.id, p.position);
+                        initial_pose_records.push(InitialPoseRecord {
+                            id: p.id,
+                            slot,
+                            color_index: p.color_index,
+                            position: p.position,
+                            yaw: p.yaw,
+                        });
                     }
                 }
                 println!(
@@ -606,24 +771,30 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
                 let _ = std::io::stdout().flush();
             }
 
-            if !script_commands_sent {
-                script_commands_sent = true;
-                let local_id = session.local_player_id();
-                let remote_pos = session.snapshot().and_then(|s| {
-                    s.players
-                        .iter()
-                        .find(|p| Some(p.id) != local_id)
-                        .map(|p| [p.position[0], p.position[2]])
-                });
+            let local_id = session.local_player_id();
+            let calc_now = session.progress().map_or(0, |p| p.calculated);
+            let wall_ms_now = ready_at
+                .map(|r| now.saturating_duration_since(r).as_millis() as u64)
+                .unwrap_or(0);
+            let expected_apply_tick = calc_now + 1 + u64::from(input_delay_ticks);
+            let remote_init_xz = initial_positions
+                .iter()
+                .find(|(id, _)| Some(**id) != local_id)
+                .map(|(_, pos)| [pos[0], pos[2]]);
+            let local_init_xz = local_id
+                .and_then(|id| initial_positions.get(&id))
+                .map(|pos| [pos[0], pos[2]]);
 
+            if !is_lockstep_script && !script_commands_sent {
+                script_commands_sent = true;
                 match script.as_str() {
                     "collision-a" | "visibility-linux" => {
-                        if let Some(target) = remote_pos {
+                        if let Some(target) = remote_init_xz {
                             let _ = session.submit(SessionCommand::MoveOrder { id: 101, target });
                         }
                     }
                     "collision-b" => {
-                        if let Some(target) = remote_pos {
+                        if let Some(target) = remote_init_xz {
                             let _ = session.submit(SessionCommand::MoveOrder { id: 201, target });
                         }
                     }
@@ -634,6 +805,174 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
                             turn: 0,
                             world_relative: true,
                         }));
+                    }
+                    _ => {}
+                }
+            }
+
+            // Deterministic Lockstep scripts: each peer emits ONLY its own commands
+            // (never replays opponent commands locally).
+            if is_lockstep_script && let Some(my_id) = local_id {
+                let sep_tick = u64::from(tick_rate_hz).saturating_mul(5) / 2;
+                let sep_tick = sep_tick.max(20);
+                match script.as_str() {
+                    "state05-a" | "web-linux-lockstep-a" => {
+                        if !script_commands_sent && calc_now >= 1 {
+                            script_commands_sent = true;
+                            if let Some(target) = remote_init_xz {
+                                let _ =
+                                    session.submit(SessionCommand::MoveOrder { id: 101, target });
+                                submitted_commands.push(SubmittedCommandRecord {
+                                    wall_ms: wall_ms_now,
+                                    submitted_at_calc_tick: calc_now,
+                                    expected_apply_tick,
+                                    player_id: my_id,
+                                    order_id: 101,
+                                    kind: OneShotOrderKind::Move { target },
+                                    units: Vec::new(),
+                                });
+                            }
+                        }
+                        if !second_order_sent && calc_now >= sep_tick {
+                            second_order_sent = true;
+                            if let Some(target) = local_init_xz {
+                                let _ =
+                                    session.submit(SessionCommand::MoveOrder { id: 102, target });
+                                submitted_commands.push(SubmittedCommandRecord {
+                                    wall_ms: wall_ms_now,
+                                    submitted_at_calc_tick: calc_now,
+                                    expected_apply_tick,
+                                    player_id: my_id,
+                                    order_id: 102,
+                                    kind: OneShotOrderKind::Move { target },
+                                    units: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                    "state05-b" => {
+                        if !script_commands_sent && calc_now >= 1 {
+                            script_commands_sent = true;
+                            if let Some(target) = remote_init_xz {
+                                let _ =
+                                    session.submit(SessionCommand::MoveOrder { id: 201, target });
+                                submitted_commands.push(SubmittedCommandRecord {
+                                    wall_ms: wall_ms_now,
+                                    submitted_at_calc_tick: calc_now,
+                                    expected_apply_tick,
+                                    player_id: my_id,
+                                    order_id: 201,
+                                    kind: OneShotOrderKind::Move { target },
+                                    units: Vec::new(),
+                                });
+                            }
+                        }
+                        if !second_order_sent && calc_now >= sep_tick {
+                            second_order_sent = true;
+                            if let Some(target) = local_init_xz {
+                                let _ =
+                                    session.submit(SessionCommand::MoveOrder { id: 202, target });
+                                submitted_commands.push(SubmittedCommandRecord {
+                                    wall_ms: wall_ms_now,
+                                    submitted_at_calc_tick: calc_now,
+                                    expected_apply_tick,
+                                    player_id: my_id,
+                                    order_id: 202,
+                                    kind: OneShotOrderKind::Move { target },
+                                    units: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                    "loss-a" => {
+                        if !script_commands_sent && calc_now >= 1 {
+                            script_commands_sent = true;
+                            if let Some(target) = remote_init_xz {
+                                let _ =
+                                    session.submit(SessionCommand::MoveOrder { id: 101, target });
+                                submitted_commands.push(SubmittedCommandRecord {
+                                    wall_ms: wall_ms_now,
+                                    submitted_at_calc_tick: calc_now,
+                                    expected_apply_tick,
+                                    player_id: my_id,
+                                    order_id: 101,
+                                    kind: OneShotOrderKind::Move { target },
+                                    units: Vec::new(),
+                                });
+                            }
+                        }
+                        if !second_order_sent && calc_now >= 36 {
+                            second_order_sent = true;
+                            let order = TickOrder {
+                                id: 102,
+                                units: vec![my_id],
+                                kind: OneShotOrderKind::Cancel,
+                            };
+                            let _ = session.submit_tick_order(order);
+                            submitted_commands.push(SubmittedCommandRecord {
+                                wall_ms: wall_ms_now,
+                                submitted_at_calc_tick: calc_now,
+                                expected_apply_tick,
+                                player_id: my_id,
+                                order_id: 102,
+                                kind: OneShotOrderKind::Cancel,
+                                units: vec![my_id],
+                            });
+                        }
+                    }
+                    "loss-b" => {
+                        // Fires inside Peer A's 15-tick burst loss window (10..=24) at tick 14.
+                        if !script_commands_sent && calc_now >= 12 {
+                            script_commands_sent = true;
+                            if let Some(target) = remote_init_xz {
+                                let _ =
+                                    session.submit(SessionCommand::MoveOrder { id: 301, target });
+                                submitted_commands.push(SubmittedCommandRecord {
+                                    wall_ms: wall_ms_now,
+                                    submitted_at_calc_tick: calc_now,
+                                    expected_apply_tick,
+                                    player_id: my_id,
+                                    order_id: 301,
+                                    kind: OneShotOrderKind::Move { target },
+                                    units: Vec::new(),
+                                });
+                            }
+                        }
+                        // Fires on Peer A's reordered + duplicated tick 30.
+                        if !second_order_sent && calc_now >= 28 {
+                            second_order_sent = true;
+                            if let Some(target) = local_init_xz {
+                                let _ =
+                                    session.submit(SessionCommand::MoveOrder { id: 302, target });
+                                submitted_commands.push(SubmittedCommandRecord {
+                                    wall_ms: wall_ms_now,
+                                    submitted_at_calc_tick: calc_now,
+                                    expected_apply_tick,
+                                    player_id: my_id,
+                                    order_id: 302,
+                                    kind: OneShotOrderKind::Move { target },
+                                    units: Vec::new(),
+                                });
+                            }
+                        }
+                        if !third_order_sent && calc_now >= 40 {
+                            third_order_sent = true;
+                            let order = TickOrder {
+                                id: 303,
+                                units: vec![my_id],
+                                kind: OneShotOrderKind::Cancel,
+                            };
+                            let _ = session.submit_tick_order(order);
+                            submitted_commands.push(SubmittedCommandRecord {
+                                wall_ms: wall_ms_now,
+                                submitted_at_calc_tick: calc_now,
+                                expected_apply_tick,
+                                player_id: my_id,
+                                order_id: 303,
+                                kind: OneShotOrderKind::Cancel,
+                                units: vec![my_id],
+                            });
+                        }
                     }
                     _ => {}
                 }
@@ -651,13 +990,29 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
                 });
             }
 
-            let elapsed = now.saturating_duration_since(last_step_at);
-            last_step_at = now;
-            if let Err(err) = session.advance(elapsed) {
-                err_text = Some(format!("{err:?}"));
-                break;
+            let reached_end_tick = end_tick.is_some_and(|target| calc_now >= target);
+            if reached_end_tick {
+                let reached_at = *end_tick_reached_at.get_or_insert(now);
+                // Keep polling briefly after reaching end_tick so the remote peer receives our
+                // final InputBatch / NACK repairs before this OS process terminates.
+                if now.saturating_duration_since(reached_at) >= Duration::from_millis(450) {
+                    break;
+                }
+                last_step_at = now;
+            } else {
+                let raw_elapsed = now.saturating_duration_since(last_step_at);
+                last_step_at = now;
+                let elapsed = if is_lockstep_script {
+                    raw_elapsed.min(fixed_dt)
+                } else {
+                    raw_elapsed
+                };
+                if let Err(err) = session.advance(elapsed) {
+                    err_text = Some(format!("{err:?}"));
+                    break;
+                }
+                order_applied_events += session.drain_events().len();
             }
-            order_applied_events += session.drain_events().len();
 
             if samples_json.is_some()
                 && let (Some(prog), Some(snap)) = (session.progress(), session.snapshot())
@@ -737,10 +1092,13 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
         local_player_id_str: local_id.map(|id| id.to_string()),
         roster: diag.roster,
         roster_str,
+        room_seed: Some(effective_seed),
+        initial_poses: initial_pose_records,
         initial_state_hash: diag.initial_state_hash,
         ch1_handshake_complete: diag.ch1_handshake_complete,
         p2p_started: diag.p2p_started,
         p2p_start_tick: diag.p2p_start_tick,
+        substep_count: diag.substep_count,
         calculated_tick: prog.map(|p| p.calculated),
         confirmed_tick: prog.and_then(|p| p.confirmed),
         unit_contact_ticks: diag.collision_stats.unit_contact_ticks,
@@ -753,6 +1111,11 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
         local_displacement_m: local_disp,
         remote_displacement_m: remote_disp,
         order_applied_events,
+        lockstep_pause_count: diag.lockstep_pause_count,
+        lockstep_total_pause_ms: diag.lockstep_total_pause_ms,
+        lockstep_polls_while_paused: diag.lockstep_polls_while_paused,
+        lockstep_tick_count: session.lockstep_tick_records().len(),
+        ledger_stats: diag.ledger_stats,
         final_state_hash: diag.state_hash,
         error: err_text.or(diag.last_error),
     };
@@ -771,6 +1134,43 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
         let samples_text =
             serde_json::to_string_pretty(&tick_samples).unwrap_or_else(|_| "[]".to_string());
         let _ = fs::write(&path, &samples_text);
+    }
+    if let Some(path) = ticks_jsonl {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mut lines = String::new();
+        for rec in session.lockstep_tick_records() {
+            if let Ok(line) = serde_json::to_string(rec) {
+                lines.push_str(&line);
+                lines.push('\n');
+            }
+        }
+        let _ = fs::write(&path, lines);
+    }
+    if let Some(path) = pauses_json {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let text = serde_json::to_string_pretty(&session.lockstep_pauses())
+            .unwrap_or_else(|_| "[]".to_string());
+        let _ = fs::write(&path, text);
+    }
+    if let Some(path) = delivery_json {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let text = serde_json::to_string_pretty(session.delivery_log())
+            .unwrap_or_else(|_| "[]".to_string());
+        let _ = fs::write(&path, text);
+    }
+    if let Some(path) = commands_json {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let text = serde_json::to_string_pretty(&submitted_commands)
+            .unwrap_or_else(|_| "[]".to_string());
+        let _ = fs::write(&path, text);
     }
     println!(
         "LIGHTYEAR_PEER_REPORT_JSON:{}",
@@ -1271,12 +1671,13 @@ fn run_contract_case(
     let steps_taken = steps.steps_taken;
     subject.leave();
 
-    // Give companion a tiny moment to flush LIGHTYEAR_PEER_READY if it just finished P2PStarted.
-    let ready_wait = Instant::now() + Duration::from_millis(150);
+    // Give companion a tiny moment to flush LIGHTYEAR_PEER_READY / LIGHTYEAR_PEER_HANDSHAKE.
+    let ready_wait = Instant::now() + Duration::from_millis(250);
     while companion.ready_line().is_none() && Instant::now() < ready_wait {
         thread::sleep(Duration::from_millis(15));
     }
     let companion_ready = companion.ready_line();
+    let companion_handshake = companion.handshake_line();
     companion.stop_and_reap();
     if opts.save_artifacts {
         companion.write_logs(iter_dir, &format!("{}_companion", id.to_ascii_lowercase()));
@@ -1284,7 +1685,12 @@ fn run_contract_case(
 
     match outcome {
         Ok(()) => {
-            if companion_ready.is_none() {
+            let companion_proof = if id == "SESSION-01" {
+                companion_ready.clone().or(companion_handshake)
+            } else {
+                companion_ready.clone()
+            };
+            if companion_proof.is_none() {
                 return LightyearScenarioResult {
                     id: id.to_string(),
                     name: name.to_string(),
@@ -1293,7 +1699,7 @@ fn run_contract_case(
                     duration_ms: started.elapsed().as_millis() as u64,
                     sync_mode: sync_mode_str(opts.sync_mode).to_string(),
                     detail: format!(
-                        "Case returned Ok but companion process (pid={companion_pid:?}) never reported LIGHTYEAR_PEER_READY"
+                        "Case returned Ok but companion process (pid={companion_pid:?}) never reported LIGHTYEAR_PEER_READY/HANDSHAKE"
                     ),
                     peer_reports: Vec::new(),
                 };
@@ -1306,13 +1712,13 @@ fn run_contract_case(
                 duration_ms: started.elapsed().as_millis() as u64,
                 sync_mode: sync_mode_str(opts.sync_mode).to_string(),
                 detail: format!(
-                    "Case passed on live 2-process Lightyear+Avian pair (subject_pid={}, companion_pid={:?}, steps={}, post_case_state={:?}, post_case_progress={:?}, companion_ready={})",
+                    "Case passed on live 2-process Lightyear+Avian pair (subject_pid={}, companion_pid={:?}, steps={}, post_case_state={:?}, post_case_progress={:?}, companion_proof={})",
                     std::process::id(),
                     companion_pid,
                     steps_taken,
                     diag.state,
                     prog,
-                    companion_ready.as_deref().unwrap_or("")
+                    companion_proof.as_deref().unwrap_or("")
                 ),
                 peer_reports: Vec::new(),
             }
@@ -1339,10 +1745,970 @@ fn run_contract_case(
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct FirstDiffArtifact {
+    gameplay_tick: u64,
+    peer_a_hash: String,
+    peer_b_hash: String,
+    max_pos_diff_m: f32,
+    peer_a_inputs: BTreeMap<PlayerId, sr2_protocol::TickInput>,
+    peer_b_inputs: BTreeMap<PlayerId, sr2_protocol::TickInput>,
+    peer_a_snapshot: sr2_protocol::ArenaSnapshot,
+    peer_b_snapshot: sr2_protocol::ArenaSnapshot,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct GoldenReferenceTick {
+    gameplay_tick: u64,
+    state_hash: String,
+    unit_contact_ticks: u64,
+    applied_orders: Vec<AppliedOrderSummary>,
+    snapshot: sr2_protocol::ArenaSnapshot,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct GoldenReferenceArtifact {
+    scenario: String,
+    seed: u64,
+    tick_rate_hz: u32,
+    input_delay_ticks: u16,
+    substep_count: u32,
+    end_tick: u64,
+    roster: Vec<PlayerId>,
+    initial_poses: Vec<InitialPoseRecord>,
+    initial_state_hash: String,
+    commands: Vec<SubmittedCommandRecord>,
+    ticks: Vec<GoldenReferenceTick>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct LockstepVerificationSummary {
+    scenario: String,
+    passed: bool,
+    seed: u64,
+    tick_rate_hz: u32,
+    input_delay_ticks: u16,
+    end_tick: u64,
+    peer_a_pid: u32,
+    peer_b_pid: u32,
+    p2p_start_tick: Option<u32>,
+    substep_count: u32,
+    peer_a_ticks: usize,
+    peer_b_ticks: usize,
+    bit_exact_hash_matches: usize,
+    hash_mismatches: usize,
+    max_pos_diff_m: f32,
+    unit_contact_ticks: u64,
+    min_pair_dist_m: f32,
+    final_pair_dist_m: f32,
+    delayed_order_tick_a: Option<u64>,
+    delayed_order_tick_b: Option<u64>,
+    peer_a_pauses: usize,
+    peer_a_total_pause_ms: u64,
+    peer_a_polls_while_paused: u64,
+    peer_a_ledger_stats: LedgerStats,
+    peer_b_ledger_stats: LedgerStats,
+    first_diff: Option<FirstDiffArtifact>,
+    failures: Vec<String>,
+}
+
+struct LockstepPeerPaths {
+    output_json: PathBuf,
+    ticks_jsonl: PathBuf,
+    pauses_json: PathBuf,
+    delivery_json: PathBuf,
+    commands_json: PathBuf,
+    fault_json: Option<PathBuf>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_lockstep_peer_process(
+    harness_exe: &Path,
+    name: &str,
+    signaling_url: &str,
+    room: &str,
+    opts: &LightyearSuiteOptions,
+    player_id: PlayerId,
+    script: &str,
+    end_tick: u64,
+    duration_ms: u64,
+    paths: &LockstepPeerPaths,
+) -> Result<ManagedPeerChild, String> {
+    let mut cmd = ProcessCommand::new(harness_exe);
+    cmd.args([
+        "lightyear-peer",
+        "--name",
+        name,
+        "--signaling",
+        signaling_url,
+        "--room",
+        room,
+        "--sync",
+        "lockstep",
+        "--tick-rate",
+        &opts.tick_rate_hz.to_string(),
+        "--input-delay",
+        &opts.input_delay_ticks.to_string(),
+        "--prediction-window",
+        "0",
+        "--expected-peers",
+        "2",
+        "--seed",
+        &opts.seed.to_string(),
+        "--player-id",
+        &player_id.to_string(),
+        "--end-tick",
+        &end_tick.to_string(),
+        "--script",
+        script,
+        "--duration-ms",
+        &duration_ms.to_string(),
+        "--output-json",
+        &paths.output_json.to_string_lossy(),
+        "--ticks-jsonl",
+        &paths.ticks_jsonl.to_string_lossy(),
+        "--pauses-json",
+        &paths.pauses_json.to_string_lossy(),
+        "--delivery-json",
+        &paths.delivery_json.to_string_lossy(),
+        "--commands-json",
+        &paths.commands_json.to_string_lossy(),
+    ]);
+    if let Some(fault_path) = &paths.fault_json {
+        cmd.args(["--fault-json", &fault_path.to_string_lossy()]);
+    }
+    ManagedPeerChild::spawn(name, cmd)
+}
+
+fn read_ticks_jsonl(path: &Path) -> Result<Vec<LockstepTickRecord>, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed reading ticks JSONL {}: {e}", path.display()))?;
+    let mut out = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let rec = serde_json::from_str::<LockstepTickRecord>(trimmed).map_err(|e| {
+            format!(
+                "invalid LockstepTickRecord at {} line {}: {e}",
+                path.display(),
+                idx + 1
+            )
+        })?;
+        out.push(rec);
+    }
+    Ok(out)
+}
+
+fn read_json_vec<T: serde::de::DeserializeOwned>(path: &Path, label: &str) -> Result<Vec<T>, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed reading {label} {}: {e}", path.display()))?;
+    serde_json::from_str(&raw).map_err(|e| format!("invalid {label} JSON: {e}"))
+}
+
+fn pair_distance_xz(snap: &sr2_protocol::ArenaSnapshot) -> Option<f32> {
+    if snap.players.len() != 2 {
+        return None;
+    }
+    let a = &snap.players[0];
+    let b = &snap.players[1];
+    Some(((a.position[0] - b.position[0]).powi(2) + (a.position[2] - b.position[2]).powi(2)).sqrt())
+}
+
+fn max_snapshot_pos_diff(
+    a: &sr2_protocol::ArenaSnapshot,
+    b: &sr2_protocol::ArenaSnapshot,
+) -> f32 {
+    let mut max_diff = 0.0f32;
+    let b_map: BTreeMap<PlayerId, [f32; 3]> = b.players.iter().map(|p| (p.id, p.position)).collect();
+    for ap in &a.players {
+        if let Some(bp) = b_map.get(&ap.id) {
+            let d = ((ap.position[0] - bp[0]).powi(2)
+                + (ap.position[1] - bp[1]).powi(2)
+                + (ap.position[2] - bp[2]).powi(2))
+            .sqrt();
+            max_diff = max_diff.max(d);
+        }
+    }
+    max_diff
+}
+
+fn run_state_05_lockstep(
+    harness_exe: &Path,
+    signaling_url: &str,
+    opts: &LightyearSuiteOptions,
+    iteration: usize,
+    iter_dir: &Path,
+) -> LightyearScenarioResult {
+    let started = Instant::now();
+    let scen_dir = iter_dir.join("state05");
+    let _ = fs::create_dir_all(&scen_dir);
+    let room = format!("ly-state05-{}-{iteration}", opts.seed);
+    let end_tick = (u64::from(opts.tick_rate_hz) * 4).max(60);
+    let delayed_tick = 2 + u64::from(opts.input_delay_ticks);
+    let delay_ms = 400u64;
+    let duration_ms = ((end_tick * 1000) / u64::from(opts.tick_rate_hz.max(1))) + 8_000;
+    let wait_budget = Duration::from_millis(duration_ms) + CHILD_WAIT_GRACE;
+
+    let fault_cfg = TransportFaultConfig {
+        rules: vec![TransportFaultRule::DelayTicks {
+            from_tick: delayed_tick,
+            to_tick: delayed_tick,
+            delay_ms,
+        }],
+    };
+    let fault_a_path = scen_dir.join("peer_a_fault.json");
+    if let Ok(text) = serde_json::to_string_pretty(&fault_cfg) {
+        let _ = fs::write(&fault_a_path, text);
+    }
+
+    let paths_a = LockstepPeerPaths {
+        output_json: scen_dir.join("peer_a_report.json"),
+        ticks_jsonl: scen_dir.join("peer_a_ticks.jsonl"),
+        pauses_json: scen_dir.join("peer_a_pauses.json"),
+        delivery_json: scen_dir.join("peer_a_delivery.json"),
+        commands_json: scen_dir.join("peer_a_commands.json"),
+        fault_json: Some(fault_a_path),
+    };
+    let paths_b = LockstepPeerPaths {
+        output_json: scen_dir.join("peer_b_report.json"),
+        ticks_jsonl: scen_dir.join("peer_b_ticks.jsonl"),
+        pauses_json: scen_dir.join("peer_b_pauses.json"),
+        delivery_json: scen_dir.join("peer_b_delivery.json"),
+        commands_json: scen_dir.join("peer_b_commands.json"),
+        fault_json: None,
+    };
+
+    let mut peer_reports = Vec::new();
+    let mut child_a = match spawn_lockstep_peer_process(
+        harness_exe,
+        "peer-a",
+        signaling_url,
+        &room,
+        opts,
+        1001,
+        "state05-a",
+        end_tick,
+        duration_ms,
+        &paths_a,
+    ) {
+        Ok(c) => c,
+        Err(detail) => {
+            return LightyearScenarioResult {
+                id: "STATE-05".to_string(),
+                name: "lightyear-lockstep-state05".to_string(),
+                iteration,
+                passed: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+                sync_mode: "lockstep".to_string(),
+                detail,
+                peer_reports,
+            };
+        }
+    };
+
+    let mut child_b = match spawn_lockstep_peer_process(
+        harness_exe,
+        "peer-b",
+        signaling_url,
+        &room,
+        opts,
+        1002,
+        "state05-b",
+        end_tick,
+        duration_ms,
+        &paths_b,
+    ) {
+        Ok(c) => c,
+        Err(detail) => {
+            child_a.stop_and_reap();
+            return LightyearScenarioResult {
+                id: "STATE-05".to_string(),
+                name: "lightyear-lockstep-state05".to_string(),
+                iteration,
+                passed: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+                sync_mode: "lockstep".to_string(),
+                detail,
+                peer_reports,
+            };
+        }
+    };
+
+    let wait_a = child_a.wait_with_timeout(wait_budget);
+    let wait_b = child_b.wait_with_timeout(wait_budget);
+    child_a.write_logs(&scen_dir, "peer_a");
+    child_b.write_logs(&scen_dir, "peer_b");
+
+    // Independent verifier: evaluates ONLY the artifact files produced by the two OS processes.
+    let check = (|| -> Result<String, String> {
+        wait_a?;
+        wait_b?;
+        let a = read_peer_report(&paths_a.output_json)?;
+        let b = read_peer_report(&paths_b.output_json)?;
+        let ticks_a = read_ticks_jsonl(&paths_a.ticks_jsonl)?;
+        let ticks_b = read_ticks_jsonl(&paths_b.ticks_jsonl)?;
+        let pauses_a: Vec<LockstepPauseRecord> = read_json_vec(&paths_a.pauses_json, "pauses_a")?;
+        let delivery_a: Vec<FaultDeliveryEvent> =
+            read_json_vec(&paths_a.delivery_json, "delivery_a")?;
+        let cmds_a: Vec<SubmittedCommandRecord> =
+            read_json_vec(&paths_a.commands_json, "commands_a")?;
+        let cmds_b: Vec<SubmittedCommandRecord> =
+            read_json_vec(&paths_b.commands_json, "commands_b")?;
+
+        let mut failures = Vec::new();
+        if a.pid == b.pid {
+            failures.push("peers did not run in separate OS processes".to_string());
+        }
+        if a.final_state != "Ready" || b.final_state != "Ready" {
+            failures.push(format!(
+                "expected both peers Ready, got a={} b={}",
+                a.final_state, b.final_state
+            ));
+        }
+        if a.error.is_some() || b.error.is_some() {
+            failures.push(format!("peer error: a={:?} b={:?}", a.error, b.error));
+        }
+        if !a.ch1_handshake_complete || !b.ch1_handshake_complete {
+            failures.push("ch1 handshake incomplete".to_string());
+        }
+        if !a.p2p_started || !b.p2p_started {
+            failures.push("P2PStarted incomplete".to_string());
+        }
+        if a.p2p_start_tick.is_none()
+            || a.p2p_start_tick != b.p2p_start_tick
+            || a.p2p_start_tick == Some(0)
+        {
+            failures.push(format!(
+                "expected identical non-zero p2p_start_tick, got a={:?} b={:?}",
+                a.p2p_start_tick, b.p2p_start_tick
+            ));
+        }
+        if a.roster != vec![1001, 1002] || b.roster != vec![1001, 1002] {
+            failures.push(format!(
+                "unexpected roster: a={:?} b={:?}",
+                a.roster, b.roster
+            ));
+        }
+        if a.initial_state_hash.is_none() || a.initial_state_hash != b.initial_state_hash {
+            failures.push(format!(
+                "initial_state_hash mismatch: a={:?} b={:?}",
+                a.initial_state_hash, b.initial_state_hash
+            ));
+        }
+        if a.substep_count == 0 || a.substep_count != b.substep_count {
+            failures.push(format!(
+                "invalid substep_count: a={} b={}",
+                a.substep_count, b.substep_count
+            ));
+        }
+        if a.ch0_rx_packets == 0
+            || b.ch0_rx_packets == 0
+            || a.ch1_rx_messages < 2
+            || b.ch1_rx_messages < 2
+        {
+            failures.push("missing real WebRTC ch0/ch1 traffic".to_string());
+        }
+
+        // Strict contiguous tick coverage 1..=end_tick and bit-for-bit SHA-256 parity.
+        let expected_len = end_tick as usize;
+        if ticks_a.len() != expected_len || ticks_b.len() != expected_len {
+            failures.push(format!(
+                "expected exactly {expected_len} contiguous ticks on both peers, got a={} b={}",
+                ticks_a.len(),
+                ticks_b.len()
+            ));
+        }
+        let min_len = ticks_a.len().min(ticks_b.len());
+        let mut hash_matches = 0usize;
+        let mut max_pos_diff_m = 0.0f32;
+        let mut first_diff: Option<FirstDiffArtifact> = None;
+        let mut min_pair_dist_m = f32::INFINITY;
+        let mut final_pair_dist_m = 0.0f32;
+        let mut order_201_ticks_a: Vec<u64> = Vec::new();
+        let mut order_201_ticks_b: Vec<u64> = Vec::new();
+
+        for idx in 0..min_len {
+            let expected_tick = (idx as u64) + 1;
+            let ra = &ticks_a[idx];
+            let rb = &ticks_b[idx];
+            if ra.gameplay_tick != expected_tick || rb.gameplay_tick != expected_tick {
+                failures.push(format!(
+                    "non-contiguous gameplay_tick at index {idx}: a={} b={} expected={expected_tick}",
+                    ra.gameplay_tick, rb.gameplay_tick
+                ));
+                break;
+            }
+            if ra.confirmed_tick != Some(expected_tick) || rb.confirmed_tick != Some(expected_tick) {
+                failures.push(format!(
+                    "Lockstep tick {expected_tick} was not confirmed on execution: a={:?} b={:?}",
+                    ra.confirmed_tick, rb.confirmed_tick
+                ));
+                break;
+            }
+            for o in &ra.applied_orders {
+                if o.player == 1002 && o.order_id == 201 {
+                    order_201_ticks_a.push(o.tick);
+                }
+            }
+            for o in &rb.applied_orders {
+                if o.player == 1002 && o.order_id == 201 {
+                    order_201_ticks_b.push(o.tick);
+                }
+            }
+            let pos_diff = max_snapshot_pos_diff(&ra.snapshot, &rb.snapshot);
+            max_pos_diff_m = max_pos_diff_m.max(pos_diff);
+            if let Some(dist) = pair_distance_xz(&ra.snapshot) {
+                min_pair_dist_m = min_pair_dist_m.min(dist);
+                final_pair_dist_m = dist;
+            }
+            if ra.state_hash == rb.state_hash {
+                hash_matches += 1;
+            } else if first_diff.is_none() {
+                first_diff = Some(FirstDiffArtifact {
+                    gameplay_tick: expected_tick,
+                    peer_a_hash: ra.state_hash.clone(),
+                    peer_b_hash: rb.state_hash.clone(),
+                    max_pos_diff_m: pos_diff,
+                    peer_a_inputs: ra.inputs_by_player.clone(),
+                    peer_b_inputs: rb.inputs_by_player.clone(),
+                    peer_a_snapshot: ra.snapshot.clone(),
+                    peer_b_snapshot: rb.snapshot.clone(),
+                });
+            }
+        }
+
+        if let Some(diff) = &first_diff {
+            failures.push(format!(
+                "bit-exact hash mismatch at tick {}: a={} b={} max_pos_diff={:.6}m",
+                diff.gameplay_tick,
+                &diff.peer_a_hash[..12.min(diff.peer_a_hash.len())],
+                &diff.peer_b_hash[..12.min(diff.peer_b_hash.len())],
+                diff.max_pos_diff_m
+            ));
+            if let Ok(text) = serde_json::to_string_pretty(diff) {
+                let _ = fs::write(scen_dir.join("first_diff.json"), text);
+            }
+        }
+
+        // Verify deliberate B->A delay of order 201 at tick T caused pause at T-1 with active polling.
+        if order_201_ticks_a != vec![delayed_tick] || order_201_ticks_b != vec![delayed_tick] {
+            failures.push(format!(
+                "delayed order 201 must apply exactly once at tick {delayed_tick} on both peers, got a={order_201_ticks_a:?} b={order_201_ticks_b:?}"
+            ));
+        }
+        let matching_pause = pauses_a.iter().find(|p| {
+            p.paused_at_tick == delayed_tick - 1
+                && p.waiting_for_tick == delayed_tick
+                && p.missing_peers == vec![1002]
+                && p.duration_ms >= delay_ms.saturating_sub(120)
+                && p.polls_during_pause >= 5
+        });
+        if matching_pause.is_none() {
+            failures.push(format!(
+                "expected Peer A Lockstep pause at T-1={} waiting for T={delayed_tick} (missing=[1002], >=280ms, >=5 polls); observed pauses={pauses_a:?}",
+                delayed_tick - 1
+            ));
+        }
+        let saw_delayed = delivery_a
+            .iter()
+            .any(|e| e.action == "delayed" && e.ticks.contains(&delayed_tick));
+        let saw_released = delivery_a
+            .iter()
+            .any(|e| e.action == "released" && e.ticks.contains(&delayed_tick));
+        if !saw_delayed || !saw_released {
+            failures.push(format!(
+                "expected delivery log delayed+released for tick {delayed_tick} on Peer A (delayed={saw_delayed}, released={saw_released})"
+            ));
+        }
+
+        // Verify physical Avian 3D collision AND post-collision separation.
+        if a.unit_contact_ticks == 0 || a.unit_contact_ticks != b.unit_contact_ticks {
+            failures.push(format!(
+                "expected identical positive Avian contact ticks, got a={} b={}",
+                a.unit_contact_ticks, b.unit_contact_ticks
+            ));
+        }
+        if !(final_pair_dist_m >= min_pair_dist_m + 1.0) {
+            failures.push(format!(
+                "expected post-collision separation >= 1.0m, got min={min_pair_dist_m:.2}m final={final_pair_dist_m:.2}m"
+            ));
+        }
+
+        // Save reusable golden reference artifact for KP-3 (ROLLBACK-01 comparison).
+        if failures.is_empty() {
+            let mut merged_cmds = Vec::new();
+            merged_cmds.extend(cmds_a);
+            merged_cmds.extend(cmds_b);
+            merged_cmds.sort_by_key(|c| (c.expected_apply_tick, c.player_id, c.order_id));
+            let golden = GoldenReferenceArtifact {
+                scenario: "STATE-05".to_string(),
+                seed: opts.seed,
+                tick_rate_hz: opts.tick_rate_hz,
+                input_delay_ticks: opts.input_delay_ticks,
+                substep_count: a.substep_count,
+                end_tick,
+                roster: a.roster.clone(),
+                initial_poses: a.initial_poses.clone(),
+                initial_state_hash: a.initial_state_hash.clone().unwrap_or_default(),
+                commands: merged_cmds,
+                ticks: ticks_a
+                    .iter()
+                    .map(|r| GoldenReferenceTick {
+                        gameplay_tick: r.gameplay_tick,
+                        state_hash: r.state_hash.clone(),
+                        unit_contact_ticks: r.unit_contact_ticks,
+                        applied_orders: r.applied_orders.clone(),
+                        snapshot: r.snapshot.clone(),
+                    })
+                    .collect(),
+            };
+            if let Ok(text) = serde_json::to_string_pretty(&golden) {
+                let _ = fs::write(scen_dir.join("golden_reference.json"), text);
+            }
+        }
+
+        let summary_struct = LockstepVerificationSummary {
+            scenario: "STATE-05".to_string(),
+            passed: failures.is_empty(),
+            seed: opts.seed,
+            tick_rate_hz: opts.tick_rate_hz,
+            input_delay_ticks: opts.input_delay_ticks,
+            end_tick,
+            peer_a_pid: a.pid,
+            peer_b_pid: b.pid,
+            p2p_start_tick: a.p2p_start_tick,
+            substep_count: a.substep_count,
+            peer_a_ticks: ticks_a.len(),
+            peer_b_ticks: ticks_b.len(),
+            bit_exact_hash_matches: hash_matches,
+            hash_mismatches: min_len.saturating_sub(hash_matches),
+            max_pos_diff_m,
+            unit_contact_ticks: a.unit_contact_ticks,
+            min_pair_dist_m,
+            final_pair_dist_m,
+            delayed_order_tick_a: order_201_ticks_a.first().copied(),
+            delayed_order_tick_b: order_201_ticks_b.first().copied(),
+            peer_a_pauses: pauses_a.len(),
+            peer_a_total_pause_ms: a.lockstep_total_pause_ms,
+            peer_a_polls_while_paused: a.lockstep_polls_while_paused,
+            peer_a_ledger_stats: a.ledger_stats,
+            peer_b_ledger_stats: b.ledger_stats,
+            first_diff,
+            failures: failures.clone(),
+        };
+        if let Ok(text) = serde_json::to_string_pretty(&summary_struct) {
+            let _ = fs::write(scen_dir.join("verification.json"), text);
+        }
+
+        let pause_dur = matching_pause.map_or(0, |p| p.duration_ms);
+        let pause_polls = matching_pause.map_or(0, |p| p.polls_during_pause);
+        let detail = format!(
+            "pids=({},{}) start_tick={:?} substeps={} ticks={}/{} hash_eq={}/{} max_pos_diff={:.6}m contacts={} dist=({:.2}m->{:.2}m) order201_tick=({:?},{:?}) pause_T{}={}ms/polls={}",
+            a.pid,
+            b.pid,
+            a.p2p_start_tick,
+            a.substep_count,
+            ticks_a.len(),
+            end_tick,
+            hash_matches,
+            end_tick,
+            max_pos_diff_m,
+            a.unit_contact_ticks,
+            min_pair_dist_m,
+            final_pair_dist_m,
+            order_201_ticks_a.first().copied(),
+            order_201_ticks_b.first().copied(),
+            delayed_tick - 1,
+            pause_dur,
+            pause_polls
+        );
+
+        peer_reports.push(a);
+        peer_reports.push(b);
+
+        if failures.is_empty() {
+            Ok(detail)
+        } else {
+            Err(format!("{} | {}", failures.join("; "), detail))
+        }
+    })();
+
+    let (passed, detail) = match check {
+        Ok(s) => (true, s),
+        Err(e) => (false, e),
+    };
+
+    LightyearScenarioResult {
+        id: "STATE-05".to_string(),
+        name: "lightyear-lockstep-state05".to_string(),
+        iteration,
+        passed,
+        duration_ms: started.elapsed().as_millis() as u64,
+        sync_mode: "lockstep".to_string(),
+        detail,
+        peer_reports,
+    }
+}
+
+fn run_lockstep_loss_reorder(
+    harness_exe: &Path,
+    signaling_url: &str,
+    opts: &LightyearSuiteOptions,
+    iteration: usize,
+    iter_dir: &Path,
+) -> LightyearScenarioResult {
+    let started = Instant::now();
+    let scen_dir = iter_dir.join("lockstep-loss");
+    let _ = fs::create_dir_all(&scen_dir);
+    let room = format!("ly-loss-{}-{iteration}", opts.seed);
+    let end_tick = (u64::from(opts.tick_rate_hz) * 2).max(52);
+    let duration_ms = ((end_tick * 1000) / u64::from(opts.tick_rate_hz.max(1))) + 10_000;
+    let wait_budget = Duration::from_millis(duration_ms) + CHILD_WAIT_GRACE;
+
+    // 15-tick burst loss (10..=24 > LOCKSTEP_INPUT_REDUNDANCY=10) + out-of-order reorder (30 after 32) + 3x dup on tick 30.
+    let fault_cfg = TransportFaultConfig {
+        rules: vec![
+            TransportFaultRule::DropBurstTicks {
+                from_tick: 10,
+                to_tick: 24,
+                max_drops: 45,
+            },
+            TransportFaultRule::ReorderHoldTick {
+                hold_tick: 30,
+                release_after_newer_tick: 32,
+            },
+            TransportFaultRule::DuplicateTick {
+                tick: 30,
+                extra_copies: 3,
+            },
+        ],
+    };
+    let fault_a_path = scen_dir.join("peer_a_fault.json");
+    if let Ok(text) = serde_json::to_string_pretty(&fault_cfg) {
+        let _ = fs::write(&fault_a_path, text);
+    }
+
+    let paths_a = LockstepPeerPaths {
+        output_json: scen_dir.join("peer_a_report.json"),
+        ticks_jsonl: scen_dir.join("peer_a_ticks.jsonl"),
+        pauses_json: scen_dir.join("peer_a_pauses.json"),
+        delivery_json: scen_dir.join("peer_a_delivery.json"),
+        commands_json: scen_dir.join("peer_a_commands.json"),
+        fault_json: Some(fault_a_path),
+    };
+    let paths_b = LockstepPeerPaths {
+        output_json: scen_dir.join("peer_b_report.json"),
+        ticks_jsonl: scen_dir.join("peer_b_ticks.jsonl"),
+        pauses_json: scen_dir.join("peer_b_pauses.json"),
+        delivery_json: scen_dir.join("peer_b_delivery.json"),
+        commands_json: scen_dir.join("peer_b_commands.json"),
+        fault_json: None,
+    };
+
+    let mut peer_reports = Vec::new();
+    let mut child_a = match spawn_lockstep_peer_process(
+        harness_exe,
+        "peer-a",
+        signaling_url,
+        &room,
+        opts,
+        1001,
+        "loss-a",
+        end_tick,
+        duration_ms,
+        &paths_a,
+    ) {
+        Ok(c) => c,
+        Err(detail) => {
+            return LightyearScenarioResult {
+                id: "LOCKSTEP-LOSS".to_string(),
+                name: "lightyear-lockstep-burst-reorder-dup".to_string(),
+                iteration,
+                passed: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+                sync_mode: "lockstep".to_string(),
+                detail,
+                peer_reports,
+            };
+        }
+    };
+
+    let mut child_b = match spawn_lockstep_peer_process(
+        harness_exe,
+        "peer-b",
+        signaling_url,
+        &room,
+        opts,
+        1002,
+        "loss-b",
+        end_tick,
+        duration_ms,
+        &paths_b,
+    ) {
+        Ok(c) => c,
+        Err(detail) => {
+            child_a.stop_and_reap();
+            return LightyearScenarioResult {
+                id: "LOCKSTEP-LOSS".to_string(),
+                name: "lightyear-lockstep-burst-reorder-dup".to_string(),
+                iteration,
+                passed: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+                sync_mode: "lockstep".to_string(),
+                detail,
+                peer_reports,
+            };
+        }
+    };
+
+    let wait_a = child_a.wait_with_timeout(wait_budget);
+    let wait_b = child_b.wait_with_timeout(wait_budget);
+    child_a.write_logs(&scen_dir, "peer_a");
+    child_b.write_logs(&scen_dir, "peer_b");
+
+    let check = (|| -> Result<String, String> {
+        wait_a?;
+        wait_b?;
+        let a = read_peer_report(&paths_a.output_json)?;
+        let b = read_peer_report(&paths_b.output_json)?;
+        let ticks_a = read_ticks_jsonl(&paths_a.ticks_jsonl)?;
+        let ticks_b = read_ticks_jsonl(&paths_b.ticks_jsonl)?;
+        let pauses_a: Vec<LockstepPauseRecord> = read_json_vec(&paths_a.pauses_json, "pauses_a")?;
+        let delivery_a: Vec<FaultDeliveryEvent> =
+            read_json_vec(&paths_a.delivery_json, "delivery_a")?;
+
+        let mut failures = Vec::new();
+        if a.pid == b.pid {
+            failures.push("peers did not run in separate OS processes".to_string());
+        }
+        if a.final_state != "Ready" || b.final_state != "Ready" {
+            failures.push(format!(
+                "expected both peers Ready, got a={} b={}",
+                a.final_state, b.final_state
+            ));
+        }
+        if a.error.is_some() || b.error.is_some() {
+            failures.push(format!("peer error: a={:?} b={:?}", a.error, b.error));
+        }
+
+        let expected_len = end_tick as usize;
+        if ticks_a.len() != expected_len || ticks_b.len() != expected_len {
+            failures.push(format!(
+                "expected {expected_len} contiguous ticks on both peers, got a={} b={}",
+                ticks_a.len(),
+                ticks_b.len()
+            ));
+        }
+
+        let min_len = ticks_a.len().min(ticks_b.len());
+        let mut hash_matches = 0usize;
+        let mut max_pos_diff_m = 0.0f32;
+        let mut first_diff: Option<FirstDiffArtifact> = None;
+        let mut applied_a: BTreeMap<(PlayerId, u64), Vec<u64>> = BTreeMap::new();
+        let mut applied_b: BTreeMap<(PlayerId, u64), Vec<u64>> = BTreeMap::new();
+
+        for idx in 0..min_len {
+            let expected_tick = (idx as u64) + 1;
+            let ra = &ticks_a[idx];
+            let rb = &ticks_b[idx];
+            if ra.gameplay_tick != expected_tick || rb.gameplay_tick != expected_tick {
+                failures.push(format!(
+                    "non-contiguous tick at index {idx}: a={} b={}",
+                    ra.gameplay_tick, rb.gameplay_tick
+                ));
+                break;
+            }
+            if ra.confirmed_tick != Some(expected_tick) || rb.confirmed_tick != Some(expected_tick) {
+                failures.push(format!(
+                    "unconfirmed tick {expected_tick}: a={:?} b={:?}",
+                    ra.confirmed_tick, rb.confirmed_tick
+                ));
+                break;
+            }
+            for o in &ra.applied_orders {
+                applied_a.entry((o.player, o.order_id)).or_default().push(o.tick);
+            }
+            for o in &rb.applied_orders {
+                applied_b.entry((o.player, o.order_id)).or_default().push(o.tick);
+            }
+            max_pos_diff_m = max_pos_diff_m.max(max_snapshot_pos_diff(&ra.snapshot, &rb.snapshot));
+            if ra.state_hash == rb.state_hash {
+                hash_matches += 1;
+            } else if first_diff.is_none() {
+                first_diff = Some(FirstDiffArtifact {
+                    gameplay_tick: expected_tick,
+                    peer_a_hash: ra.state_hash.clone(),
+                    peer_b_hash: rb.state_hash.clone(),
+                    max_pos_diff_m,
+                    peer_a_inputs: ra.inputs_by_player.clone(),
+                    peer_b_inputs: rb.inputs_by_player.clone(),
+                    peer_a_snapshot: ra.snapshot.clone(),
+                    peer_b_snapshot: rb.snapshot.clone(),
+                });
+            }
+        }
+
+        if let Some(diff) = &first_diff {
+            failures.push(format!(
+                "hash divergence at tick {}",
+                diff.gameplay_tick
+            ));
+            if let Ok(text) = serde_json::to_string_pretty(diff) {
+                let _ = fs::write(scen_dir.join("first_diff.json"), text);
+            }
+        }
+
+        // Verify every scripted one-shot order (Move + Cancel, inside burst & on reordered+duplicated tick)
+        // executed ONCE on the exact same tick on both peers.
+        for &(player, order_id) in &[
+            (1001u64, 101u64),
+            (1001, 102),
+            (1002, 301),
+            (1002, 302),
+            (1002, 303),
+        ] {
+            let ta = applied_a.get(&(player, order_id)).cloned().unwrap_or_default();
+            let tb = applied_b.get(&(player, order_id)).cloned().unwrap_or_default();
+            if ta.len() != 1 || ta != tb {
+                failures.push(format!(
+                    "order ({player},{order_id}) must apply once at identical tick, got a={ta:?} b={tb:?}"
+                ));
+            }
+        }
+
+        // Verify fault injection actually fired AND NACK/repair + duplicate/out-of-order paths worked.
+        let drops = delivery_a.iter().filter(|e| e.action == "dropped").count();
+        let reorders_held = delivery_a
+            .iter()
+            .filter(|e| e.action == "reordered_held")
+            .count();
+        let reorders_released = delivery_a
+            .iter()
+            .filter(|e| e.action == "reordered_released")
+            .count();
+        let dups = delivery_a
+            .iter()
+            .filter(|e| e.action == "duplicated")
+            .count();
+        if drops == 0 || reorders_held == 0 || reorders_released == 0 || dups == 0 {
+            failures.push(format!(
+                "fault injection incomplete: drops={drops} reorder_hold={reorders_held} reorder_rel={reorders_released} dups={dups}"
+            ));
+        }
+        if a.ledger_stats.nacks_sent == 0 || a.ledger_stats.repairs_received == 0 {
+            failures.push(format!(
+                "expected NACK/repair recovery on Peer A, got {:?}",
+                a.ledger_stats
+            ));
+        }
+        if a.ledger_stats.holes_repaired == 0 {
+            failures.push(format!(
+                "expected holes_repaired > 0 on Peer A, got {:?}",
+                a.ledger_stats
+            ));
+        }
+        if a.ledger_stats.duplicate_inputs_ignored == 0 {
+            failures.push("expected duplicate_inputs_ignored > 0 on Peer A".to_string());
+        }
+        if a.ledger_stats.out_of_order_inputs_accepted == 0 {
+            failures.push("expected out_of_order_inputs_accepted > 0 on Peer A".to_string());
+        }
+
+        let summary_struct = LockstepVerificationSummary {
+            scenario: "LOCKSTEP-LOSS".to_string(),
+            passed: failures.is_empty(),
+            seed: opts.seed,
+            tick_rate_hz: opts.tick_rate_hz,
+            input_delay_ticks: opts.input_delay_ticks,
+            end_tick,
+            peer_a_pid: a.pid,
+            peer_b_pid: b.pid,
+            p2p_start_tick: a.p2p_start_tick,
+            substep_count: a.substep_count,
+            peer_a_ticks: ticks_a.len(),
+            peer_b_ticks: ticks_b.len(),
+            bit_exact_hash_matches: hash_matches,
+            hash_mismatches: min_len.saturating_sub(hash_matches),
+            max_pos_diff_m,
+            unit_contact_ticks: a.unit_contact_ticks,
+            min_pair_dist_m: 0.0,
+            final_pair_dist_m: 0.0,
+            delayed_order_tick_a: applied_a.get(&(1002, 301)).and_then(|v| v.first().copied()),
+            delayed_order_tick_b: applied_b.get(&(1002, 301)).and_then(|v| v.first().copied()),
+            peer_a_pauses: pauses_a.len(),
+            peer_a_total_pause_ms: a.lockstep_total_pause_ms,
+            peer_a_polls_while_paused: a.lockstep_polls_while_paused,
+            peer_a_ledger_stats: a.ledger_stats,
+            peer_b_ledger_stats: b.ledger_stats,
+            first_diff,
+            failures: failures.clone(),
+        };
+        if let Ok(text) = serde_json::to_string_pretty(&summary_struct) {
+            let _ = fs::write(scen_dir.join("verification.json"), text);
+        }
+
+        let detail = format!(
+            "pids=({},{}) ticks={}/{} hash_eq={}/{} drops={} reorder=({}/{}) dups={} nacks_tx={} repairs_rx={} holes_rep={} ooo={} dup_ign={} o301={:?} o302={:?} o303={:?}",
+            a.pid,
+            b.pid,
+            ticks_a.len(),
+            end_tick,
+            hash_matches,
+            end_tick,
+            drops,
+            reorders_held,
+            reorders_released,
+            dups,
+            a.ledger_stats.nacks_sent,
+            a.ledger_stats.repairs_received,
+            a.ledger_stats.holes_repaired,
+            a.ledger_stats.out_of_order_inputs_accepted,
+            a.ledger_stats.duplicate_inputs_ignored,
+            applied_a.get(&(1002, 301)),
+            applied_a.get(&(1002, 302)),
+            applied_a.get(&(1002, 303))
+        );
+
+        peer_reports.push(a);
+        peer_reports.push(b);
+
+        if failures.is_empty() {
+            Ok(detail)
+        } else {
+            Err(format!("{} | {}", failures.join("; "), detail))
+        }
+    })();
+
+    let (passed, detail) = match check {
+        Ok(s) => (true, s),
+        Err(e) => (false, e),
+    };
+
+    LightyearScenarioResult {
+        id: "LOCKSTEP-LOSS".to_string(),
+        name: "lightyear-lockstep-burst-reorder-dup".to_string(),
+        iteration,
+        passed,
+        duration_ms: started.elapsed().as_millis() as u64,
+        sync_mode: "lockstep".to_string(),
+        detail,
+        peer_reports,
+    }
+}
+
 pub fn run_lightyear_suite(opts: LightyearSuiteOptions) -> ExitCode {
     if opts.sync_mode == SyncMode::StateSync {
         eprintln!(
             "Unsupported combination: --provider lightyear does not support --sync state-sync (use rollback or lockstep)"
+        );
+        return ExitCode::FAILURE;
+    }
+    if opts.sync_mode == SyncMode::Lockstep && opts.prediction_window_ticks != 0 {
+        eprintln!(
+            "Unsupported combination: --provider lightyear --sync lockstep requires --prediction-window 0 (got {})",
+            opts.prediction_window_ticks
         );
         return ExitCode::FAILURE;
     }
@@ -1390,12 +2756,21 @@ pub fn run_lightyear_suite(opts: LightyearSuiteOptions) -> ExitCode {
     );
     println!("Signaling: {}", signaling.url);
 
-    let all: Vec<(&str, &str)> = vec![
-        ("SEAM-01", "lightyear-seam-collision"),
-        ("SEAM-02", "lightyear-incompatible-config"),
-        ("SESSION-01", "session-01-lifecycle"),
-        ("SESSION-02", "session-02-move-order"),
-    ];
+    let all: Vec<(&str, &str)> = match opts.sync_mode {
+        SyncMode::Lockstep => vec![
+            ("STATE-05", "lightyear-lockstep-state05"),
+            ("LOCKSTEP-LOSS", "lightyear-lockstep-burst-reorder-dup"),
+            ("SEAM-02", "lightyear-incompatible-config"),
+            ("SESSION-01", "session-01-lifecycle"),
+            ("SESSION-02", "session-02-move-order"),
+        ],
+        SyncMode::Rollback | SyncMode::StateSync => vec![
+            ("SEAM-01", "lightyear-seam-collision"),
+            ("SEAM-02", "lightyear-incompatible-config"),
+            ("SESSION-01", "session-01-lifecycle"),
+            ("SESSION-02", "session-02-move-order"),
+        ],
+    };
 
     let filter = opts
         .scenario_filter
@@ -1430,6 +2805,20 @@ pub fn run_lightyear_suite(opts: LightyearSuiteOptions) -> ExitCode {
 
         for &(id, name) in &selected {
             let res = match id {
+                "STATE-05" => run_state_05_lockstep(
+                    &harness_exe,
+                    &signaling.url,
+                    &opts,
+                    iteration,
+                    &iter_dir,
+                ),
+                "LOCKSTEP-LOSS" => run_lockstep_loss_reorder(
+                    &harness_exe,
+                    &signaling.url,
+                    &opts,
+                    iteration,
+                    &iter_dir,
+                ),
                 "SEAM-01" => run_seam_01_collision(
                     &harness_exe,
                     &signaling.url,

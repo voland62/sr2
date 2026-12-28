@@ -40,9 +40,11 @@ function parseArgs(argv) {
     tickRateHz: 15,
     inputDelayTicks: 1,
     predictionWindowTicks: 8,
+    predictionWindowExplicit: false,
     hideDelayMs: 2500,
     hideDurationMs: 3500,
-    seed: 0x5eed1601,
+    seed: 12345,
+    endTick: 48,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -58,16 +60,24 @@ function parseArgs(argv) {
       opts.inputDelayTicks = Number.parseInt(argv[++i], 10);
     } else if (arg === "--prediction-window" && argv[i + 1]) {
       opts.predictionWindowTicks = Number.parseInt(argv[++i], 10);
+      opts.predictionWindowExplicit = true;
     } else if (arg === "--hide-duration-ms" && argv[i + 1]) {
       opts.hideDurationMs = Number.parseInt(argv[++i], 10);
+    } else if (arg === "--seed" && argv[i + 1]) {
+      opts.seed = Number.parseInt(argv[++i], 10);
+    } else if (arg === "--end-tick" && argv[i + 1]) {
+      opts.endTick = Number.parseInt(argv[++i], 10);
     } else if (arg === "-h" || arg === "--help") {
       console.log(
-        "Usage: node scripts/test-web-linux-lightyear.mjs [--artifacts-dir <dir>] [--scenario WEB-LINUX-01|WEB-LINUX-02]"
+        "Usage: node scripts/test-web-linux-lightyear.mjs [--artifacts-dir <dir>] [--scenario WEB-LINUX-01|WEB-LINUX-02|WEB-LINUX-LOCKSTEP] [--sync rollback|lockstep]"
       );
       process.exit(0);
     } else {
       throw new Error(`Unknown option: ${arg}`);
     }
+  }
+  if (opts.syncMode === "lockstep" && !opts.predictionWindowExplicit) {
+    opts.predictionWindowTicks = 0;
   }
   return opts;
 }
@@ -293,6 +303,11 @@ function spawnNativeLinuxPeer({
   durationMs,
   outputJson,
   samplesJson,
+  seed = null,
+  playerId = null,
+  endTick = null,
+  ticksJsonl = null,
+  pausesJson = null,
 }) {
   const args = [
     "lightyear-peer",
@@ -321,6 +336,21 @@ function spawnNativeLinuxPeer({
     "--samples-json",
     samplesJson,
   ];
+  if (seed !== null) {
+    args.push("--seed", String(seed));
+  }
+  if (playerId !== null) {
+    args.push("--player-id", String(playerId));
+  }
+  if (endTick !== null) {
+    args.push("--end-tick", String(endTick));
+  }
+  if (ticksJsonl !== null) {
+    args.push("--ticks-jsonl", ticksJsonl);
+  }
+  if (pausesJson !== null) {
+    args.push("--pauses-json", pausesJson);
+  }
   const child = spawn(harnessBin, args, { stdio: ["ignore", "pipe", "pipe"] });
   let stdout = "";
   let stderr = "";
@@ -980,6 +1010,195 @@ async function runWebLinux02({ webServer, signalingUrl, opts, runDir }) {
   }
 }
 
+async function runWebLinuxLockstep({ webServer, signalingUrl, opts, runDir }) {
+  const scenDir = path.join(runDir, "web-linux-lockstep");
+  fs.mkdirSync(scenDir, { recursive: true });
+  const room = `ly-weblinux-lockstep-${opts.seed}-${Date.now() % 100000}`;
+  const endTick = Math.max(opts.endTick, Math.floor(opts.tickRateHz * 4));
+  const webDurationMs = Math.max(12000, Math.ceil((endTick / opts.tickRateHz) * 1000) + 8000);
+  const linuxDurationMs = webDurationMs + 4000;
+  const linuxReportPath = path.join(scenDir, "linux_peer.json");
+  const linuxSamplesPath = path.join(scenDir, "linux_samples.json");
+  const linuxTicksPath = path.join(scenDir, "linux_ticks.jsonl");
+  const linuxPausesPath = path.join(scenDir, "linux_pauses.json");
+
+  webServer.resetWaiters();
+  const startedAt = Date.now();
+
+  const linuxPeer = spawnNativeLinuxPeer({
+    name: "linux-peer",
+    signalingUrl,
+    room,
+    opts,
+    script: "web-linux-lockstep-a",
+    durationMs: linuxDurationMs,
+    outputJson: linuxReportPath,
+    samplesJson: linuxSamplesPath,
+    seed: opts.seed,
+    playerId: "1001",
+    endTick,
+    ticksJsonl: linuxTicksPath,
+    pausesJson: linuxPausesPath,
+  });
+
+  const peerUrl =
+    `http://127.0.0.1:${webServer.port}/lightyear-web-peer.html` +
+    `?name=web-peer&signaling=${encodeURIComponent(signalingUrl)}&room=${encodeURIComponent(room)}` +
+    `&sync=lockstep&hz=${opts.tickRateHz}&delay=${opts.inputDelayTicks}&window=0` +
+    `&seed=${opts.seed}&playerId=1002&endTick=${endTick}&script=web-linux-lockstep-b&durationMs=${webDurationMs}`;
+
+  const chrome = launchChrome({ url: peerUrl, enableCdp: false });
+  const waitBudgetMs = linuxDurationMs + 18000;
+
+  try {
+    const [webPayload, linuxExit] = await Promise.all([
+      webServer.waitForReport(waitBudgetMs),
+      linuxPeer.wait(waitBudgetMs),
+    ]);
+
+    const webReport = webPayload.report;
+    const webLockstepTicks = Array.isArray(webPayload.lockstep_tick_records)
+      ? webPayload.lockstep_tick_records
+      : [];
+    const webLockstepPauses = Array.isArray(webPayload.lockstep_pauses)
+      ? webPayload.lockstep_pauses
+      : [];
+
+    fs.writeFileSync(path.join(scenDir, "web_peer.json"), JSON.stringify(webReport, null, 2));
+    fs.writeFileSync(
+      path.join(scenDir, "web_ticks.jsonl"),
+      webLockstepTicks.map((r) => JSON.stringify(r)).join("\n") + (webLockstepTicks.length ? "\n" : "")
+    );
+    fs.writeFileSync(path.join(scenDir, "web_pauses.json"), JSON.stringify(webLockstepPauses, null, 2));
+    fs.writeFileSync(path.join(scenDir, "linux_stdout.log"), linuxExit.stdout);
+    fs.writeFileSync(path.join(scenDir, "linux_stderr.log"), linuxExit.stderr);
+
+    const linuxReport = JSON.parse(fs.readFileSync(linuxReportPath, "utf8"));
+    const linuxTicksRaw = fs.existsSync(linuxTicksPath) ? fs.readFileSync(linuxTicksPath, "utf8") : "";
+    const linuxLockstepTicks = linuxTicksRaw
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .map((l) => JSON.parse(l));
+
+    const failures = [];
+    if (webReport.error) failures.push(`web error: ${webReport.error}`);
+    if (linuxReport.error) failures.push(`linux error: ${linuxReport.error}`);
+    if (webReport.final_state !== "Ready") failures.push(`web final_state=${webReport.final_state}`);
+    if (linuxReport.final_state !== "Ready") failures.push(`linux final_state=${linuxReport.final_state}`);
+    if (webReport.local_player_id !== "1002" || linuxReport.local_player_id_str !== "1001") {
+      failures.push(`unexpected player ids: web=${webReport.local_player_id} linux=${linuxReport.local_player_id_str}`);
+    }
+    if (!arraysEqual(webReport.roster, ["1001", "1002"]) || !arraysEqual(linuxReport.roster_str, ["1001", "1002"])) {
+      failures.push(`roster mismatch: web=${JSON.stringify(webReport.roster)} linux=${JSON.stringify(linuxReport.roster_str)}`);
+    }
+    if (!webReport.initial_state_hash || webReport.initial_state_hash !== linuxReport.initial_state_hash) {
+      failures.push(`initial_state_hash mismatch: web=${webReport.initial_state_hash} linux=${linuxReport.initial_state_hash}`);
+    }
+    if (!webReport.p2p_started || !linuxReport.p2p_started || webReport.p2p_start_tick !== linuxReport.p2p_start_tick || !(webReport.p2p_start_tick > 0)) {
+      failures.push(`p2p_start_tick mismatch or zero: web=${webReport.p2p_start_tick} linux=${linuxReport.p2p_start_tick}`);
+    }
+    if (!(webReport.ch0_rx_packets > 0 && linuxReport.ch0_rx_packets > 0 && webReport.ch1_rx_messages >= 2 && linuxReport.ch1_rx_messages >= 2)) {
+      failures.push("missing real ch0/ch1 WebRTC traffic");
+    }
+    if (webLockstepTicks.length !== endTick || linuxLockstepTicks.length !== endTick) {
+      failures.push(`expected ${endTick} contiguous ticks on both peers, got web=${webLockstepTicks.length} linux=${linuxLockstepTicks.length}`);
+    }
+
+    let hashMatches = 0;
+    let maxPosDiffM = 0;
+    let firstDiff = null;
+    let minPairDistM = Infinity;
+    let finalPairDistM = 0;
+    const minLen = Math.min(webLockstepTicks.length, linuxLockstepTicks.length);
+    for (let idx = 0; idx < minLen; idx += 1) {
+      const wt = webLockstepTicks[idx];
+      const lt = linuxLockstepTicks[idx];
+      const expectedTick = idx + 1;
+      if (wt.gameplay_tick !== expectedTick || lt.gameplay_tick !== expectedTick) {
+        failures.push(`non-contiguous gameplay tick at index ${idx}: web=${wt.gameplay_tick} linux=${lt.gameplay_tick}`);
+        break;
+      }
+      if (wt.confirmed_tick !== expectedTick || lt.confirmed_tick !== expectedTick) {
+        failures.push(`unconfirmed lockstep tick ${expectedTick}: web=${wt.confirmed_tick} linux=${lt.confirmed_tick}`);
+        break;
+      }
+      const lMap = new Map(lt.snapshot.players.map((p) => [String(p.id), p]));
+      let tickMaxDiff = 0;
+      for (const wp of wt.snapshot.players) {
+        const lp = lMap.get(String(wp.id));
+        if (!lp) continue;
+        const d = Math.hypot(
+          wp.position[0] - lp.position[0],
+          wp.position[1] - lp.position[1],
+          wp.position[2] - lp.position[2]
+        );
+        tickMaxDiff = Math.max(tickMaxDiff, d);
+      }
+      maxPosDiffM = Math.max(maxPosDiffM, tickMaxDiff);
+      if (wt.snapshot.players.length === 2) {
+        const p0 = wt.snapshot.players[0];
+        const p1 = wt.snapshot.players[1];
+        const dist = Math.hypot(p0.position[0] - p1.position[0], p0.position[2] - p1.position[2]);
+        minPairDistM = Math.min(minPairDistM, dist);
+        finalPairDistM = dist;
+      }
+      if (wt.state_hash === lt.state_hash) {
+        hashMatches += 1;
+      } else if (!firstDiff) {
+        firstDiff = {
+          gameplay_tick: expectedTick,
+          web_hash: wt.state_hash,
+          linux_hash: lt.state_hash,
+          max_pos_diff_m: Number(tickMaxDiff.toFixed(6)),
+          web_players: wt.snapshot.players,
+          linux_players: lt.snapshot.players,
+        };
+      }
+    }
+    if (firstDiff) {
+      failures.push(
+        `bit-exact Lockstep hash divergence at tick ${firstDiff.gameplay_tick}: web=${firstDiff.web_hash.slice(0, 12)} linux=${firstDiff.linux_hash.slice(0, 12)} max_pos_diff=${firstDiff.max_pos_diff_m}m`
+      );
+      fs.writeFileSync(path.join(scenDir, "first_diff.json"), JSON.stringify(firstDiff, null, 2));
+    }
+    if (!(webReport.unit_contact_ticks > 0 && webReport.unit_contact_ticks === linuxReport.unit_contact_ticks)) {
+      failures.push(`expected identical positive Avian contact ticks: web=${webReport.unit_contact_ticks} linux=${linuxReport.unit_contact_ticks}`);
+    }
+    if (!(finalPairDistM >= minPairDistM + 1.0)) {
+      failures.push(`expected post-collision separation >= 1.0m, got min=${minPairDistM.toFixed(2)}m final=${finalPairDistM.toFixed(2)}m`);
+    }
+
+    const comparison = {
+      end_tick: endTick,
+      web_tick_count: webLockstepTicks.length,
+      linux_tick_count: linuxLockstepTicks.length,
+      bit_exact_hash_matches: hashMatches,
+      hash_mismatches: minLen - hashMatches,
+      max_pos_diff_m: Number(maxPosDiffM.toFixed(6)),
+      min_pair_dist_m: Number(minPairDistM.toFixed(4)),
+      final_pair_dist_m: Number(finalPairDistM.toFixed(4)),
+      unit_contact_ticks: { web: webReport.unit_contact_ticks, linux: linuxReport.unit_contact_ticks },
+      first_diff: firstDiff,
+    };
+    fs.writeFileSync(path.join(scenDir, "lockstep_comparison.json"), JSON.stringify(comparison, null, 2));
+
+    return {
+      id: "WEB-LINUX-LOCKSTEP",
+      name: "browser-wasm-linux-strict-lockstep",
+      passed: failures.length === 0,
+      duration_ms: Date.now() - startedAt,
+      room,
+      failures,
+      comparison,
+      web_peer: webReport,
+      linux_peer: linuxReport,
+    };
+  } finally {
+    await Promise.all([chrome.cleanup(), stopChild(linuxPeer.child)]);
+  }
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
 
@@ -1025,10 +1244,21 @@ async function main() {
   console.log(`Signaling: ${signaling.url} | Static: http://127.0.0.1:${webServer.port}`);
 
   try {
-    const scenarios = [
+    const defaultScenarios =
+      opts.syncMode === "lockstep"
+        ? [{ id: "WEB-LINUX-LOCKSTEP", fn: runWebLinuxLockstep }]
+        : [
+            { id: "WEB-LINUX-01", fn: runWebLinux01 },
+            { id: "WEB-LINUX-02", fn: runWebLinux02 },
+          ];
+    const allScenarios = [
       { id: "WEB-LINUX-01", fn: runWebLinux01 },
       { id: "WEB-LINUX-02", fn: runWebLinux02 },
-    ].filter((s) => !opts.scenario || s.id === opts.scenario);
+      { id: "WEB-LINUX-LOCKSTEP", fn: runWebLinuxLockstep },
+    ];
+    const scenarios = opts.scenario
+      ? allScenarios.filter((s) => s.id === opts.scenario)
+      : defaultScenarios;
 
     if (scenarios.length === 0) {
       throw new Error(`No scenario matched --scenario ${opts.scenario}`);
@@ -1039,7 +1269,17 @@ async function main() {
         const res = await s.fn({ webServer, signalingUrl: signaling.url, opts, runDir });
         results.push(res);
         const tag = res.passed ? "PASS" : "FAIL";
-        if (res.id === "WEB-LINUX-01") {
+        if (res.id === "WEB-LINUX-LOCKSTEP") {
+          const w = res.web_peer;
+          const l = res.linux_peer;
+          const c = res.comparison;
+          console.log(
+            `  [${tag}] ${res.id} (${res.duration_ms} ms) — ticks=(${c.web_tick_count},${c.linux_tick_count})/${c.end_tick} ` +
+              `hash_eq=${c.bit_exact_hash_matches}/${c.end_tick} mismatches=${c.hash_mismatches} max_pos_diff=${c.max_pos_diff_m}m ` +
+              `contacts=(${w.unit_contact_ticks},${l.unit_contact_ticks}) dist=(min=${c.min_pair_dist_m}m->final=${c.final_pair_dist_m}m) ` +
+              `pauses=(web=${w.lockstep_pause_count}/${w.lockstep_total_pause_ms}ms,linux=${l.lockstep_pause_count}/${l.lockstep_total_pause_ms}ms)`
+          );
+        } else if (res.id === "WEB-LINUX-01") {
           const w = res.web_peer;
           const l = res.linux_peer;
           const ct = res.common_ticks_summary;

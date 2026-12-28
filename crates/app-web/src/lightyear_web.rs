@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use sr2_networking::{LightyearAvianSession, LightyearSessionConfig};
+use sr2_networking::{LedgerStats, LightyearAvianSession, LightyearSessionConfig};
 use sr2_protocol::MoveInput;
 use sr2_protocol::session::{Command, GameEvent, GameSession, SyncMode};
 use wasm_bindgen::prelude::*;
@@ -22,6 +22,8 @@ struct WebLightyearConfig {
     p2p_start_delay_ticks: u16,
     handshake_timeout_ms: u64,
     protocol_version_override: Option<u32>,
+    room_seed_override: Option<u64>,
+    player_id_override: Option<String>,
 }
 
 impl Default for WebLightyearConfig {
@@ -36,6 +38,8 @@ impl Default for WebLightyearConfig {
             p2p_start_delay_ticks: 10,
             handshake_timeout_ms: 12_000,
             protocol_version_override: None,
+            room_seed_override: None,
+            player_id_override: None,
         }
     }
 }
@@ -79,6 +83,13 @@ struct ObservedSessionState {
     ch1_rx_messages: u64,
     ch1_tx_bytes: u64,
     ch1_rx_bytes: u64,
+    substep_count: u32,
+    lockstep_paused: bool,
+    lockstep_waiting_for_tick: Option<u64>,
+    lockstep_pause_count: usize,
+    lockstep_total_pause_ms: u64,
+    lockstep_polls_while_paused: u64,
+    ledger_stats: LedgerStats,
     state_hash: Option<String>,
     players: Vec<ObservedPlayer>,
 }
@@ -124,6 +135,12 @@ impl WebLightyearSession {
             })?
         };
         let sync_mode = parse_sync_mode(&cfg.sync_mode)?;
+        let player_id_override = match cfg.player_id_override.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => Some(raw.trim().parse::<u64>().map_err(|e| {
+                JsValue::from_str(&format!("Invalid player_id_override '{raw}': {e}"))
+            })?),
+            _ => None,
+        };
         let session_config = LightyearSessionConfig {
             signaling_url: cfg.signaling_url,
             sync_mode,
@@ -134,6 +151,8 @@ impl WebLightyearSession {
             p2p_start_delay_ticks: cfg.p2p_start_delay_ticks,
             handshake_timeout: Duration::from_millis(cfg.handshake_timeout_ms),
             protocol_version_override: cfg.protocol_version_override,
+            room_seed_override: cfg.room_seed_override,
+            player_id_override,
             ..Default::default()
         };
         Ok(Self {
@@ -270,10 +289,26 @@ impl WebLightyearSession {
             ch1_rx_messages: diag.traffic.ch1_rx_messages,
             ch1_tx_bytes: diag.traffic.ch1_tx_bytes,
             ch1_rx_bytes: diag.traffic.ch1_rx_bytes,
+            substep_count: diag.substep_count,
+            lockstep_paused: diag.lockstep_paused,
+            lockstep_waiting_for_tick: diag.lockstep_waiting_for_tick,
+            lockstep_pause_count: diag.lockstep_pause_count,
+            lockstep_total_pause_ms: diag.lockstep_total_pause_ms,
+            lockstep_polls_while_paused: diag.lockstep_polls_while_paused,
+            ledger_stats: diag.ledger_stats,
             state_hash: diag.state_hash,
             players,
         };
         serde_json::to_string(&observed).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    pub fn lockstep_tick_records_json(&self) -> String {
+        serde_json::to_string(self.session.lockstep_tick_records())
+            .unwrap_or_else(|_| "[]".to_string())
+    }
+
+    pub fn lockstep_pauses_json(&self) -> String {
+        serde_json::to_string(&self.session.lockstep_pauses()).unwrap_or_else(|_| "[]".to_string())
     }
 
     pub fn leave(&mut self) {

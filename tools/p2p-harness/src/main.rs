@@ -392,6 +392,16 @@ fn parse_and_run_suite(args: &[String]) -> ExitCode {
                 );
                 return ExitCode::FAILURE;
             }
+            let prediction_window_ticks = prediction_window_override.unwrap_or(match sync_mode {
+                SyncMode::Lockstep => 0,
+                SyncMode::Rollback | SyncMode::StateSync => 8,
+            });
+            if sync_mode == SyncMode::Lockstep && prediction_window_ticks != 0 {
+                eprintln!(
+                    "Unsupported combination: --provider lightyear --sync lockstep requires --prediction-window 0 (got {prediction_window_ticks})"
+                );
+                return ExitCode::FAILURE;
+            }
             if mode_override == Some(ModeChoice::InProcess) {
                 eprintln!(
                     "Unsupported combination: --provider lightyear runs independent OS processes only (use --mode process or omit --mode)"
@@ -400,24 +410,45 @@ fn parse_and_run_suite(args: &[String]) -> ExitCode {
             }
             if !reference_only_flags_used.is_empty() {
                 eprintln!(
-                    "Unsupported option(s) for --provider lightyear in KP-1: {}",
+                    "Unsupported option(s) for --provider lightyear: {}",
                     reference_only_flags_used.join(", ")
                 );
                 return ExitCode::FAILURE;
             }
             if list_only {
-                println!(
-                    "SEAM-01    lightyear-seam-collision                     peers=2 — 2-process ch0/ch1 handshake, bidirectional movement & Avian collision"
-                );
-                println!(
-                    "SEAM-02    lightyear-incompatible-config                peers=2 — 2-process ch1 config mismatch rejected before P2PStart"
-                );
-                println!(
-                    "SESSION-01 session-01-lifecycle                         peers=2 — sr2_session_contract::Case::lifecycle on live Lightyear+Avian pair"
-                );
-                println!(
-                    "SESSION-02 session-02-move-order                        peers=2 — sr2_session_contract::Case::move_order on live Lightyear+Avian pair"
-                );
+                match sync_mode {
+                    SyncMode::Lockstep => {
+                        println!(
+                            "STATE-05       lightyear-lockstep-state05               peers=2 — 2-process strict Lockstep collision, separation, delayed B->A order, pause & bit-exact hashes"
+                        );
+                        println!(
+                            "LOCKSTEP-LOSS  lightyear-lockstep-burst-reorder-dup     peers=2 — 2-process strict Lockstep burst loss (>redundancy), reorder, duplicates & NACK repair"
+                        );
+                        println!(
+                            "SEAM-02        lightyear-incompatible-config            peers=2 — 2-process ch1 config mismatch rejected before P2PStart"
+                        );
+                        println!(
+                            "SESSION-01     session-01-lifecycle                     peers=2 — sr2_session_contract::Case::lifecycle on live Lockstep pair"
+                        );
+                        println!(
+                            "SESSION-02     session-02-move-order                    peers=2 — sr2_session_contract::Case::move_order on live Lockstep pair"
+                        );
+                    }
+                    SyncMode::Rollback | SyncMode::StateSync => {
+                        println!(
+                            "SEAM-01    lightyear-seam-collision                     peers=2 — 2-process ch0/ch1 handshake, bidirectional movement & Avian collision"
+                        );
+                        println!(
+                            "SEAM-02    lightyear-incompatible-config                peers=2 — 2-process ch1 config mismatch rejected before P2PStart"
+                        );
+                        println!(
+                            "SESSION-01 session-01-lifecycle                         peers=2 — sr2_session_contract::Case::lifecycle on live Lightyear+Avian pair"
+                        );
+                        println!(
+                            "SESSION-02 session-02-move-order                        peers=2 — sr2_session_contract::Case::move_order on live Lightyear+Avian pair"
+                        );
+                    }
+                }
                 return ExitCode::SUCCESS;
             }
             #[cfg(feature = "net-lightyear")]
@@ -427,7 +458,7 @@ fn parse_and_run_suite(args: &[String]) -> ExitCode {
                     scenario_filter: scenario_opt.or(positional_opt),
                     tick_rate_hz,
                     input_delay_ticks: input_delay_override.unwrap_or(1),
-                    prediction_window_ticks: prediction_window_override.unwrap_or(8),
+                    prediction_window_ticks,
                     seed,
                     repeat,
                     save_artifacts,
@@ -443,7 +474,7 @@ fn parse_and_run_suite(args: &[String]) -> ExitCode {
                     repeat,
                     tick_rate_hz,
                     input_delay_override,
-                    prediction_window_override,
+                    prediction_window_ticks,
                     save_artifacts,
                     artifacts_root,
                 );

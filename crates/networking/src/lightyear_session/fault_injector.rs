@@ -302,7 +302,49 @@ impl TransportFaultInjector {
                 }
             }
 
-            // Deliver this message normally (and check if it should be duplicated).
+            // Deliver this message (and if it triggers a ReorderHoldTick release, strip the held
+            // tick from this newer batch's redundant copy so the held older packet genuinely fills
+            // an out-of-order hole when released right after).
+            let mut msg_to_deliver = msg.clone();
+            let mut stripped_ticks: Vec<u64> = Vec::new();
+            if let Some(&max_tick) = ticks.iter().max()
+                && !self.reorder_held.is_empty()
+                && let Sr2LockstepWireMsg::InputBatch { entries, .. } = &mut msg_to_deliver
+            {
+                let ticks_to_strip: Vec<u64> = self
+                    .config
+                    .rules
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(rule_idx, rule)| match rule {
+                        TransportFaultRule::ReorderHoldTick {
+                            hold_tick,
+                            release_after_newer_tick,
+                        } if !self
+                            .reorder_rule_released
+                            .get(&rule_idx)
+                            .copied()
+                            .unwrap_or(false)
+                            && max_tick >= *release_after_newer_tick =>
+                        {
+                            Some(*hold_tick)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if !ticks_to_strip.is_empty() {
+                    entries.retain(|(t, _)| {
+                        if ticks_to_strip.contains(t) {
+                            stripped_ticks.push(*t);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+            }
+            let delivered_ticks = msg_to_deliver.contained_ticks();
+
             let mut extra_dups = 0u8;
             if is_input_payload {
                 for (rule_idx, rule) in self.config.rules.iter().enumerate() {
@@ -317,26 +359,33 @@ impl TransportFaultInjector {
                 }
             }
 
+            let delivery_detail = if stripped_ticks.is_empty() {
+                "normal delivery".to_string()
+            } else {
+                format!(
+                    "newer packet delivered before older held tick(s) {stripped_ticks:?}"
+                )
+            };
             self.record(
                 now,
                 from_player,
                 "delivered",
-                &msg,
-                ticks.clone(),
-                "normal delivery".to_string(),
+                &msg_to_deliver,
+                delivered_ticks.clone(),
+                delivery_detail,
             );
-            ready.push((from_player, msg.clone()));
+            ready.push((from_player, msg_to_deliver.clone()));
 
             for copy_idx in 1..=extra_dups {
                 self.record(
                     now,
                     from_player,
                     "duplicated",
-                    &msg,
-                    ticks.clone(),
+                    &msg_to_deliver,
+                    delivered_ticks.clone(),
                     format!("injected duplicate #{copy_idx}/{extra_dups}"),
                 );
-                ready.push((from_player, msg.clone()));
+                ready.push((from_player, msg_to_deliver.clone()));
             }
 
             // If this delivered packet satisfies any ReorderHoldTick trigger, release held older packets AFTER it.
