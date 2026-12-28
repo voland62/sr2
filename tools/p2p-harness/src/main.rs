@@ -1,16 +1,27 @@
+#[cfg(feature = "net-reference")]
 #[allow(dead_code)]
 mod assertions;
+#[cfg(feature = "net-reference")]
 mod bot;
+#[cfg(feature = "net-reference")]
 #[allow(dead_code)]
 mod cluster;
+#[cfg(feature = "net-lightyear")]
+mod lightyear_suite;
+#[cfg(feature = "net-reference")]
 #[allow(dead_code)]
 mod network_profile;
+#[cfg(feature = "net-reference")]
 #[allow(dead_code)]
 mod observer;
+#[cfg(feature = "net-reference")]
 mod peer;
+#[cfg(feature = "net-reference")]
 mod runner;
+#[cfg(feature = "net-reference")]
 #[allow(dead_code)]
 mod scenarios;
+#[cfg(feature = "net-reference")]
 #[allow(dead_code)]
 mod state_diff;
 
@@ -18,14 +29,59 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::cluster::ExecutionMode;
-use crate::network_profile::{ImpairmentMode, NetworkProfile};
-use crate::runner::RunnerConfig;
+use sr2_protocol::session::SyncMode;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProviderChoice {
+    Reference,
+    Lightyear,
+}
+
+impl ProviderChoice {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "reference" | "ref" => Ok(Self::Reference),
+            "lightyear" | "ly" => Ok(Self::Lightyear),
+            other => Err(format!(
+                "unknown --provider '{other}' (expected: reference, lightyear)"
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModeChoice {
+    InProcess,
+    Process,
+}
+
+impl ModeChoice {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "in-process" | "inprocess" | "fast" => Ok(Self::InProcess),
+            "process" | "proc" | "multi-process" => Ok(Self::Process),
+            other => Err(format!(
+                "unknown --mode '{other}' (expected: in-process, process)"
+            )),
+        }
+    }
+}
+
+fn parse_sync_mode(s: &str) -> Result<SyncMode, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "state-sync" | "statesync" => Ok(SyncMode::StateSync),
+        "lockstep" => Ok(SyncMode::Lockstep),
+        "rollback" => Ok(SyncMode::Rollback),
+        other => Err(format!(
+            "unknown --sync '{other}' (expected: state-sync, lockstep, rollback)"
+        )),
+    }
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
-        return runner::run_suite(RunnerConfig::default());
+        return run_default_suite();
     }
 
     match args[0].as_str() {
@@ -33,23 +89,384 @@ fn main() -> ExitCode {
             print_usage();
             ExitCode::SUCCESS
         }
-        "bot" => bot::run_bot(&args[1..]),
-        "peer" => peer::run_peer(&args[1..]),
+        "bot" => run_bot_subcommand(&args[1..]),
+        "peer" => run_peer_subcommand(&args[1..]),
+        "lightyear-peer" => run_lightyear_peer_subcommand(&args[1..]),
         "suite" => parse_and_run_suite(&args[1..]),
         _ => parse_and_run_suite(&args),
     }
 }
 
-fn parse_and_run_suite(args: &[String]) -> ExitCode {
-    let mut cfg = RunnerConfig::default();
-    let mut i = 0;
+fn run_default_suite() -> ExitCode {
+    #[cfg(feature = "net-reference")]
+    {
+        runner::run_suite(runner::RunnerConfig::default())
+    }
+    #[cfg(not(feature = "net-reference"))]
+    {
+        eprintln!(
+            "Default provider 'reference' is not compiled in (enable feature 'net-reference' or pass --provider lightyear)."
+        );
+        ExitCode::FAILURE
+    }
+}
 
+fn run_bot_subcommand(args: &[String]) -> ExitCode {
+    #[cfg(feature = "net-reference")]
+    {
+        bot::run_bot(args)
+    }
+    #[cfg(not(feature = "net-reference"))]
+    {
+        let _ = args;
+        eprintln!("'bot' subcommand requires feature 'net-reference'.");
+        ExitCode::FAILURE
+    }
+}
+
+fn run_peer_subcommand(args: &[String]) -> ExitCode {
+    #[cfg(feature = "net-reference")]
+    {
+        peer::run_peer(args)
+    }
+    #[cfg(not(feature = "net-reference"))]
+    {
+        let _ = args;
+        eprintln!("'peer' subcommand requires feature 'net-reference'.");
+        ExitCode::FAILURE
+    }
+}
+
+fn run_lightyear_peer_subcommand(args: &[String]) -> ExitCode {
+    #[cfg(feature = "net-lightyear")]
+    {
+        lightyear_suite::run_lightyear_peer(args)
+    }
+    #[cfg(not(feature = "net-lightyear"))]
+    {
+        let _ = args;
+        eprintln!("'lightyear-peer' subcommand requires feature 'net-lightyear'.");
+        ExitCode::FAILURE
+    }
+}
+
+fn parse_and_run_suite(args: &[String]) -> ExitCode {
+    let mut provider = ProviderChoice::Reference;
+    let mut sync_override: Option<SyncMode> = None;
+    let mut mode_override: Option<ModeChoice> = None;
+    let mut input_delay_override: Option<u16> = None;
+    let mut prediction_window_override: Option<u16> = None;
+    let mut scenario_opt: Option<String> = None;
+    let mut positional_opt: Option<String> = None;
+    let mut seed: u64 = 0x5EED_1601;
+    let mut repeat: usize = 1;
+    let mut tick_rate_hz: u32 = 15;
+    let mut artifacts_root = PathBuf::from("target/test-artifacts/p2p");
+    let mut save_artifacts = false;
+    let mut list_only = false;
+    let mut reference_only_flags_used: Vec<&'static str> = Vec::new();
+
+    // Collect passthrough arguments for the reference runner when provider == Reference.
+    let mut ref_args: Vec<String> = Vec::new();
+    let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
                 print_usage();
                 return ExitCode::SUCCESS;
             }
+            "--provider" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("Missing value for --provider");
+                    return ExitCode::FAILURE;
+                };
+                match ProviderChoice::parse(val) {
+                    Ok(p) => provider = p,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            "--sync" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("Missing value for --sync");
+                    return ExitCode::FAILURE;
+                };
+                match parse_sync_mode(val) {
+                    Ok(m) => sync_override = Some(m),
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            "--input-delay" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("Missing value for --input-delay");
+                    return ExitCode::FAILURE;
+                };
+                match val.parse::<u16>() {
+                    Ok(n) => input_delay_override = Some(n),
+                    Err(_) => {
+                        eprintln!("Invalid value for --input-delay: {val}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            "--prediction-window" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("Missing value for --prediction-window");
+                    return ExitCode::FAILURE;
+                };
+                match val.parse::<u16>() {
+                    Ok(n) => prediction_window_override = Some(n),
+                    Err(_) => {
+                        eprintln!("Invalid value for --prediction-window: {val}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            "--mode" => {
+                ref_args.push(args[i].clone());
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("Missing value for --mode");
+                    return ExitCode::FAILURE;
+                };
+                match ModeChoice::parse(val) {
+                    Ok(m) => mode_override = Some(m),
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                ref_args.push(val.clone());
+            }
+            "--list" => {
+                list_only = true;
+                ref_args.push(args[i].clone());
+            }
+            "--scenario" => {
+                ref_args.push(args[i].clone());
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("Missing value for --scenario");
+                    return ExitCode::FAILURE;
+                };
+                scenario_opt = Some(val.clone());
+                ref_args.push(val.clone());
+            }
+            "--seed" => {
+                ref_args.push(args[i].clone());
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("Missing value for --seed");
+                    return ExitCode::FAILURE;
+                };
+                match val.parse::<u64>() {
+                    Ok(s) => seed = s,
+                    Err(_) => {
+                        eprintln!("Invalid value for --seed: {val}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                ref_args.push(val.clone());
+            }
+            "--repeat" => {
+                ref_args.push(args[i].clone());
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("Missing value for --repeat");
+                    return ExitCode::FAILURE;
+                };
+                match val.parse::<usize>() {
+                    Ok(r) if r >= 1 => repeat = r,
+                    _ => {
+                        eprintln!("Invalid value for --repeat: {val}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                ref_args.push(val.clone());
+            }
+            "--tick-rate" => {
+                ref_args.push(args[i].clone());
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("Missing value for --tick-rate");
+                    return ExitCode::FAILURE;
+                };
+                match val.parse::<u32>() {
+                    Ok(hz) if hz >= 1 => tick_rate_hz = hz,
+                    _ => {
+                        eprintln!("Invalid value for --tick-rate: {val}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                ref_args.push(val.clone());
+            }
+            "--artifacts-dir" => {
+                ref_args.push(args[i].clone());
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("Missing value for --artifacts-dir");
+                    return ExitCode::FAILURE;
+                };
+                artifacts_root = PathBuf::from(val);
+                save_artifacts = true;
+                ref_args.push(val.clone());
+            }
+            "--save-artifacts" => {
+                save_artifacts = true;
+                ref_args.push(args[i].clone());
+            }
+            // Reference-specific value-taking flags must consume their argument cleanly so
+            // their values are never misparsed as positional scenario filters.
+            flag @ ("--suite" | "--peers" | "--profile" | "--impairment" | "--duration") => {
+                let flag_name: &'static str = match flag {
+                    "--suite" => "--suite",
+                    "--peers" => "--peers",
+                    "--profile" => "--profile",
+                    "--impairment" => "--impairment",
+                    "--duration" => "--duration",
+                    _ => unreachable!(),
+                };
+                reference_only_flags_used.push(flag_name);
+                ref_args.push(args[i].clone());
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("Missing value for {flag_name}");
+                    return ExitCode::FAILURE;
+                };
+                ref_args.push(val.clone());
+            }
+            other if other.starts_with('-') => {
+                eprintln!("Unknown option: {other}");
+                print_usage();
+                return ExitCode::FAILURE;
+            }
+            positional => {
+                if positional_opt.is_some() {
+                    eprintln!("Unexpected extra positional argument: {positional}");
+                    return ExitCode::FAILURE;
+                }
+                positional_opt = Some(positional.to_string());
+                ref_args.push(positional.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    // Strict upfront validation of provider + sync mode + execution mode compatibility
+    // (no silent fallback or ignored options).
+    match provider {
+        ProviderChoice::Reference => {
+            if let Some(mode) = sync_override
+                && mode != SyncMode::StateSync
+            {
+                eprintln!(
+                    "Unsupported combination: --provider reference only supports --sync state-sync (got {:?})",
+                    mode
+                );
+                return ExitCode::FAILURE;
+            }
+            if input_delay_override.is_some() {
+                eprintln!("Unsupported option for --provider reference: --input-delay");
+                return ExitCode::FAILURE;
+            }
+            if prediction_window_override.is_some() {
+                eprintln!("Unsupported option for --provider reference: --prediction-window");
+                return ExitCode::FAILURE;
+            }
+            run_reference_suite(&ref_args)
+        }
+        ProviderChoice::Lightyear => {
+            let sync_mode = sync_override.unwrap_or(SyncMode::Rollback);
+            if sync_mode == SyncMode::StateSync {
+                eprintln!(
+                    "Unsupported combination: --provider lightyear does not support --sync state-sync (use rollback or lockstep)"
+                );
+                return ExitCode::FAILURE;
+            }
+            if mode_override == Some(ModeChoice::InProcess) {
+                eprintln!(
+                    "Unsupported combination: --provider lightyear runs independent OS processes only (use --mode process or omit --mode)"
+                );
+                return ExitCode::FAILURE;
+            }
+            if !reference_only_flags_used.is_empty() {
+                eprintln!(
+                    "Unsupported option(s) for --provider lightyear in KP-1: {}",
+                    reference_only_flags_used.join(", ")
+                );
+                return ExitCode::FAILURE;
+            }
+            if list_only {
+                println!(
+                    "SEAM-01    lightyear-seam-collision                     peers=2 — 2-process ch0/ch1 handshake, bidirectional movement & Avian collision"
+                );
+                println!(
+                    "SEAM-02    lightyear-incompatible-config                peers=2 — 2-process ch1 config mismatch rejected before P2PStart"
+                );
+                println!(
+                    "SESSION-01 session-01-lifecycle                         peers=2 — sr2_session_contract::Case::lifecycle on live Lightyear+Avian pair"
+                );
+                println!(
+                    "SESSION-02 session-02-move-order                        peers=2 — sr2_session_contract::Case::move_order on live Lightyear+Avian pair"
+                );
+                return ExitCode::SUCCESS;
+            }
+            #[cfg(feature = "net-lightyear")]
+            {
+                lightyear_suite::run_lightyear_suite(lightyear_suite::LightyearSuiteOptions {
+                    sync_mode,
+                    scenario_filter: scenario_opt.or(positional_opt),
+                    tick_rate_hz,
+                    input_delay_ticks: input_delay_override.unwrap_or(1),
+                    prediction_window_ticks: prediction_window_override.unwrap_or(8),
+                    seed,
+                    repeat,
+                    save_artifacts,
+                    artifacts_root,
+                })
+            }
+            #[cfg(not(feature = "net-lightyear"))]
+            {
+                let _ = (
+                    scenario_opt,
+                    positional_opt,
+                    seed,
+                    repeat,
+                    tick_rate_hz,
+                    input_delay_override,
+                    prediction_window_override,
+                    save_artifacts,
+                    artifacts_root,
+                );
+                eprintln!(
+                    "Provider 'lightyear' is not compiled in. Rebuild with `--features net-lightyear`."
+                );
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+#[cfg(feature = "net-reference")]
+fn run_reference_suite(args: &[String]) -> ExitCode {
+    use crate::cluster::ExecutionMode;
+    use crate::network_profile::{ImpairmentMode, NetworkProfile};
+    use crate::runner::RunnerConfig;
+
+    let mut cfg = RunnerConfig::default();
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
             "--list" => {
                 for spec in scenarios::all_scenarios() {
                     println!(
@@ -222,12 +639,21 @@ fn parse_and_run_suite(args: &[String]) -> ExitCode {
     runner::run_suite(cfg)
 }
 
+#[cfg(not(feature = "net-reference"))]
+fn run_reference_suite(_args: &[String]) -> ExitCode {
+    eprintln!("Provider 'reference' is not compiled in. Rebuild with `--features net-reference`.");
+    ExitCode::FAILURE
+}
+
 fn print_usage() {
-    println!("sr2-p2p-harness — Dedicated headless WebRTC P2P E2E harness (zero-Bevy)");
+    println!("sr2-p2p-harness — Dedicated headless WebRTC P2P E2E harness");
     println!();
     println!("Usage:");
     println!("  sr2-p2p-harness [suite] [filter] [options]");
-    println!("      --mode <in-process|process>         Execution mode (default: in-process)");
+    println!("      --provider <reference|lightyear>    Networking provider (default: reference)");
+    println!("      --sync <state-sync|lockstep|rollback>");
+    println!("      --input-delay <N> --prediction-window <N>");
+    println!("      --mode <in-process|process>         Execution mode (lightyear: process only)");
     println!("      --suite <legacy|repro|state|net|stress|all>");
     println!("      --scenario <id-or-name>             Run matching scenario(s)");
     println!("      --peers <N>                         Filter scenarios by peer count");
@@ -236,8 +662,16 @@ fn print_usage() {
     println!("      --seed <u64> --repeat <N> --duration <secs>");
     println!("      --save-artifacts --artifacts-dir <path>");
     println!("      --list                              List available scenarios");
-    println!();
-    bot::print_bot_usage();
-    println!();
-    peer::print_peer_usage();
+    #[cfg(feature = "net-reference")]
+    {
+        println!();
+        bot::print_bot_usage();
+        println!();
+        peer::print_peer_usage();
+    }
+    #[cfg(feature = "net-lightyear")]
+    {
+        println!();
+        lightyear_suite::print_lightyear_peer_usage();
+    }
 }

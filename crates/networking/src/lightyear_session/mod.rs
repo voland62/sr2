@@ -301,6 +301,14 @@ impl LightyearAvianSession {
         self.last_error.as_deref()
     }
 
+    /// Pumps the underlying Matchbox socket without altering session state or advancing gameplay.
+    /// Useful after `SessionState::Failed` so queued `ch1` `Reject` frames flush cleanly before exit.
+    pub fn flush_transport(&mut self) {
+        if let Some(transport) = self.transport.as_mut() {
+            let _ = transport.poll();
+        }
+    }
+
     pub fn diagnostics(&self) -> LightyearSessionDiagnostics {
         let (peer_count, signaling_status, signaling_error, traffic) = match &self.transport {
             Some(t) => (
@@ -829,6 +837,7 @@ impl GameSession for LightyearAvianSession {
                     ..
                 } => match message {
                     ControlMessage::Hello(remote_hs) => {
+                        self.send_pending_hellos();
                         if let Some(local_hs) = &self.local_handshake {
                             if let Err(reason) = local_hs.check_compatible(&remote_hs) {
                                 if let Some(t) = self.transport.as_mut() {

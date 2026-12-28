@@ -10,13 +10,13 @@ path = "src/main.rs"
 
 [features]
 default = ["net-reference"]
-net-reference = ["sr2-networking/net-reference"]
-net-lightyear = ["sr2-networking/net-lightyear"]
+net-reference = ["dep:sr2-simulation", "sr2-networking/net-reference"]
+net-lightyear = ["dep:sr2-session-contract", "sr2-networking/net-lightyear"]
 
 [dependencies]
 sr2-protocol = { path = "../../crates/protocol" }
-sr2-session-contract = { path = "../session-contract" }
-sr2-simulation = { path = "../../crates/simulation", features = ["test-hooks"] }
+sr2-session-contract = { path = "../session-contract", optional = true }
+sr2-simulation = { path = "../../crates/simulation", features = ["test-hooks"], optional = true }
 sr2-networking = { path = "../../crates/networking", default-features = false, features = ["test-hooks"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
