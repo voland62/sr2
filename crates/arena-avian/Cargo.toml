@@ -1,0 +1,26 @@
+[package]
+name = "sr2-arena-avian"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Headless deterministic Bevy ECS + Avian 3D arena simulation (Phase 1.6).
+# Kept separate from `sr2-simulation` because Avian 0.8 unconditionally pulls
+# `bevy_log -> bevy_app/web -> web-sys` on wasm32.
+# No rendering, winit, DOM logic, Lightyear, or Matchbox allowed here.
+[dependencies]
+sr2-protocol = { path = "../protocol" }
+avian3d = { workspace = true }
+bevy_app = { workspace = true }
+bevy_ecs = { workspace = true }
+bevy_math = { workspace = true }
+bevy_reflect = { workspace = true }
+bevy_time = { workspace = true }
+bevy_transform = { workspace = true }
+libm = { workspace = true }
+rand_chacha = { workspace = true }
+serde = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+sr2-simulation = { path = "../simulation" }

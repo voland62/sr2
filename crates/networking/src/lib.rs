@@ -1,24 +1,30 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(feature = "net-reference")]
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(feature = "net-reference")]
 pub mod session;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod signaling;
 
 pub use matchbox_socket::PeerId;
+#[cfg(feature = "net-reference")]
 pub use session::{
     ArenaNetSession, HASH_CHECK_TICK_INTERVAL, HASH_HISTORY_CAPACITY, HashCheckResolution,
     PENDING_CHECK_EXPIRY_TICKS, PENDING_CHECK_MAX_FUTURE_TICKS, PENDING_HASH_CHECK_CAPACITY,
     SYNC_STALE_AFTER_TICKS, SessionEvent,
 };
 use matchbox_socket::{
-    PeerEvent as MatchboxPeerEvent, PeerRequest as MatchboxPeerRequest, PeerState,
-    RtcIceServerConfig, Signaller, SignallerBuilder, SignalingError, WebRtcSocket,
+    PeerEvent as MatchboxPeerEvent, PeerRequest as MatchboxPeerRequest, Signaller,
+    SignallerBuilder, SignalingError,
 };
-use sr2_protocol::{
-    DEFAULT_ROOM_ID, NetConnectionState, NetMessage, PlayerId, SignalingStatus, fnv1a_64,
-};
+#[cfg(feature = "net-reference")]
+use matchbox_socket::{PeerState, RtcIceServerConfig, WebRtcSocket};
+use sr2_protocol::{DEFAULT_ROOM_ID, PlayerId, SignalingStatus, fnv1a_64};
+#[cfg(feature = "net-reference")]
+use sr2_protocol::{NetConnectionState, NetMessage};
 
 /// Returns `true` when the signaling URL targets localhost / loopback, where external STUN
 /// servers are unnecessary and can stall browser `wait_for_ice_gathering_complete`.
@@ -68,16 +74,19 @@ pub fn elect_host(
 }
 
 /// Encodes a `NetMessage` into compact UTF-8 JSON bytes for WebRTC DataChannels.
+#[cfg(feature = "net-reference")]
 pub fn encode_message(msg: &NetMessage) -> Result<Vec<u8>, serde_json::Error> {
     serde_json::to_vec(msg)
 }
 
 /// Decodes a `NetMessage` from UTF-8 JSON bytes received over WebRTC DataChannels.
+#[cfg(feature = "net-reference")]
 pub fn decode_message(bytes: &[u8]) -> Result<NetMessage, serde_json::Error> {
     serde_json::from_slice(bytes)
 }
 
 /// Events surfaced by [`NetRoomClient::poll`] to the game loop.
+#[cfg(feature = "net-reference")]
 #[derive(Debug, Clone, PartialEq)]
 pub enum NetEvent {
     LocalAssigned {
@@ -106,25 +115,25 @@ pub enum NetEvent {
 }
 
 #[derive(Debug, Clone)]
-struct SharedSignalingState {
-    status: SignalingStatus,
-    error: Option<String>,
+pub(crate) struct SharedSignalingState {
+    pub(crate) status: SignalingStatus,
+    pub(crate) error: Option<String>,
 }
 
 impl SharedSignalingState {
-    fn set(&mut self, status: SignalingStatus, error: Option<String>) {
+    pub(crate) fn set(&mut self, status: SignalingStatus, error: Option<String>) {
         self.status = status;
         self.error = error;
     }
 }
 
 #[derive(Debug)]
-struct ObservedSignallerBuilder {
+pub(crate) struct ObservedSignallerBuilder {
     state: Arc<Mutex<SharedSignalingState>>,
 }
 
 impl ObservedSignallerBuilder {
-    fn new(state: Arc<Mutex<SharedSignalingState>>) -> Self {
+    pub(crate) fn new(state: Arc<Mutex<SharedSignalingState>>) -> Self {
         Self { state }
     }
 
@@ -350,6 +359,7 @@ pub struct NetTrafficStats {
 ///
 /// Works identically on Web (`wasm32`, browser WebRTC) and Native Linux (`webrtc-rs` + `rustls`),
 /// with no hard peer limit.
+#[cfg(feature = "net-reference")]
 pub struct NetRoomClient {
     room_id: String,
     signaling_url: String,
@@ -368,6 +378,7 @@ pub struct NetRoomClient {
     loop_error: Arc<Mutex<Option<String>>>,
 }
 
+#[cfg(feature = "net-reference")]
 impl NetRoomClient {
     /// Connects to a Matchbox signaling server room and spawns the async WebRTC message loop.
     pub fn connect(signaling_url: &str, room_id: &str) -> Self {
@@ -668,6 +679,7 @@ impl NetRoomClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "net-reference")]
     use sr2_protocol::MoveInput;
 
     #[test]
@@ -699,6 +711,7 @@ mod tests {
         assert_eq!(elect_host(None, []), None);
     }
 
+    #[cfg(feature = "net-reference")]
     #[test]
     fn net_message_wire_roundtrip() {
         let msg = NetMessage::PlayerInput {
@@ -719,7 +732,7 @@ mod tests {
         assert_eq!(decoded, msg);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "net-reference", not(target_arch = "wasm32")))]
     #[test]
     fn two_peers_connect_over_webrtc_and_exchange_messages() {
         use std::time::{Duration, Instant};
@@ -777,7 +790,7 @@ mod tests {
         assert_eq!(received, Some(hello));
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "net-reference", not(target_arch = "wasm32")))]
     #[test]
     fn signaling_loss_surfaces_diagnostic_while_preserving_active_webrtc_channels() {
         use std::time::{Duration, Instant};

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/protocol",
     "crates/simulation",
+    "crates/arena-avian",
     "crates/networking",
     "crates/ui-bevy",
     "crates/client-bevy",
@@ -19,14 +20,37 @@ license = "MIT"
 
 [workspace.dependencies]
 rapier3d = { version = "0.36.1", features = ["enhanced-determinism"] }
+avian3d = { version = "0.8.0", default-features = false, features = ["3d", "parry-f32", "enhanced-determinism", "serialize"] }
 bevy = { version = "0.20.1", default-features = false, features = ["3d", "ui", "default_font"] }
-wasm-bindgen = "0.2.130"
+bevy_app = { version = "0.20.1", default-features = false, features = ["std", "bevy_reflect"] }
+bevy_ecs = { version = "0.20.1", default-features = false, features = ["std", "bevy_reflect", "serialize"] }
+bevy_math = { version = "0.20.1", default-features = false, features = ["std", "libm", "bevy_reflect", "serialize"] }
+bevy_reflect = { version = "0.20.1", default-features = false, features = ["std"] }
+bevy_time = { version = "0.20.1", default-features = false, features = ["std", "bevy_reflect"] }
+bevy_transform = { version = "0.20.1", default-features = false, features = ["std", "bevy-support", "libm", "bevy_reflect"] }
+wasm-bindgen = "=0.2.130"
+bytes = { version = "1.8", default-features = false, features = ["serde"] }
+tracing = "0.1.40"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11.3"
 rand_chacha = "0.10.1"
 libm = "0.2.16"
 matchbox_socket = "0.15.0"
+lightyear_avian3d = { version = "0.31.0", default-features = false, features = ["std", "3d", "deterministic"] }
+lightyear_connection = { version = "0.31.0", default-features = false, features = ["client"] }
+lightyear_core = { version = "0.31.0", default-features = false }
+lightyear_deterministic_replication = { version = "0.31.0", default-features = false, features = ["std", "client", "p2p"] }
+lightyear_inputs = { version = "0.31.0", default-features = false, features = ["std", "client", "prediction"] }
+lightyear_inputs_native = { version = "0.31.0", default-features = false, features = ["std", "client"] }
+lightyear_link = { version = "0.31.0", default-features = false, features = ["std"] }
+lightyear_messages = { version = "0.31.0", default-features = false, features = ["std", "client"] }
+lightyear_p2p = { version = "0.31.0", default-features = false, features = ["std"] }
+lightyear_prediction = { version = "0.31.0", default-features = false, features = ["std", "deterministic", "p2p"] }
+lightyear_replication = { version = "0.31.0", default-features = false, features = ["std", "client", "prediction", "deterministic", "avian3d"] }
+lightyear_serde = { version = "0.31.0", default-features = false, features = ["std"] }
+lightyear_sync = { version = "0.31.0", default-features = false, features = ["std", "client"] }
+lightyear_transport = { version = "0.31.0", default-features = false, features = ["std", "client"] }
 
 # Speed up Bevy & Rapier dependencies and keep target/ disk usage compact during development
 [profile.dev]

@@ -9,15 +9,70 @@ name = "sr2-signaling"
 path = "src/bin/sr2-signaling.rs"
 
 [features]
-default = []
+default = ["net-reference"]
+# Phase 1 / 1.5 reference State Sync session over single-channel Matchbox WebRTC.
+net-reference = ["dep:sr2-simulation"]
+# Phase 1.6 Lightyear + Avian 3D deterministic P2P session over dual-channel Matchbox WebRTC.
+net-lightyear = [
+    "dep:sr2-arena-avian",
+    "dep:avian3d",
+    "dep:bevy_app",
+    "dep:bevy_ecs",
+    "dep:bevy_math",
+    "dep:bevy_reflect",
+    "dep:bevy_time",
+    "dep:bevy_transform",
+    "dep:bytes",
+    "dep:serde",
+    "dep:tracing",
+    "dep:lightyear_avian3d",
+    "dep:lightyear_connection",
+    "dep:lightyear_core",
+    "dep:lightyear_deterministic_replication",
+    "dep:lightyear_inputs",
+    "dep:lightyear_inputs_native",
+    "dep:lightyear_link",
+    "dep:lightyear_messages",
+    "dep:lightyear_p2p",
+    "dep:lightyear_prediction",
+    "dep:lightyear_replication",
+    "dep:lightyear_serde",
+    "dep:lightyear_sync",
+    "dep:lightyear_transport",
+]
 # Test-only fault injection hooks enabled solely by external harnesses (never in game builds).
-test-hooks = ["sr2-simulation/test-hooks"]
+test-hooks = ["sr2-simulation?/test-hooks"]
 
 [dependencies]
 sr2-protocol = { path = "../protocol" }
-sr2-simulation = { path = "../simulation" }
+sr2-simulation = { path = "../simulation", optional = true }
+sr2-arena-avian = { path = "../arena-avian", optional = true }
 matchbox_socket = { workspace = true }
 serde_json = { workspace = true }
+avian3d = { workspace = true, optional = true }
+bevy_app = { workspace = true, optional = true }
+bevy_ecs = { workspace = true, optional = true }
+bevy_math = { workspace = true, optional = true }
+bevy_reflect = { workspace = true, optional = true }
+bevy_time = { workspace = true, optional = true }
+bevy_transform = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+lightyear_avian3d = { workspace = true, optional = true }
+lightyear_connection = { workspace = true, optional = true }
+lightyear_core = { workspace = true, optional = true }
+lightyear_deterministic_replication = { workspace = true, optional = true }
+lightyear_inputs = { workspace = true, optional = true }
+lightyear_inputs_native = { workspace = true, optional = true }
+lightyear_link = { workspace = true, optional = true }
+lightyear_messages = { workspace = true, optional = true }
+lightyear_p2p = { workspace = true, optional = true }
+lightyear_prediction = { workspace = true, optional = true }
+lightyear_replication = { workspace = true, optional = true }
+lightyear_serde = { workspace = true, optional = true }
+lightyear_sync = { workspace = true, optional = true }
+lightyear_transport = { workspace = true, optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen-futures = "0.4"

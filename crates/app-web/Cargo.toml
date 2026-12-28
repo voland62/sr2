@@ -7,9 +7,15 @@ license.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+# Phase 1.6 experimental Web WASM build containing the Lightyear + Avian 3D P2P backend.
+net-lightyear = ["dep:sr2-networking", "sr2-networking/net-lightyear"]
+
 [dependencies]
 sr2-client-bevy = { path = "../client-bevy" }
 sr2-protocol = { path = "../protocol" }
+sr2-networking = { path = "../networking", default-features = false, optional = true }
 wasm-bindgen = { workspace = true }
 serde_json = { workspace = true }
 
