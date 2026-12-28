@@ -4614,22 +4614,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lightyear_inputs_native"
-version = "0.31.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cde42985fd1624bce3bb97c57284c85e53ee53d7a1d53d71f6d899c2498cbcb1"
-dependencies = [
- "bevy_app",
- "bevy_derive",
- "bevy_ecs",
- "bevy_reflect",
- "lightyear_core",
- "lightyear_inputs",
- "serde",
- "tracing",
-]
-
-[[package]]
 name = "lightyear_interpolation"
 version = "0.31.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7533,11 +7517,10 @@ name = "sr2-networking"
 version = "0.1.0"
 dependencies = [
  "async-tungstenite",
- "avian3d",
  "bevy_app",
  "bevy_ecs",
- "bevy_math",
  "bevy_reflect",
+ "bevy_state",
  "bevy_time",
  "bevy_transform",
  "bytes",
@@ -7548,13 +7531,11 @@ dependencies = [
  "lightyear_core",
  "lightyear_deterministic_replication",
  "lightyear_inputs",
- "lightyear_inputs_native",
  "lightyear_link",
  "lightyear_messages",
  "lightyear_p2p",
  "lightyear_prediction",
  "lightyear_replication",
- "lightyear_serde",
  "lightyear_sync",
  "lightyear_transport",
  "matchbox_protocol",

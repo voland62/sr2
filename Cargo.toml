@@ -26,6 +26,7 @@ bevy_app = { version = "0.20.1", default-features = false, features = ["std", "b
 bevy_ecs = { version = "0.20.1", default-features = false, features = ["std", "bevy_reflect", "serialize"] }
 bevy_math = { version = "0.20.1", default-features = false, features = ["std", "libm", "bevy_reflect", "serialize"] }
 bevy_reflect = { version = "0.20.1", default-features = false, features = ["std"] }
+bevy_state = { version = "0.20.1", default-features = false, features = ["std"] }
 bevy_time = { version = "0.20.1", default-features = false, features = ["std", "bevy_reflect"] }
 bevy_transform = { version = "0.20.1", default-features = false, features = ["std", "bevy-support", "libm", "bevy_reflect"] }
 wasm-bindgen = "=0.2.130"
@@ -42,13 +43,11 @@ lightyear_connection = { version = "0.31.0", default-features = false, features 
 lightyear_core = { version = "0.31.0", default-features = false }
 lightyear_deterministic_replication = { version = "0.31.0", default-features = false, features = ["std", "client", "p2p"] }
 lightyear_inputs = { version = "0.31.0", default-features = false, features = ["std", "client", "prediction"] }
-lightyear_inputs_native = { version = "0.31.0", default-features = false, features = ["std", "client"] }
 lightyear_link = { version = "0.31.0", default-features = false, features = ["std"] }
 lightyear_messages = { version = "0.31.0", default-features = false, features = ["std", "client"] }
 lightyear_p2p = { version = "0.31.0", default-features = false, features = ["std"] }
 lightyear_prediction = { version = "0.31.0", default-features = false, features = ["std", "deterministic", "p2p"] }
 lightyear_replication = { version = "0.31.0", default-features = false, features = ["std", "client", "prediction", "deterministic", "avian3d"] }
-lightyear_serde = { version = "0.31.0", default-features = false, features = ["std"] }
 lightyear_sync = { version = "0.31.0", default-features = false, features = ["std", "client"] }
 lightyear_transport = { version = "0.31.0", default-features = false, features = ["std", "client"] }
 

@@ -14,6 +14,7 @@ use std::f32::consts::{PI, TAU};
 use std::fmt::Write as _;
 
 use avian3d::prelude::*;
+pub use avian3d::prelude::{AngularVelocity, LinearVelocity, Position, RigidBody, Rotation};
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use bevy_math::Vec3;

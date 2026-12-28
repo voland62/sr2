@@ -4,10 +4,19 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(feature = "net-lightyear")]
+pub mod lightyear_session;
 #[cfg(feature = "net-reference")]
 pub mod session;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod signaling;
+
+#[cfg(feature = "net-lightyear")]
+pub use lightyear_session::{
+    ControlHandshake, ControlMessage, DualChannelTraffic, LightyearAvianSession,
+    LightyearSessionConfig, LightyearSessionDiagnostics, MatchboxP2PTransport,
+    SR2_LIGHTYEAR_PROTOCOL_VERSION,
+};
 
 pub use matchbox_socket::PeerId;
 #[cfg(feature = "net-reference")]
