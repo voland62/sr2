@@ -294,12 +294,13 @@ impl MatchboxP2PTransport {
     }
 
     /// Sends a reliable ordered control message on `ch1` to a specific `PlayerId`.
-    pub fn send_control(&mut self, to_player: PlayerId, message: &ControlMessage) {
+    /// Returns `true` if the peer is currently connected and the message was queued on `ch1`.
+    pub fn send_control(&mut self, to_player: PlayerId, message: &ControlMessage) -> bool {
         if self.fatal_error.is_some() {
-            return;
+            return false;
         }
         let Some(&peer_id) = self.player_to_peer.get(&to_player) else {
-            return;
+            return false;
         };
         if let Ok(bytes) = serde_json::to_vec(message) {
             self.traffic.ch1_tx_messages += 1;
@@ -307,7 +308,9 @@ impl MatchboxP2PTransport {
             self.socket
                 .channel_mut(CHANNEL_CONTROL)
                 .send(Bytes::from(bytes), peer_id);
+            return true;
         }
+        false
     }
 
     /// Sends an unreliable unordered Lightyear datagram on `ch0` to a specific `PlayerId`.
@@ -339,6 +342,10 @@ impl MatchboxP2PTransport {
 
     pub fn connected_players(&self) -> Vec<PlayerId> {
         self.player_to_peer.keys().copied().collect()
+    }
+
+    pub fn is_player_connected(&self, player_id: PlayerId) -> bool {
+        self.player_to_peer.contains_key(&player_id)
     }
 
     pub fn peer_count(&self) -> usize {

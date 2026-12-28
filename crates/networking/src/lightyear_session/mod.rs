@@ -241,7 +241,7 @@ pub struct LightyearAvianSession {
     local_roster: Option<Vec<PlayerId>>,
     local_poses: Option<Vec<SpawnPose>>,
     local_initial_hash: Option<String>,
-    roster_confirm_sent: bool,
+    roster_confirm_sent_to: BTreeSet<PlayerId>,
     remote_confirms: BTreeMap<PlayerId, (Vec<PlayerId>, String)>,
     ch1_handshake_complete: bool,
     p2p_start_triggered: bool,
@@ -278,7 +278,7 @@ impl LightyearAvianSession {
             local_roster: None,
             local_poses: None,
             local_initial_hash: None,
-            roster_confirm_sent: false,
+            roster_confirm_sent_to: BTreeSet::new(),
             remote_confirms: BTreeMap::new(),
             ch1_handshake_complete: false,
             p2p_start_triggered: false,
@@ -462,7 +462,7 @@ impl LightyearAvianSession {
         self.local_roster = None;
         self.local_poses = None;
         self.local_initial_hash = None;
-        self.roster_confirm_sent = false;
+        self.roster_confirm_sent_to.clear();
         self.remote_confirms.clear();
         self.ch1_handshake_complete = false;
         self.p2p_start_triggered = false;
@@ -486,8 +486,32 @@ impl LightyearAvianSession {
         };
         let connected = transport.connected_players();
         for peer_player in connected {
-            if self.hello_sent_to.insert(peer_player) {
-                transport.send_control(peer_player, &ControlMessage::Hello(local_hs.clone()));
+            if !self.hello_sent_to.contains(&peer_player)
+                && transport.send_control(peer_player, &ControlMessage::Hello(local_hs.clone()))
+            {
+                self.hello_sent_to.insert(peer_player);
+            }
+        }
+    }
+
+    fn send_pending_roster_confirms(&mut self) {
+        let (Some(roster), Some(initial_hash)) =
+            (self.local_roster.clone(), self.local_initial_hash.clone())
+        else {
+            return;
+        };
+        let Some(transport) = self.transport.as_mut() else {
+            return;
+        };
+        let msg = ControlMessage::RosterConfirm {
+            roster,
+            initial_state_hash: initial_hash,
+        };
+        for &remote_player in self.remote_hellos.keys() {
+            if !self.roster_confirm_sent_to.contains(&remote_player)
+                && transport.send_control(remote_player, &msg)
+            {
+                self.roster_confirm_sent_to.insert(remote_player);
             }
         }
     }
@@ -518,7 +542,8 @@ impl LightyearAvianSession {
 
         // Step 1 -> Step 2: once all expected remote Hellos arrived, compute deterministic
         // sorted roster, slots, spawn poses, and initial canonical snapshot hash.
-        if !self.roster_confirm_sent && self.remote_hellos.len() + 1 == self.config.expected_peers {
+        if self.local_roster.is_none() && self.remote_hellos.len() + 1 == self.config.expected_peers
+        {
             let mut roster: Vec<PlayerId> = Vec::with_capacity(self.config.expected_peers);
             roster.push(local_id);
             roster.extend(self.remote_hellos.keys().copied());
@@ -544,25 +569,30 @@ impl LightyearAvianSession {
             );
             let initial_hash = canonical_snapshot_hash_hex(&initial_snapshot);
 
-            if let Some(transport) = self.transport.as_mut() {
-                let msg = ControlMessage::RosterConfirm {
-                    roster: roster.clone(),
-                    initial_state_hash: initial_hash.clone(),
-                };
-                for &remote_player in self.remote_hellos.keys() {
-                    transport.send_control(remote_player, &msg);
-                }
-            }
-
             self.local_roster = Some(roster);
             self.local_poses = Some(poses);
             self.local_initial_hash = Some(initial_hash);
-            self.roster_confirm_sent = true;
         }
 
-        // Step 2 -> Step 3: once every remote confirmed the exact same roster and initial hash,
-        // spawn Lightyear P2P Links with explicit Netcode PeerIds and trigger P2PStart.
-        if self.roster_confirm_sent && self.remote_confirms.len() + 1 == self.config.expected_peers
+        // Dispatch RosterConfirm ONLY to peers already reported as PeerState::Connected so
+        // messages arriving on ch1 ahead of PeerConnected never cause a silently dropped send.
+        self.send_pending_roster_confirms();
+
+        // Step 2 -> Step 3: once RosterConfirm has been sent to every connected remote peer AND
+        // every remote confirmed the exact same roster and initial hash, spawn Lightyear P2P Links
+        // with explicit Netcode PeerIds and trigger P2PStart.
+        let all_remotes_connected = self.local_roster.as_ref().is_some_and(|roster| {
+            self.transport.as_ref().is_some_and(|t| {
+                roster
+                    .iter()
+                    .all(|&id| id == local_id || t.is_player_connected(id))
+            })
+        });
+        let all_confirms_sent =
+            self.roster_confirm_sent_to.len() + 1 == self.config.expected_peers;
+        if all_remotes_connected
+            && all_confirms_sent
+            && self.remote_confirms.len() + 1 == self.config.expected_peers
         {
             let local_roster = self.local_roster.clone().expect("local_roster set");
             let local_poses = self.local_poses.clone().expect("local_poses set");
