@@ -6429,6 +6429,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sr2-session-contract"
+version = "0.1.0"
+dependencies = [
+ "sr2-protocol",
+]
+
+[[package]]
 name = "sr2-simulation"
 version = "0.1.0"
 dependencies = [

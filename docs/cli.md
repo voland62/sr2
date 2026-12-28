@@ -65,6 +65,8 @@ just desktop --smoke-check --ticks 1000 --cubes 300 --tick-rate 60
 just                        # Показать список всех рецептов
 just check                  # Обязательная проверка перед коммитом (test + desktop-check + web-typecheck)
 just test-rust [pkg] [flt]  # Уровень 1: быстрые Rust unit-тесты (опционально крейт и фильтр)
+just test-rust sr2-session-contract              # SESSION-01…04 с FakeSession и контроль зависимостей
+just test-rust sr2-session-contract session_03   # Подтверждения тиков и отрицательные контроли
 just test-determinism       # Уровень 2: simulation tests + wasm32 check + native 1000-tick (60/15 Hz)
 just test-e2e [ticks] [n]   # Уровень 4: сверка SHA-256 Native Linux <-> Chrome <-> Firefox
 just bench-native [frames]  # Авто-матрица GPU-замеров (-vk vs -gl)
@@ -75,3 +77,5 @@ just web-dev                # Vite dev-сервер (Web-клиент)
 just web-build              # TypeScript typecheck + Vite production build
 just build-web              # Полная релизная сборка Web (wasm-release + web-build)
 ```
+
+[Тесты контракта сессии](../tools/session-contract/README.md) входят в `just check` и выполняются без сети и графики. Для проверки реальных WebRTC-пиров используется отдельный стенд `just test-p2p --mode process`.

@@ -11,10 +11,18 @@ default:
 test-rust pkg="" filter="":
     #!/usr/bin/env bash
     set -euo pipefail
+    # Inspect the external consumer in isolation, including its test dependencies.
+    if [[ -z "{{pkg}}" || "{{pkg}}" == sr2-session-contract ]]; then
+        tree=$(cargo tree -p sr2-session-contract --prefix none --edges normal,build,dev)
+        if grep -E '^(bevy|avian|lightyear|rapier|matchbox|sr2-(networking|simulation|client-bevy))' <<< "$tree"; then
+            echo "GameSession contract tests depend on a concrete backend" >&2
+            exit 1
+        fi
+    fi
     if [[ -n "{{pkg}}" ]]; then
         cargo test -p "{{pkg}}" {{ if filter != "" { filter } else { "" } }}
     else
-        cargo test -p sr2-protocol -p sr2-simulation -p sr2-networking {{ if filter != "" { filter } else { "" } }}
+        cargo test -p sr2-protocol -p sr2-simulation -p sr2-networking -p sr2-session-contract {{ if filter != "" { filter } else { "" } }}
     fi
 
 # Level 2: Cross-target determinism & pure-WASM simulation compilation check

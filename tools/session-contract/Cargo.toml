@@ -1,0 +1,9 @@
+[package]
+name = "sr2-session-contract"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+sr2-protocol = { path = "../../crates/protocol" }

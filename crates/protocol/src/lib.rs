@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+pub mod session;
+
 /// Unique deterministic identifier for a player in a room.
 pub type PlayerId = u64;
 

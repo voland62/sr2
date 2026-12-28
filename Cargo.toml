@@ -9,6 +9,7 @@ members = [
     "crates/app-web",
     "crates/app-desktop",
     "tools/p2p-harness",
+    "tools/session-contract",
 ]
 
 [workspace.package]
