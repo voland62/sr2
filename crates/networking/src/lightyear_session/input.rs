@@ -4,7 +4,6 @@ use std::time::Duration;
 use bevy_app::{App, FixedPreUpdate, FixedUpdate, Plugin};
 use bevy_ecs::entity::{EntityMapper, MapEntities};
 use bevy_ecs::prelude::*;
-use bevy_reflect::Reflect;
 use lightyear_core::prelude::{LocalTimeline, Rollback, Tick};
 use lightyear_inputs::client::{ClientInputPlugin, InputSystems};
 use lightyear_inputs::config::InputConfig;
@@ -13,59 +12,33 @@ use lightyear_inputs::input_message::{
     ActionStateQueryData, ActionStateSequence, Compressed, InputSnapshot, message_start_tick,
 };
 use serde::{Deserialize, Serialize};
-use sr2_arena_avian::{ArenaAvianSystems, ArenaUnitInput, PendingMoveOrder};
-use sr2_protocol::MoveInput;
+use sr2_arena_avian::{ArenaAvianSystems, ArenaUnitInput, LockstepTickGate};
+use sr2_protocol::{MoveInput, TickInput, TickOrder};
 
-/// Compact deterministic per-tick player input transmitted over Lightyear's `InputChannel`.
+/// Canonical per-tick player input transmitted over Lightyear's `InputChannel`.
 ///
-/// Held movement axes persist across predicted missing ticks, whereas one-shot RTS move orders
-/// (`order_id`) decay to `None` on predicted ticks via [`InputSnapshot::decay_tick`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, Reflect)]
-pub struct Sr2TickInput {
-    pub forward: i8,
-    pub strafe: i8,
-    pub turn: i8,
-    pub world_relative: bool,
-    pub order_id: Option<u64>,
-    pub order_target: [f32; 2],
-}
+/// Wraps [`sr2_protocol::TickInput`] directly so held axes, one-shot `Move`/`Cancel` orders,
+/// and variable-length `UnitId` selections share one protocol definition across Lockstep & Rollback.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Sr2TickInput(pub TickInput);
 
 impl Sr2TickInput {
-    pub fn from_held_and_order(held: MoveInput, order: Option<PendingMoveOrder>) -> Self {
-        let clamped = held.clamped();
-        let (order_id, order_target) = match order {
-            Some(o) => (Some(o.id), o.target),
-            None => (None, [0.0, 0.0]),
-        };
-        Self {
-            forward: clamped.forward,
-            strafe: clamped.strafe,
-            turn: clamped.turn,
-            world_relative: clamped.world_relative,
-            order_id,
-            order_target,
+    pub fn from_held_and_orders(held: MoveInput, orders: Vec<TickOrder>) -> Self {
+        let (bounded, _stats) = TickInput {
+            held: held.clamped(),
+            orders,
         }
+        .into_bounded();
+        Self(bounded)
     }
 
-    pub fn to_arena_unit_input(self) -> ArenaUnitInput {
-        ArenaUnitInput::from_held_and_order(
-            MoveInput {
-                forward: self.forward,
-                strafe: self.strafe,
-                turn: self.turn,
-                world_relative: self.world_relative,
-            }
-            .clamped(),
-            self.order_id.map(|id| PendingMoveOrder {
-                id,
-                target: self.order_target,
-            }),
-        )
+    pub fn to_arena_unit_input(&self) -> ArenaUnitInput {
+        ArenaUnitInput::from_tick_input(self.0.clone())
     }
 }
 
 /// Action state component stored on every player unit (local and remote).
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, Reflect)]
+#[derive(Component, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Sr2ActionState(pub Sr2TickInput);
 
 impl ActionStateQueryData for Sr2ActionState {
@@ -99,19 +72,18 @@ impl InputSnapshot for Sr2ActionState {
     fn decay_tick(&mut self, _tick_duration: Duration) {
         // Keep held movement input across predicted missing ticks, but clear one-shot orders
         // so predicted frames never re-issue an order that happened on an earlier tick.
-        self.0.order_id = None;
-        self.0.order_target = [0.0, 0.0];
+        self.0.0.orders.clear();
     }
 }
 
 /// Marker component placed exclusively on the locally controlled player unit.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LocalInputMarker;
 
 pub type Sr2InputBuffer = InputBuffer<Sr2ActionState, Sr2TickInput>;
 
 /// Run-length compressed sequence of [`Sr2TickInput`] ticks serialized inside Lightyear `InputMessage`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Reflect)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Sr2InputSequence {
     states: Vec<Compressed<Sr2TickInput>>,
 }
@@ -151,7 +123,7 @@ impl ActionStateSequence for Sr2InputSequence {
 
         let start_state = input_buffer
             .get(start_tick)
-            .map_or(Compressed::Absent, |snap| Compressed::Input(snap.0));
+            .map_or(Compressed::Absent, |snap| Compressed::Input(snap.0.clone()));
 
         let mut states =
             Vec::with_capacity((end_tick - start_tick).saturating_add(1).max(0) as usize);
@@ -163,7 +135,7 @@ impl ActionStateSequence for Sr2InputSequence {
                 None => Compressed::Absent,
                 Some(value) => match input_buffer.get(tick - 1u32) {
                     Some(prev) if prev == value => Compressed::SameAsPrecedent,
-                    _ => Compressed::Input(value.0),
+                    _ => Compressed::Input(value.0.clone()),
                 },
             };
             states.push(state);
@@ -174,19 +146,32 @@ impl ActionStateSequence for Sr2InputSequence {
     }
 
     fn to_snapshot(state: &Sr2ActionState) -> Self::Snapshot {
-        *state
+        state.clone()
     }
 
     fn from_snapshot(state: &mut Sr2ActionState, snapshot: &Self::Snapshot) {
-        *state = *snapshot;
+        *state = snapshot.clone();
     }
 }
 
-/// Queue of external `GameSession::submit` commands waiting to enter the next local fixed tick.
+/// Queue of external `GameSession::submit` commands waiting to enter the next local tick.
 #[derive(Resource, Clone, Debug, Default)]
 pub struct LocalCommandInbox {
     pub held_input: MoveInput,
-    pub pending_orders: VecDeque<PendingMoveOrder>,
+    pub pending_orders: VecDeque<TickOrder>,
+}
+
+impl LocalCommandInbox {
+    /// Captures the current held state and drains queued one-shot orders into one canonical [`TickInput`].
+    pub fn take_tick_input(&mut self) -> TickInput {
+        let orders: Vec<TickOrder> = self.pending_orders.drain(..).collect();
+        let (bounded, _overflow) = TickInput {
+            held: self.held_input.clamped(),
+            orders,
+        }
+        .into_bounded();
+        bounded
+    }
 }
 
 /// Installs SR2's custom Lightyear input pipeline and bridges `Sr2ActionState` into `ArenaUnitInput`.
@@ -225,25 +210,34 @@ impl Plugin for Sr2InputPlugin {
 
 fn write_local_commands_to_action_state(
     rollback: Option<Res<Rollback>>,
+    gate: Option<Res<LockstepTickGate>>,
     mut inbox: ResMut<LocalCommandInbox>,
     mut local_units: Query<&mut Sr2ActionState, With<LocalInputMarker>>,
 ) {
-    if rollback.is_some() {
+    // In strict Lockstep mode, local inputs are produced & stamped once by the Lockstep
+    // input ledger independently of FixedUpdate stepping to prevent deadlocks and re-reads.
+    if rollback.is_some() || gate.is_some_and(|g| g.enabled) {
         return;
     }
     let Ok(mut action_state) = local_units.single_mut() else {
         return;
     };
-    let next_order = inbox.pending_orders.pop_front();
-    action_state.0 = Sr2TickInput::from_held_and_order(inbox.held_input, next_order);
+    let next_order: Vec<TickOrder> = inbox.pending_orders.pop_front().into_iter().collect();
+    action_state.0 = Sr2TickInput::from_held_and_orders(inbox.held_input, next_order);
 }
 
 fn copy_action_states_to_arena_inputs(
     local_timeline: Res<LocalTimeline>,
     origin_tick: Option<Res<crate::lightyear_session::SessionOriginTick>>,
+    gate: Option<Res<LockstepTickGate>>,
     mut step_tick: ResMut<sr2_arena_avian::ArenaStepTick>,
     mut units: Query<(&Sr2ActionState, &mut ArenaUnitInput)>,
 ) {
+    // In strict Lockstep mode, ArenaUnitInput and ArenaStepTick are written explicitly
+    // from ContiguousInputLedger before admitting each verified tick.
+    if gate.is_some_and(|g| g.enabled) {
+        return;
+    }
     if let Some(origin) = origin_tick {
         let raw = local_timeline.tick().0;
         step_tick.0 = u64::from(raw.wrapping_sub(origin.0.0));

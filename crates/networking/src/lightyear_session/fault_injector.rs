@@ -1,0 +1,382 @@
+//! Opt-in, test-only transport fault injector for `net-lightyear` `ch0` input messages.
+//!
+//! Disabled by default (`LightyearSessionConfig::test_fault_injector == None`).
+//! When explicitly enabled by a test or harness scenario, intercepts inbound
+//! [`super::ledger::Sr2LockstepWireMsg`] packets on the Matchbox `ch0` receive path
+//! without modifying simulation logic, recording a deterministic delivery timeline.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::time::Duration;
+
+use lightyear_core::time::Instant;
+use serde::{Deserialize, Serialize};
+use sr2_protocol::PlayerId;
+
+use super::ledger::Sr2LockstepWireMsg;
+
+/// Declarative fault rule applied to inbound `ch0` input traffic in tests.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TransportFaultRule {
+    /// Holds EVERY inbound message containing any tick in `[from_tick, to_tick]`
+    /// (including all redundant copies and NACK repairs) until `delay_ms` has elapsed
+    /// from the first observed arrival of any tick in that range.
+    DelayTicks {
+        from_tick: u64,
+        to_tick: u64,
+        delay_ms: u64,
+    },
+    /// Drops inbound `InputBatch` messages whose highest tick falls in `[from_tick, to_tick]`,
+    /// up to `max_drops` dropped packets. Models burst loss longer than `packet_redundancy`.
+    DropBurstTicks {
+        from_tick: u64,
+        to_tick: u64,
+        max_drops: u32,
+    },
+    /// Holds inbound messages containing `hold_tick` until a message containing a tick
+    /// `>= release_after_newer_tick` has been delivered first, then releases the older
+    /// message out of order.
+    ReorderHoldTick {
+        hold_tick: u64,
+        release_after_newer_tick: u64,
+    },
+    /// Delivers `extra_copies` duplicate copies of the first inbound message carrying `tick`.
+    DuplicateTick {
+        tick: u64,
+        extra_copies: u8,
+    },
+}
+
+/// Configuration for the test-only transport fault injector.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransportFaultConfig {
+    pub rules: Vec<TransportFaultRule>,
+}
+
+impl TransportFaultConfig {
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+}
+
+/// Single recorded event in the test fault injector's delivery timeline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FaultDeliveryEvent {
+    pub wall_ms: u64,
+    pub from_player: PlayerId,
+    pub action: String,
+    pub msg_kind: String,
+    pub ticks: Vec<u64>,
+    pub detail: String,
+}
+
+struct DelayedPacket {
+    release_at: Instant,
+    from_player: PlayerId,
+    msg: Sr2LockstepWireMsg,
+    ticks: Vec<u64>,
+    reason: String,
+}
+
+struct ReorderHeldPacket {
+    release_after_newer_tick: u64,
+    from_player: PlayerId,
+    msg: Sr2LockstepWireMsg,
+    ticks: Vec<u64>,
+}
+
+/// Runtime state of the opt-in transport fault injector.
+pub struct TransportFaultInjector {
+    config: TransportFaultConfig,
+    origin: Instant,
+    /// First-seen timestamp per `DelayTicks` rule index so all copies/repairs release together.
+    delay_rule_first_seen: BTreeMap<usize, Instant>,
+    /// Drop counters per `DropBurstTicks` rule index.
+    drop_rule_counts: BTreeMap<usize, u32>,
+    /// Whether each `ReorderHoldTick` rule has already been released.
+    reorder_rule_released: BTreeMap<usize, bool>,
+    /// Whether each `DuplicateTick` rule has already fired.
+    dup_rule_fired: BTreeMap<usize, bool>,
+    delayed_queue: VecDeque<DelayedPacket>,
+    reorder_held: Vec<ReorderHeldPacket>,
+    delivery_log: Vec<FaultDeliveryEvent>,
+}
+
+impl TransportFaultInjector {
+    pub fn new(config: TransportFaultConfig, origin: Instant) -> Self {
+        Self {
+            config,
+            origin,
+            delay_rule_first_seen: BTreeMap::new(),
+            drop_rule_counts: BTreeMap::new(),
+            reorder_rule_released: BTreeMap::new(),
+            dup_rule_fired: BTreeMap::new(),
+            delayed_queue: VecDeque::new(),
+            reorder_held: Vec::new(),
+            delivery_log: Vec::new(),
+        }
+    }
+
+    pub fn delivery_log(&self) -> &[FaultDeliveryEvent] {
+        &self.delivery_log
+    }
+
+    fn wall_ms(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.origin).as_millis() as u64
+    }
+
+    fn record(
+        &mut self,
+        now: Instant,
+        from_player: PlayerId,
+        action: &str,
+        msg: &Sr2LockstepWireMsg,
+        ticks: Vec<u64>,
+        detail: String,
+    ) {
+        self.delivery_log.push(FaultDeliveryEvent {
+            wall_ms: self.wall_ms(now),
+            from_player,
+            action: action.to_string(),
+            msg_kind: msg.kind_label().to_string(),
+            ticks,
+            detail,
+        });
+    }
+
+    /// Processes a batch of newly arrived `ch0` wire messages, returning messages ready
+    /// for delivery now (including any previously delayed/reordered packets now due).
+    pub fn process(
+        &mut self,
+        now: Instant,
+        incoming: Vec<(PlayerId, Sr2LockstepWireMsg)>,
+    ) -> Vec<(PlayerId, Sr2LockstepWireMsg)> {
+        let mut ready: Vec<(PlayerId, Sr2LockstepWireMsg)> = Vec::new();
+
+        // 1. Release any time-delayed packets whose release deadline has passed.
+        let mut still_delayed = VecDeque::new();
+        while let Some(pkt) = self.delayed_queue.pop_front() {
+            if now >= pkt.release_at {
+                self.record(
+                    now,
+                    pkt.from_player,
+                    "released",
+                    &pkt.msg,
+                    pkt.ticks.clone(),
+                    pkt.reason,
+                );
+                ready.push((pkt.from_player, pkt.msg));
+            } else {
+                still_delayed.push_back(pkt);
+            }
+        }
+        self.delayed_queue = still_delayed;
+
+        // 2. Evaluate newly arrived packets against configured fault rules.
+        for (from_player, msg) in incoming {
+            let ticks = msg.contained_ticks();
+            let is_input_payload = matches!(
+                msg,
+                Sr2LockstepWireMsg::InputBatch { .. } | Sr2LockstepWireMsg::InputRepair { .. }
+            );
+
+            // Check DropBurstTicks (applies to InputBatch so NACK InputRepair can recover after burst).
+            if matches!(msg, Sr2LockstepWireMsg::InputBatch { .. })
+                && let Some(&max_tick) = ticks.iter().max()
+            {
+                let mut dropped = false;
+                for (rule_idx, rule) in self.config.rules.iter().enumerate() {
+                    if let TransportFaultRule::DropBurstTicks {
+                        from_tick,
+                        to_tick,
+                        max_drops,
+                    } = rule
+                        && max_tick >= *from_tick
+                        && max_tick <= *to_tick
+                    {
+                        let count = self.drop_rule_counts.entry(rule_idx).or_insert(0);
+                        if *count < *max_drops {
+                            *count += 1;
+                            let drop_num = *count;
+                            self.record(
+                                now,
+                                from_player,
+                                "dropped",
+                                &msg,
+                                ticks.clone(),
+                                format!(
+                                    "burst drop #{drop_num}/{max_drops} for max_tick={max_tick} in [{from_tick}..={to_tick}]"
+                                ),
+                            );
+                            dropped = true;
+                            break;
+                        }
+                    }
+                }
+                if dropped {
+                    continue;
+                }
+            }
+
+            // Check DelayTicks (holds BOTH InputBatch and InputRepair so ALL copies are delayed).
+            if is_input_payload {
+                let mut delayed = false;
+                for (rule_idx, rule) in self.config.rules.iter().enumerate() {
+                    if let TransportFaultRule::DelayTicks {
+                        from_tick,
+                        to_tick,
+                        delay_ms,
+                    } = rule
+                        && ticks.iter().any(|&t| t >= *from_tick && t <= *to_tick)
+                    {
+                        let first_seen = *self.delay_rule_first_seen.entry(rule_idx).or_insert(now);
+                        let release_at = first_seen + Duration::from_millis(*delay_ms);
+                        if now < release_at {
+                            let reason = format!(
+                                "delayed ticks [{from_tick}..={to_tick}] by {delay_ms}ms (release_at={}ms)",
+                                self.wall_ms(release_at)
+                            );
+                            self.record(
+                                now,
+                                from_player,
+                                "delayed",
+                                &msg,
+                                ticks.clone(),
+                                reason.clone(),
+                            );
+                            self.delayed_queue.push_back(DelayedPacket {
+                                release_at,
+                                from_player,
+                                msg: msg.clone(),
+                                ticks: ticks.clone(),
+                                reason,
+                            });
+                            delayed = true;
+                            break;
+                        }
+                    }
+                }
+                if delayed {
+                    continue;
+                }
+            }
+
+            // Check ReorderHoldTick (holds packets containing hold_tick until a strictly newer packet delivers).
+            if is_input_payload {
+                let mut matched_reorder: Option<(u64, u64)> = None;
+                for (rule_idx, rule) in self.config.rules.iter().enumerate() {
+                    if let TransportFaultRule::ReorderHoldTick {
+                        hold_tick,
+                        release_after_newer_tick,
+                    } = rule
+                    {
+                        let already_released =
+                            self.reorder_rule_released.get(&rule_idx).copied().unwrap_or(false);
+                        if !already_released
+                            && ticks.contains(hold_tick)
+                            && ticks.iter().all(|&t| t < *release_after_newer_tick)
+                        {
+                            matched_reorder = Some((*hold_tick, *release_after_newer_tick));
+                            break;
+                        }
+                    }
+                }
+                if let Some((hold_tick, release_after_newer_tick)) = matched_reorder {
+                    self.record(
+                        now,
+                        from_player,
+                        "reordered_held",
+                        &msg,
+                        ticks.clone(),
+                        format!(
+                            "holding older packet with tick {hold_tick} until tick >= {release_after_newer_tick} arrives first"
+                        ),
+                    );
+                    self.reorder_held.push(ReorderHeldPacket {
+                        release_after_newer_tick,
+                        from_player,
+                        msg: msg.clone(),
+                        ticks: ticks.clone(),
+                    });
+                    continue;
+                }
+            }
+
+            // Deliver this message normally (and check if it should be duplicated).
+            let mut extra_dups = 0u8;
+            if is_input_payload {
+                for (rule_idx, rule) in self.config.rules.iter().enumerate() {
+                    if let TransportFaultRule::DuplicateTick { tick, extra_copies } = rule
+                        && ticks.contains(tick)
+                        && !self.dup_rule_fired.get(&rule_idx).copied().unwrap_or(false)
+                    {
+                        self.dup_rule_fired.insert(rule_idx, true);
+                        extra_dups = *extra_copies;
+                        break;
+                    }
+                }
+            }
+
+            self.record(
+                now,
+                from_player,
+                "delivered",
+                &msg,
+                ticks.clone(),
+                "normal delivery".to_string(),
+            );
+            ready.push((from_player, msg.clone()));
+
+            for copy_idx in 1..=extra_dups {
+                self.record(
+                    now,
+                    from_player,
+                    "duplicated",
+                    &msg,
+                    ticks.clone(),
+                    format!("injected duplicate #{copy_idx}/{extra_dups}"),
+                );
+                ready.push((from_player, msg.clone()));
+            }
+
+            // If this delivered packet satisfies any ReorderHoldTick trigger, release held older packets AFTER it.
+            if let Some(&max_delivered_tick) = ticks.iter().max()
+                && !self.reorder_held.is_empty()
+            {
+                let held_items = std::mem::take(&mut self.reorder_held);
+                let mut remaining = Vec::new();
+                for held in held_items {
+                    if max_delivered_tick >= held.release_after_newer_tick {
+                        // Mark matching rules released so future packets are not re-held.
+                        for (rule_idx, rule) in self.config.rules.iter().enumerate() {
+                            if let TransportFaultRule::ReorderHoldTick {
+                                release_after_newer_tick,
+                                ..
+                            } = rule
+                                && *release_after_newer_tick == held.release_after_newer_tick
+                            {
+                                self.reorder_rule_released.insert(rule_idx, true);
+                            }
+                        }
+                        self.record(
+                            now,
+                            held.from_player,
+                            "reordered_released",
+                            &held.msg,
+                            held.ticks.clone(),
+                            format!(
+                                "released older packet AFTER newer tick {max_delivered_tick} was delivered"
+                            ),
+                        );
+                        ready.push((held.from_player, held.msg));
+                    } else {
+                        remaining.push(held);
+                    }
+                }
+                self.reorder_held = remaining;
+            }
+        }
+
+        ready
+    }
+}

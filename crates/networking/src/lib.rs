@@ -13,9 +13,11 @@ pub mod signaling;
 
 #[cfg(feature = "net-lightyear")]
 pub use lightyear_session::{
-    ControlHandshake, ControlMessage, DualChannelTraffic, LightyearAvianSession,
-    LightyearSessionConfig, LightyearSessionDiagnostics, MatchboxP2PTransport,
-    SR2_LIGHTYEAR_PROTOCOL_VERSION,
+    AppliedOrderSummary, ContiguousInputLedger, ControlHandshake, ControlMessage,
+    DualChannelTraffic, FaultDeliveryEvent, LOCKSTEP_INPUT_REDUNDANCY, LedgerStats,
+    LightyearAvianSession, LightyearSessionConfig, LightyearSessionDiagnostics,
+    LockstepPauseRecord, LockstepTickRecord, MatchboxP2PTransport, SR2_LIGHTYEAR_PROTOCOL_VERSION,
+    TransportFaultConfig, TransportFaultRule,
 };
 
 pub use matchbox_socket::PeerId;

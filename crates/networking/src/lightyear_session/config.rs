@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use sr2_protocol::session::{SessionError, SyncMode};
 use sr2_protocol::{DEFAULT_SIGNALING_URL, PlayerId, fnv1a_64};
 
+use super::fault_injector::TransportFaultConfig;
+
 /// Wire protocol version for SR2's `ch1` pre-game control handshake.
 pub const SR2_LIGHTYEAR_PROTOCOL_VERSION: u32 = 1;
 
@@ -50,12 +52,17 @@ pub struct LightyearSessionConfig {
     pub prediction_window_ticks: u16,
     /// Optional explicit room seed override (defaults to `fnv1a_64(room.as_bytes())`).
     pub room_seed_override: Option<u64>,
+    /// Optional explicit stable gameplay `PlayerId` override (decouples comparative tests
+    /// from random Matchbox transport UUIDs while keeping `ch1` duplicate detection active).
+    pub player_id_override: Option<PlayerId>,
     /// Optional explicit protocol version override (used by negative compatibility tests).
     pub protocol_version_override: Option<u32>,
     /// Lead ticks added by `P2PSession` when choosing a shared future start tick.
     pub p2p_start_delay_ticks: u16,
     /// Timeout waiting for all peers to finish `ch1` handshake + `P2PStarted`.
     pub handshake_timeout: Duration,
+    /// Opt-in, test-only `ch0` delivery fault injector (always `None` in normal gameplay).
+    pub test_fault_injector: Option<TransportFaultConfig>,
 }
 
 impl Default for LightyearSessionConfig {
@@ -68,9 +75,11 @@ impl Default for LightyearSessionConfig {
             input_delay_ticks: 1,
             prediction_window_ticks: 8,
             room_seed_override: None,
+            player_id_override: None,
             protocol_version_override: None,
             p2p_start_delay_ticks: 12,
             handshake_timeout: Duration::from_secs(12),
+            test_fault_injector: None,
         }
     }
 }
@@ -83,6 +92,12 @@ impl LightyearSessionConfig {
                 "lightyear provider does not support sync mode 'state-sync' (use 'rollback' or 'lockstep')"
                     .to_string(),
             ));
+        }
+        if self.sync_mode == SyncMode::Lockstep && self.prediction_window_ticks != 0 {
+            return Err(SessionError::Rejected(format!(
+                "lightyear lockstep mode requires prediction_window_ticks == 0, got {}",
+                self.prediction_window_ticks
+            )));
         }
         if self.expected_peers < 2 {
             return Err(SessionError::Rejected(format!(
@@ -99,6 +114,11 @@ impl LightyearSessionConfig {
         if self.signaling_url.trim().is_empty() {
             return Err(SessionError::Rejected(
                 "signaling_url must not be empty".to_string(),
+            ));
+        }
+        if self.player_id_override == Some(0) {
+            return Err(SessionError::Rejected(
+                "player_id_override must be non-zero".to_string(),
             ));
         }
         Ok(())

@@ -340,6 +340,36 @@ impl MatchboxP2PTransport {
         self.local_player_id
     }
 
+    pub fn send_control_to_peer(&mut self, peer_id: PeerId, message: &ControlMessage) -> bool {
+        if self.fatal_error.is_some() || !self.connected_peers.contains_key(&peer_id) {
+            return false;
+        }
+        if let Ok(bytes) = serde_json::to_vec(message) {
+            self.traffic.ch1_tx_messages += 1;
+            self.traffic.ch1_tx_bytes += bytes.len() as u64;
+            self.socket
+                .channel_mut(CHANNEL_CONTROL)
+                .send(Bytes::from(bytes), peer_id);
+            return true;
+        }
+        false
+    }
+
+    /// Rebinds a connected transport `PeerId` to its negotiated gameplay `PlayerId` from `ch1` `Hello`.
+    pub fn bind_peer_player_id(&mut self, peer_id: PeerId, player_id: PlayerId) {
+        if let Some(old_player) = self.connected_peers.insert(peer_id, player_id)
+            && old_player != player_id
+            && self.player_to_peer.get(&old_player) == Some(&peer_id)
+        {
+            self.player_to_peer.remove(&old_player);
+        }
+        self.player_to_peer.insert(player_id, peer_id);
+    }
+
+    pub fn connected_peer_ids(&self) -> Vec<PeerId> {
+        self.connected_peers.keys().copied().collect()
+    }
+
     pub fn connected_players(&self) -> Vec<PlayerId> {
         self.player_to_peer.keys().copied().collect()
     }

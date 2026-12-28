@@ -22,8 +22,11 @@ pub const MAX_UNITS_PER_ORDER: usize = 64;
 pub const MAX_TICK_INPUT_BYTES: usize = 2048;
 
 /// Discrete one-shot order payload carried inside [`TickOrder`].
+///
+/// Uses standard externally-tagged `serde` representation so it round-trips cleanly
+/// across both JSON and non-self-describing binary codecs (such as Lightyear's `postcard`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum OneShotOrderKind {
     /// Navigate selected unit(s) to arena XZ coordinates.
     Move { target: [f32; 2] },
@@ -263,7 +266,7 @@ impl TickInput {
 ///
 /// Lockstep must never substitute [`TickInputSlot::Missing`] with [`TickInput::empty()`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "presence", content = "input", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum TickInputSlot {
     #[default]
     Missing,
