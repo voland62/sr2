@@ -48,19 +48,19 @@ impl Sr2TickInput {
     }
 
     pub fn to_arena_unit_input(self) -> ArenaUnitInput {
-        ArenaUnitInput {
-            held: MoveInput {
+        ArenaUnitInput::from_held_and_order(
+            MoveInput {
                 forward: self.forward,
                 strafe: self.strafe,
                 turn: self.turn,
                 world_relative: self.world_relative,
             }
             .clamped(),
-            order: self.order_id.map(|id| PendingMoveOrder {
+            self.order_id.map(|id| PendingMoveOrder {
                 id,
                 target: self.order_target,
             }),
-        }
+        )
     }
 }
 

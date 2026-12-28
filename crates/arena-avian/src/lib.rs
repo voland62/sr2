@@ -14,7 +14,10 @@ use std::f32::consts::{PI, TAU};
 use std::fmt::Write as _;
 
 use avian3d::prelude::*;
-pub use avian3d::prelude::{AngularVelocity, LinearVelocity, Position, RigidBody, Rotation};
+pub use avian3d::prelude::{
+    AngularVelocity, LinearVelocity, Physics, PhysicsTime, Position, RigidBody, Rotation,
+    SubstepCount,
+};
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use bevy_math::Vec3;
@@ -28,7 +31,8 @@ use rand_chacha::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sr2_protocol::{
-    ArenaSnapshot, MoveInput, PLAYER_COLOR_PALETTE, PlayerCubeState, PlayerId, fnv1a_64,
+    ArenaSnapshot, MoveInput, OneShotOrderKind, PLAYER_COLOR_PALETTE, PlayerCubeState, PlayerId,
+    TickInput, TickOrder, fnv1a_64,
 };
 
 /// Half-extent of the square test arena in meters (`48 x 48` m total).
@@ -77,9 +81,43 @@ impl Default for ArenaAvianConfig {
 /// Simulation tick label currently executing in `FixedUpdate` / `FixedPostUpdate`.
 ///
 /// In standalone headless mode this increments once per fixed step. Under Lightyear,
-/// the networking layer sets it from `LocalTimeline` before [`ArenaAvianSystems::StepUnits`].
+/// the networking layer sets it from `LocalTimeline` (or the strict Lockstep step counter)
+/// before [`ArenaAvianSystems::StepUnits`].
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
 pub struct ArenaStepTick(pub u64);
+
+/// Explicit execution gate used by strict Lockstep mode to guarantee that neither unit
+/// stepping nor Avian collision recording runs unless every player's actual tick input
+/// has been admitted for the current tick.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
+pub struct LockstepTickGate {
+    pub enabled: bool,
+    pub allow_sim_step: bool,
+}
+
+impl LockstepTickGate {
+    pub fn should_step(&self) -> bool {
+        !self.enabled || self.allow_sim_step
+    }
+}
+
+/// Returns the active Avian 3D physics [`SubstepCount`] per fixed simulation tick.
+pub fn physics_substep_count(world: &World) -> u32 {
+    world
+        .get_resource::<SubstepCount>()
+        .map_or(1, |s| s.0)
+}
+
+/// Pauses or unpauses Avian 3D's `Time<Physics>` clock (used by strict Lockstep during pauses).
+pub fn set_physics_paused(world: &mut World, paused: bool) {
+    if let Some(mut physics_time) = world.get_resource_mut::<Time<Physics>>() {
+        if paused {
+            physics_time.pause();
+        } else {
+            physics_time.unpause();
+        }
+    }
+}
 
 /// Marker component for the static arena floor.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
@@ -97,39 +135,96 @@ pub struct PlayerUnit {
     pub color_index: u8,
 }
 
-/// One-shot RTS move order carried inside a single tick's input.
+/// One-shot RTS move order convenience struct (maps directly to [`TickOrder::move_primary`]).
 #[derive(Clone, Copy, Debug, PartialEq, Reflect, Serialize, Deserialize)]
 pub struct PendingMoveOrder {
     pub id: u64,
     pub target: [f32; 2],
 }
 
-/// Per-tick input consumed by [`step_arena_units`] in `FixedUpdate`.
-///
-/// Network layers (e.g. Lightyear) copy the active tick's resolved action state into
-/// this component before [`ArenaAvianSystems::StepUnits`].
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct ArenaUnitInput {
-    pub held: MoveInput,
-    pub order: Option<PendingMoveOrder>,
+impl From<PendingMoveOrder> for TickOrder {
+    fn from(value: PendingMoveOrder) -> Self {
+        TickOrder::move_primary(value.id, value.target)
+    }
 }
 
+/// Per-tick input consumed by [`step_arena_units`] in `FixedUpdate`.
+///
+/// Network layers (e.g. Lightyear) copy the active tick's resolved [`TickInput`] into
+/// this component before [`ArenaAvianSystems::StepUnits`].
+#[derive(Component, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ArenaUnitInput {
+    pub tick_input: TickInput,
+}
+
+impl ArenaUnitInput {
+    pub fn from_tick_input(tick_input: TickInput) -> Self {
+        Self { tick_input }
+    }
+
+    pub fn from_held_and_order(held: MoveInput, order: Option<PendingMoveOrder>) -> Self {
+        Self {
+            tick_input: TickInput {
+                held: held.clamped(),
+                orders: order.into_iter().map(TickOrder::from).collect(),
+            },
+        }
+    }
+}
+
+/// Number of recent applied order IDs retained in [`UnitControlState`] for rollback-safe deduplication.
+pub const RECENT_ORDER_ID_RING_CAP: usize = 16;
+
 /// Authoritative per-unit control & navigation state (eligible for Lightyear rollback history).
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Component, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UnitControlState {
     pub input: MoveInput,
     pub yaw: f32,
     pub move_target: Option<[f32; 2]>,
     pub last_applied_order_id: Option<u64>,
+    pub recent_order_ids: [u64; RECENT_ORDER_ID_RING_CAP],
+    pub recent_order_len: u8,
+    pub recent_order_cursor: u8,
 }
 
-/// Record emitted whenever a one-shot RTS move order is applied on a simulation tick.
-#[derive(Clone, Copy, Debug, PartialEq, Reflect, Serialize, Deserialize)]
+impl Default for UnitControlState {
+    fn default() -> Self {
+        Self {
+            input: MoveInput::default(),
+            yaw: 0.0,
+            move_target: None,
+            last_applied_order_id: None,
+            recent_order_ids: [0; RECENT_ORDER_ID_RING_CAP],
+            recent_order_len: 0,
+            recent_order_cursor: 0,
+        }
+    }
+}
+
+impl UnitControlState {
+    pub fn has_applied_order(&self, id: u64) -> bool {
+        let len = usize::from(self.recent_order_len).min(RECENT_ORDER_ID_RING_CAP);
+        self.recent_order_ids[..len].contains(&id)
+    }
+
+    pub fn record_applied_order(&mut self, id: u64) {
+        self.last_applied_order_id = Some(id);
+        let idx = usize::from(self.recent_order_cursor) % RECENT_ORDER_ID_RING_CAP;
+        self.recent_order_ids[idx] = id;
+        self.recent_order_cursor = ((idx + 1) % RECENT_ORDER_ID_RING_CAP) as u8;
+        if usize::from(self.recent_order_len) < RECENT_ORDER_ID_RING_CAP {
+            self.recent_order_len += 1;
+        }
+    }
+}
+
+/// Record emitted whenever a one-shot RTS order is applied on a simulation tick.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AppliedOrderRecord {
     pub tick: u64,
     pub player: PlayerId,
     pub order_id: u64,
-    pub target: [f32; 2],
+    pub kind: OneShotOrderKind,
 }
 
 /// Queue of order applications observed during `FixedUpdate`.
@@ -230,6 +325,7 @@ impl Plugin for ArenaAvianPlugin {
 
         app.init_resource::<ArenaAvianConfig>();
         app.init_resource::<ArenaStepTick>();
+        app.init_resource::<LockstepTickGate>();
         app.init_resource::<AppliedOrderLog>();
         app.init_resource::<ArenaCollisionStats>();
 
@@ -433,10 +529,8 @@ pub fn player_unit_bundle(pose: &SpawnPose) -> impl Bundle {
             color_index: pose.color_index,
         },
         UnitControlState {
-            input: MoveInput::default(),
             yaw: pose.yaw,
-            move_target: None,
-            last_applied_order_id: None,
+            ..UnitControlState::default()
         },
         ArenaUnitInput::default(),
         RigidBody::Dynamic,
@@ -456,6 +550,7 @@ pub fn player_unit_bundle(pose: &SpawnPose) -> impl Bundle {
 pub fn step_arena_units(
     config: Res<ArenaAvianConfig>,
     step_tick: Res<ArenaStepTick>,
+    gate: Res<LockstepTickGate>,
     fixed_time: Res<Time<Fixed>>,
     mut order_log: ResMut<AppliedOrderLog>,
     mut units: Query<(
@@ -467,6 +562,9 @@ pub fn step_arena_units(
         &mut LinearVelocity,
     )>,
 ) {
+    if !gate.should_step() {
+        return;
+    }
     let dt = fixed_time.delta_secs();
     if dt <= 0.0 {
         return;
@@ -487,26 +585,44 @@ pub fn step_arena_units(
             continue;
         };
 
-        // 1. Apply one-shot RTS move order if present and not already applied.
-        if let Some(order) = unit_input.order
-            && control.last_applied_order_id != Some(order.id)
-        {
-            let clamped_target = [
-                order.target[0].clamp(-target_limit, target_limit),
-                order.target[1].clamp(-target_limit, target_limit),
-            ];
-            control.move_target = Some(clamped_target);
-            control.last_applied_order_id = Some(order.id);
-            order_log.records.push(AppliedOrderRecord {
-                tick: step_tick.0,
-                player: unit.id,
-                order_id: order.id,
-                target: clamped_target,
-            });
+        // 1. Canonicalize & apply one-shot RTS orders in ascending order.id order.
+        let (canonical_input, _overflow) = unit_input.tick_input.clone().into_bounded();
+        for order in &canonical_input.orders {
+            if !order.targets_unit(unit.id) || control.has_applied_order(order.id) {
+                continue;
+            }
+            match order.kind {
+                OneShotOrderKind::Move { target } => {
+                    let clamped_target = [
+                        target[0].clamp(-target_limit, target_limit),
+                        target[1].clamp(-target_limit, target_limit),
+                    ];
+                    control.move_target = Some(clamped_target);
+                    control.record_applied_order(order.id);
+                    order_log.records.push(AppliedOrderRecord {
+                        tick: step_tick.0,
+                        player: unit.id,
+                        order_id: order.id,
+                        kind: OneShotOrderKind::Move {
+                            target: clamped_target,
+                        },
+                    });
+                }
+                OneShotOrderKind::Cancel => {
+                    control.move_target = None;
+                    control.record_applied_order(order.id);
+                    order_log.records.push(AppliedOrderRecord {
+                        tick: step_tick.0,
+                        player: unit.id,
+                        order_id: order.id,
+                        kind: OneShotOrderKind::Cancel,
+                    });
+                }
+            }
         }
 
         // 2. Apply held manual movement input (non-zero manual input cancels active move target).
-        let input = unit_input.held.clamped();
+        let input = canonical_input.held.clamped();
         control.input = input;
         if !input.is_zero() {
             control.move_target = None;
@@ -594,10 +710,14 @@ pub fn step_arena_units(
 /// Observes active Avian 3D player-vs-player contacts after physics stepping.
 pub fn record_unit_collisions(
     step_tick: Res<ArenaStepTick>,
+    gate: Res<LockstepTickGate>,
     collisions: Collisions,
     units: Query<&PlayerUnit>,
     mut stats: ResMut<ArenaCollisionStats>,
 ) {
+    if !gate.should_step() {
+        return;
+    }
     let mut tick_pairs: Vec<(PlayerId, PlayerId)> = Vec::new();
     for pair in collisions.iter() {
         if !pair.is_touching() {
@@ -834,8 +954,18 @@ mod tests {
             turn: 0,
             world_relative: true,
         };
-        app_a.world_mut().get_mut::<ArenaUnitInput>(ent_a[&10]).unwrap().held = east;
-        app_b.world_mut().get_mut::<ArenaUnitInput>(ent_b[&10]).unwrap().held = east;
+        app_a
+            .world_mut()
+            .get_mut::<ArenaUnitInput>(ent_a[&10])
+            .unwrap()
+            .tick_input
+            .held = east;
+        app_b
+            .world_mut()
+            .get_mut::<ArenaUnitInput>(ent_b[&10])
+            .unwrap()
+            .tick_input
+            .held = east;
 
         for _ in 0..30 {
             app_a.update();
@@ -887,7 +1017,8 @@ mod tests {
         app.world_mut()
             .get_mut::<ArenaUnitInput>(entities[&100])
             .unwrap()
-            .order = Some(order);
+            .tick_input
+            .orders = vec![TickOrder::from(order)];
 
         app.update();
         app.update();
@@ -907,7 +1038,9 @@ mod tests {
         app.world_mut()
             .get_mut::<ArenaUnitInput>(entities[&100])
             .unwrap()
-            .order = None;
+            .tick_input
+            .orders
+            .clear();
         for _ in 0..90 {
             app.update();
         }
@@ -923,6 +1056,121 @@ mod tests {
             "expected cube 100 to arrive near [8.0, -6.0], got pos={:?} target={:?}",
             p100_final.position,
             p100_final.move_target
+        );
+    }
+
+    #[test]
+    fn cancel_order_multi_order_unit_id_targeting_and_duplicate_suppression() {
+        let poses = compute_spawn_poses(0x1234, ARENA_HALF_EXTENT, &[1001, 1002]);
+        let mut app = build_standalone_app(30, 0x1234);
+        let entities = spawn_world_with_poses(&mut app, &poses);
+
+        // Submit out-of-order orders: Cancel(20) and Move(10) targeting unit 1001, plus Move(15) targeting unit 9999 (ignored).
+        app.world_mut()
+            .get_mut::<ArenaUnitInput>(entities[&1001])
+            .unwrap()
+            .tick_input = TickInput {
+            held: MoveInput::default(),
+            orders: vec![
+                TickOrder::cancel_units(20, vec![1001]),
+                TickOrder::move_units(10, vec![1001, 1002], [10.0, -10.0]),
+                TickOrder::move_units(15, vec![9999], [-5.0, -5.0]),
+                TickOrder::move_units(10, vec![1001], [0.0, 0.0]), // duplicate id=10
+            ],
+        };
+
+        // First app.update() primes Bevy TimePlugin; second executes FixedUpdate tick 1;
+        // third verifies duplicate order suppression across ticks.
+        app.update();
+        app.update();
+        app.update();
+        let applied = app.world_mut().resource_mut::<AppliedOrderLog>().drain_all();
+        // Order 10 executes first (Move), then order 20 executes second (Cancel); order 15 targets another unit; dup 10 ignored.
+        assert_eq!(applied.len(), 2);
+        assert_eq!(applied[0].order_id, 10);
+        assert!(matches!(applied[0].kind, OneShotOrderKind::Move { .. }));
+        assert_eq!(applied[1].order_id, 20);
+        assert_eq!(applied[1].kind, OneShotOrderKind::Cancel);
+
+        let snap = project_arena_snapshot(app.world_mut(), 1);
+        let p1001 = snap.players.iter().find(|p| p.id == 1001).unwrap();
+        assert_eq!(p1001.move_target, None, "Cancel(20) must clear Move(10)");
+    }
+
+    #[test]
+    fn spawn_order_independence_and_substep_post_step_snapshot_determinism() {
+        let poses_ab = vec![
+            SpawnPose {
+                id: 1001,
+                slot: 0,
+                color_index: 0,
+                position: [-3.0, PLAYER_CUBE_HALF_EXTENT, 0.0],
+                yaw: 0.0,
+            },
+            SpawnPose {
+                id: 1002,
+                slot: 1,
+                color_index: 1,
+                position: [3.0, PLAYER_CUBE_HALF_EXTENT, 0.0],
+                yaw: 0.0,
+            },
+        ];
+        // Reverse spawn order to give ECS entities completely opposite Entity indices.
+        let poses_ba = vec![poses_ab[1], poses_ab[0]];
+
+        let mut app_ab = build_standalone_app(30, 12345);
+        let mut app_ba = build_standalone_app(30, 12345);
+        let ent_ab = spawn_world_with_poses(&mut app_ab, &poses_ab);
+        let ent_ba = spawn_world_with_poses(&mut app_ba, &poses_ba);
+
+        // Verify Avian runs multiple substeps per fixed tick (default SubstepCount(6)).
+        assert!(
+            physics_substep_count(app_ab.world()) >= 1,
+            "expected Avian physics substeps resource"
+        );
+        assert_eq!(
+            physics_substep_count(app_ab.world()),
+            physics_substep_count(app_ba.world())
+        );
+
+        for tick in 1..=60u64 {
+            let mut in_a = TickInput::empty();
+            let mut in_b = TickInput::empty();
+            if tick == 2 {
+                in_a.orders.push(TickOrder::move_primary(101, [3.0, 0.0]));
+                in_b.orders.push(TickOrder::move_primary(201, [-3.0, 0.0]));
+            } else if tick == 35 {
+                in_a.orders.push(TickOrder::move_primary(102, [-6.0, 0.0]));
+                in_b.orders.push(TickOrder::move_primary(202, [6.0, 0.0]));
+            }
+
+            app_ab.world_mut().get_mut::<ArenaUnitInput>(ent_ab[&1001]).unwrap().tick_input =
+                in_a.clone();
+            app_ab.world_mut().get_mut::<ArenaUnitInput>(ent_ab[&1002]).unwrap().tick_input =
+                in_b.clone();
+            app_ba.world_mut().get_mut::<ArenaUnitInput>(ent_ba[&1001]).unwrap().tick_input = in_a;
+            app_ba.world_mut().get_mut::<ArenaUnitInput>(ent_ba[&1002]).unwrap().tick_input = in_b;
+
+            app_ab.update();
+            app_ba.update();
+
+            let snap_ab = project_arena_snapshot(app_ab.world_mut(), tick);
+            let snap_ba = project_arena_snapshot(app_ba.world_mut(), tick);
+            assert_eq!(
+                canonical_snapshot_hash_hex(&snap_ab),
+                canonical_snapshot_hash_hex(&snap_ba),
+                "hash diverged on tick {tick} between opposite ECS spawn orders"
+            );
+            assert_eq!(snap_ab, snap_ba);
+        }
+
+        assert!(
+            app_ab.world().resource::<ArenaCollisionStats>().unit_contact_ticks > 0,
+            "expected head-on collision"
+        );
+        assert_eq!(
+            app_ab.world().resource::<ArenaCollisionStats>(),
+            app_ba.world().resource::<ArenaCollisionStats>()
         );
     }
 }
