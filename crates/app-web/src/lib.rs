@@ -5,6 +5,11 @@ use sr2_client_bevy::{BridgeHandle, DEFAULT_CUBE_COUNT, DEFAULT_TICK_RATE_HZ};
 use sr2_protocol::{AppSceneMode, DEFAULT_SIGNALING_URL, PlatformConfig, RenderBackend, UiCommand};
 use wasm_bindgen::prelude::*;
 
+#[cfg(feature = "net-lightyear")]
+mod lightyear_web;
+#[cfg(feature = "net-lightyear")]
+pub use lightyear_web::*;
+
 static WEB_BRIDGE: OnceLock<BridgeHandle> = OnceLock::new();
 static LAST_POLLED_SEQ: AtomicU64 = AtomicU64::new(0);
 

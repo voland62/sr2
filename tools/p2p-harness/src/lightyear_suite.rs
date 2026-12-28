@@ -49,6 +49,31 @@ pub struct LightyearSuiteOptions {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LightyearTickPlayerSample {
+    pub id: String,
+    pub slot: usize,
+    pub color_index: u8,
+    pub position: [f32; 3],
+    pub velocity: [f32; 3],
+    pub yaw: f32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LightyearTickSample {
+    pub wall_ms: u64,
+    pub calculated_tick: u64,
+    pub confirmed_tick: Option<u64>,
+    pub state_hash: String,
+    pub unit_contact_ticks: u64,
+    pub unit_contact_events: u64,
+    pub ch0_tx_packets: u64,
+    pub ch0_rx_packets: u64,
+    pub ch1_tx_messages: u64,
+    pub ch1_rx_messages: u64,
+    pub players: Vec<LightyearTickPlayerSample>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LightyearPeerReport {
     pub name: String,
     pub pid: u32,
@@ -56,7 +81,11 @@ pub struct LightyearPeerReport {
     pub room: String,
     pub final_state: String,
     pub local_player_id: Option<PlayerId>,
+    #[serde(default)]
+    pub local_player_id_str: Option<String>,
     pub roster: Vec<PlayerId>,
+    #[serde(default)]
+    pub roster_str: Vec<String>,
     pub initial_state_hash: Option<String>,
     pub ch1_handshake_complete: bool,
     pub p2p_started: bool,
@@ -418,6 +447,7 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
     let mut script = "idle".to_string();
     let mut duration_ms: u64 = 8_000;
     let mut output_json: Option<PathBuf> = None;
+    let mut samples_json: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -504,6 +534,12 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
                     output_json = Some(PathBuf::from(v));
                 }
             }
+            "--samples-json" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    samples_json = Some(PathBuf::from(v));
+                }
+            }
             other => {
                 eprintln!("Unknown option for lightyear-peer: {other}");
                 return ExitCode::FAILURE;
@@ -532,13 +568,17 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
         err_text = Some(format!("{err:?}"));
     }
 
-    let overall_deadline = Instant::now() + Duration::from_millis(duration_ms);
+    let run_started = Instant::now();
+    let overall_deadline = run_started + Duration::from_millis(duration_ms);
     let mut ready_at: Option<Instant> = None;
     let mut last_step_at = Instant::now();
     let mut initial_positions: std::collections::BTreeMap<PlayerId, [f32; 3]> =
         std::collections::BTreeMap::new();
     let mut script_commands_sent = false;
+    let mut second_order_sent = false;
     let mut order_applied_events = 0usize;
+    let mut tick_samples: Vec<LightyearTickSample> = Vec::new();
+    let mut last_recorded_tick: Option<u64> = None;
 
     while err_text.is_none() && Instant::now() < overall_deadline {
         if let Err(err) = session.poll() {
@@ -577,7 +617,7 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
                 });
 
                 match script.as_str() {
-                    "collision-a" => {
+                    "collision-a" | "visibility-linux" => {
                         if let Some(target) = remote_pos {
                             let _ = session.submit(SessionCommand::MoveOrder { id: 101, target });
                         }
@@ -599,6 +639,18 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
                 }
             }
 
+            if script == "visibility-linux"
+                && !second_order_sent
+                && let Some(r_at) = ready_at
+                && now.saturating_duration_since(r_at) >= Duration::from_millis(6_500)
+            {
+                second_order_sent = true;
+                let _ = session.submit(SessionCommand::MoveOrder {
+                    id: 102,
+                    target: [0.0, 0.0],
+                });
+            }
+
             let elapsed = now.saturating_duration_since(last_step_at);
             last_step_at = now;
             if let Err(err) = session.advance(elapsed) {
@@ -606,6 +658,40 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
                 break;
             }
             order_applied_events += session.drain_events().len();
+
+            if samples_json.is_some()
+                && let (Some(prog), Some(snap)) = (session.progress(), session.snapshot())
+                && last_recorded_tick != Some(prog.calculated)
+            {
+                last_recorded_tick = Some(prog.calculated);
+                let diag_now = session.diagnostics();
+                let players = snap
+                    .players
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, p)| LightyearTickPlayerSample {
+                        id: p.id.to_string(),
+                        slot,
+                        color_index: p.color_index,
+                        position: p.position,
+                        velocity: p.velocity,
+                        yaw: p.yaw,
+                    })
+                    .collect();
+                tick_samples.push(LightyearTickSample {
+                    wall_ms: run_started.elapsed().as_millis() as u64,
+                    calculated_tick: prog.calculated,
+                    confirmed_tick: prog.confirmed,
+                    state_hash: diag_now.state_hash.unwrap_or_default(),
+                    unit_contact_ticks: diag_now.collision_stats.unit_contact_ticks,
+                    unit_contact_events: diag_now.collision_stats.unit_contact_events,
+                    ch0_tx_packets: diag_now.traffic.ch0_tx_packets,
+                    ch0_rx_packets: diag_now.traffic.ch0_rx_packets,
+                    ch1_tx_messages: diag_now.traffic.ch1_tx_messages,
+                    ch1_rx_messages: diag_now.traffic.ch1_rx_messages,
+                    players,
+                });
+            }
         }
 
         thread::sleep(POLL_SLEEP);
@@ -640,6 +726,7 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
     }
 
     let prog = session.progress();
+    let roster_str: Vec<String> = diag.roster.iter().map(|id| id.to_string()).collect();
     let report = LightyearPeerReport {
         name: name.clone(),
         pid: std::process::id(),
@@ -647,7 +734,9 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
         room,
         final_state: format!("{:?}", session.state()),
         local_player_id: local_id,
+        local_player_id_str: local_id.map(|id| id.to_string()),
         roster: diag.roster,
+        roster_str,
         initial_state_hash: diag.initial_state_hash,
         ch1_handshake_complete: diag.ch1_handshake_complete,
         p2p_started: diag.p2p_started,
@@ -674,6 +763,14 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
             let _ = fs::create_dir_all(parent);
         }
         let _ = fs::write(&path, &json);
+    }
+    if let Some(path) = samples_json {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let samples_text =
+            serde_json::to_string_pretty(&tick_samples).unwrap_or_else(|_| "[]".to_string());
+        let _ = fs::write(&path, &samples_text);
     }
     println!(
         "LIGHTYEAR_PEER_REPORT_JSON:{}",

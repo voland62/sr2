@@ -105,6 +105,16 @@ p2p-bot room="arena-1" *args="":
 wasm:
     wasm-pack build crates/app-web --target web --dev --out-dir pkg --out-name sr2_app_web
 
+# Build experimental Phase 1.6 Web WASM package with net-lightyear into target/wasm-lightyear-pkg
+wasm-lightyear:
+    CARGO_INCREMENTAL=0 wasm-pack build crates/app-web --target web --dev --out-dir ../../target/wasm-lightyear-pkg --out-name sr2_app_web_lightyear -- --locked --features net-lightyear
+
+# Run real Browser WASM <-> Native Linux Lightyear+Avian verification (collision + background tab switch)
+test-web-lightyear *args="": wasm-lightyear
+    CARGO_INCREMENTAL=0 cargo build --locked -p sr2-networking --bin sr2-signaling
+    CARGO_INCREMENTAL=0 cargo build --locked -p sr2-p2p-harness --no-default-features --features net-lightyear
+    node scripts/test-web-linux-lightyear.mjs {{args}}
+
 # Build Web WASM package (size-optimized wasm-release profile + wasm-opt -Oz)
 wasm-release:
     wasm-pack build crates/app-web --target web --profile wasm-release --no-opt --out-dir pkg --out-name sr2_app_web

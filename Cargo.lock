@@ -7473,6 +7473,7 @@ dependencies = [
 name = "sr2-app-web"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "serde_json",
  "sr2-client-bevy",
  "sr2-networking",

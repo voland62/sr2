@@ -1,0 +1,353 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>SR2 Lightyear+Avian Web WASM Peer</title>
+  </head>
+  <body>
+    <pre id="status">Initializing Web WASM Lightyear+Avian peer...</pre>
+    <script type="module">
+      import init, { WebLightyearSession } from "/pkg/sr2_app_web_lightyear.js";
+
+      const params = new URLSearchParams(window.location.search);
+      const cfg = {
+        name: params.get("name") || "web-peer",
+        signaling_url: params.get("signaling") || "ws://127.0.0.1:3536",
+        room: params.get("room") || "web-linux-01",
+        sync_mode: params.get("sync") || "rollback",
+        tick_rate_hz: Number.parseInt(params.get("hz") || "15", 10),
+        expected_peers: Number.parseInt(params.get("expectedPeers") || "2", 10),
+        input_delay_ticks: Number.parseInt(params.get("delay") || "1", 10),
+        prediction_window_ticks: Number.parseInt(params.get("window") || "8", 10),
+        p2p_start_delay_ticks: Number.parseInt(params.get("startDelay") || "10", 10),
+        handshake_timeout_ms: Number.parseInt(params.get("handshakeTimeoutMs") || "12000", 10),
+        script: params.get("script") || "collision-b",
+        duration_ms: Number.parseInt(params.get("durationMs") || "7000", 10),
+        report_url: params.get("reportUrl") || "/peer-report",
+        ready_url: params.get("readyUrl") || "/peer-ready",
+      };
+
+      const statusEl = document.getElementById("status");
+      const runStartMs = performance.now();
+      let session = null;
+      let finished = false;
+      let readyNotified = false;
+      let readyWallMs = null;
+      let scriptCommandsSent = false;
+      let postReturnOrderSent = false;
+      let sawHidden = false;
+      let postReturnOrderPending = false;
+      let lastFrameMs = runStartMs;
+      let lastStepMs = runStartMs;
+      let frameCount = 0;
+      let maxRafGapMs = 0;
+      let lastRecordedTick = null;
+      let orderAppliedEvents = 0;
+      let errorText = null;
+      const initialPositions = new Map();
+      const tickSamples = [];
+      const frameObservations = [];
+      const visibilityEvents = [];
+      const appliedEventLog = [];
+
+      function safeObserve() {
+        if (!session) return null;
+        try {
+          return JSON.parse(session.observe_json());
+        } catch (err) {
+          return null;
+        }
+      }
+
+      document.addEventListener("visibilitychange", () => {
+        const nowMs = performance.now() - runStartMs;
+        const obs = safeObserve();
+        if (document.hidden) {
+          sawHidden = true;
+        } else if (sawHidden && cfg.script === "visibility-web" && !postReturnOrderSent) {
+          postReturnOrderPending = true;
+        }
+        visibilityEvents.push({
+          wall_ms: Math.round(nowMs),
+          visibility_state: document.visibilityState,
+          hidden: document.hidden,
+          frame_count: frameCount,
+          state: obs ? obs.state : null,
+          peer_count: obs ? obs.peer_count : 0,
+          calculated_tick: obs ? obs.calculated_tick : null,
+          confirmed_tick: obs ? obs.confirmed_tick : null,
+          ch0_tx_packets: obs ? obs.ch0_tx_packets : 0,
+          ch0_rx_packets: obs ? obs.ch0_rx_packets : 0,
+          ch1_tx_messages: obs ? obs.ch1_tx_messages : 0,
+          ch1_rx_messages: obs ? obs.ch1_rx_messages : 0,
+        });
+      });
+
+      window.addEventListener("error", (ev) => {
+        if (!errorText) {
+          errorText = `window.error: ${ev.message || String(ev.error)}`;
+        }
+      });
+
+      window.addEventListener("unhandledrejection", (ev) => {
+        if (!errorText) {
+          errorText = `unhandledrejection: ${String(ev.reason)}`;
+        }
+      });
+
+      async function postJson(url, payload) {
+        try {
+          await fetch(url, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+        } catch (_err) {
+          // Best-effort delivery; final report is retried on shutdown.
+        }
+      }
+
+      async function finalizeAndReport() {
+        if (finished) return;
+        finished = true;
+
+        const obs = safeObserve();
+        let localDisp = 0;
+        let remoteDisp = 0;
+        if (obs && Array.isArray(obs.players)) {
+          for (const p of obs.players) {
+            const initPos = initialPositions.get(p.id);
+            if (!initPos) continue;
+            const dx = p.position[0] - initPos[0];
+            const dz = p.position[2] - initPos[2];
+            const d = Math.hypot(dx, dz);
+            if (p.id === obs.local_player_id) {
+              localDisp = d;
+            } else {
+              remoteDisp = Math.max(remoteDisp, d);
+            }
+          }
+        }
+
+        const report = {
+          name: cfg.name,
+          platform: "web-wasm",
+          user_agent: navigator.userAgent,
+          script: cfg.script,
+          room: cfg.room,
+          final_state: obs ? obs.state : "Error",
+          local_player_id: obs ? obs.local_player_id : null,
+          roster: obs ? obs.roster : [],
+          initial_state_hash: obs ? obs.initial_state_hash : null,
+          ch1_handshake_complete: obs ? obs.ch1_handshake_complete : false,
+          p2p_started: obs ? obs.p2p_started : false,
+          p2p_start_tick: obs ? obs.p2p_start_tick : null,
+          peer_count: obs ? obs.peer_count : 0,
+          signaling_status: obs ? obs.signaling_status : "Unknown",
+          signaling_error: obs ? obs.signaling_error : null,
+          calculated_tick: obs ? obs.calculated_tick : null,
+          confirmed_tick: obs ? obs.confirmed_tick : null,
+          unit_contact_ticks: obs ? obs.unit_contact_ticks : 0,
+          unit_contact_events: obs ? obs.unit_contact_events : 0,
+          last_contact_tick: obs ? obs.last_contact_tick : null,
+          ch0_tx_packets: obs ? obs.ch0_tx_packets : 0,
+          ch0_rx_packets: obs ? obs.ch0_rx_packets : 0,
+          ch0_tx_bytes: obs ? obs.ch0_tx_bytes : 0,
+          ch0_rx_bytes: obs ? obs.ch0_rx_bytes : 0,
+          ch1_tx_messages: obs ? obs.ch1_tx_messages : 0,
+          ch1_rx_messages: obs ? obs.ch1_rx_messages : 0,
+          ch1_tx_bytes: obs ? obs.ch1_tx_bytes : 0,
+          ch1_rx_bytes: obs ? obs.ch1_rx_bytes : 0,
+          local_displacement_m: localDisp,
+          remote_displacement_m: remoteDisp,
+          order_applied_events: orderAppliedEvents,
+          applied_events: appliedEventLog,
+          final_state_hash: obs ? obs.state_hash : null,
+          final_players: obs ? obs.players : [],
+          ready_wall_ms: readyWallMs,
+          total_wall_ms: Math.round(performance.now() - runStartMs),
+          total_raf_frames: frameCount,
+          max_raf_gap_ms: Math.round(maxRafGapMs),
+          post_return_order_sent: postReturnOrderSent,
+          error: errorText || (obs ? obs.last_error : null),
+        };
+
+        statusEl.textContent = JSON.stringify(report, null, 2);
+        await postJson(cfg.report_url, {
+          report,
+          tick_samples: tickSamples,
+          frame_observations: frameObservations,
+          visibility_events: visibilityEvents,
+        });
+      }
+
+      async function main() {
+        try {
+          await init();
+          session = new WebLightyearSession(
+            JSON.stringify({
+              signaling_url: cfg.signaling_url,
+              sync_mode: cfg.sync_mode,
+              tick_rate_hz: cfg.tick_rate_hz,
+              expected_peers: cfg.expected_peers,
+              input_delay_ticks: cfg.input_delay_ticks,
+              prediction_window_ticks: cfg.prediction_window_ticks,
+              p2p_start_delay_ticks: cfg.p2p_start_delay_ticks,
+              handshake_timeout_ms: cfg.handshake_timeout_ms,
+            })
+          );
+          session.join(cfg.room);
+        } catch (err) {
+          errorText = `init/join failed: ${String(err)}`;
+          await finalizeAndReport();
+          return;
+        }
+
+        const deadlineMs = runStartMs + cfg.duration_ms;
+
+        // Safety watchdog in case the tab remains hidden past deadline and rAF never resumes.
+        const watchdog = setInterval(() => {
+          if (!finished && performance.now() >= deadlineMs + 4000) {
+            clearInterval(watchdog);
+            finalizeAndReport();
+          }
+        }, 500);
+
+        function stepFrame(nowMs) {
+          if (finished) {
+            clearInterval(watchdog);
+            return;
+          }
+
+          frameCount += 1;
+          const rawGapMs = nowMs - lastFrameMs;
+          if (frameCount > 1 && rawGapMs > maxRafGapMs) {
+            maxRafGapMs = rawGapMs;
+          }
+          lastFrameMs = nowMs;
+
+          try {
+            session.poll();
+          } catch (err) {
+            errorText = `poll failed: ${String(err)}`;
+            clearInterval(watchdog);
+            finalizeAndReport();
+            return;
+          }
+
+          let obs = safeObserve();
+          if (obs && obs.state === "Ready") {
+            if (!readyNotified) {
+              readyNotified = true;
+              readyWallMs = Math.round(nowMs - runStartMs);
+              lastStepMs = nowMs;
+              for (const p of obs.players) {
+                initialPositions.set(p.id, p.position);
+              }
+              postJson(cfg.ready_url, {
+                name: cfg.name,
+                wall_ms: readyWallMs,
+                local_player_id: obs.local_player_id,
+                roster: obs.roster,
+                p2p_start_tick: obs.p2p_start_tick,
+                initial_state_hash: obs.initial_state_hash,
+              });
+            }
+
+            if (!scriptCommandsSent) {
+              scriptCommandsSent = true;
+              const remote = obs.players.find((p) => p.id !== obs.local_player_id);
+              if (remote && (cfg.script === "collision-b" || cfg.script === "visibility-web")) {
+                session.submit_move_order(201, remote.position[0], remote.position[2]);
+              }
+            }
+
+            if (postReturnOrderPending && !postReturnOrderSent) {
+              postReturnOrderPending = false;
+              postReturnOrderSent = true;
+              try {
+                session.submit_move_order(202, 0.0, 0.0);
+              } catch (err) {
+                errorText = `post-return submit_move_order failed: ${String(err)}`;
+              }
+            }
+
+            const rawStepMs = Math.max(0, nowMs - lastStepMs);
+            lastStepMs = nowMs;
+            // Clamp per-frame simulation delta like a standard game loop while recording rawGapMs honestly.
+            const stepMs = Math.min(rawStepMs, 100);
+            try {
+              session.advance_ms(stepMs);
+            } catch (err) {
+              errorText = `advance_ms failed: ${String(err)}`;
+              clearInterval(watchdog);
+              finalizeAndReport();
+              return;
+            }
+
+            const drained = JSON.parse(session.drain_events_json());
+            for (const ev of drained) {
+              appliedEventLog.push(ev);
+              if (ev.kind === "OrderApplied") {
+                orderAppliedEvents += 1;
+              }
+            }
+
+            obs = safeObserve();
+            if (obs && obs.calculated_tick !== null && obs.calculated_tick !== lastRecordedTick) {
+              lastRecordedTick = obs.calculated_tick;
+              tickSamples.push({
+                wall_ms: Math.round(nowMs - runStartMs),
+                calculated_tick: obs.calculated_tick,
+                confirmed_tick: obs.confirmed_tick,
+                state_hash: obs.state_hash || "",
+                unit_contact_ticks: obs.unit_contact_ticks,
+                unit_contact_events: obs.unit_contact_events,
+                ch0_tx_packets: obs.ch0_tx_packets,
+                ch0_rx_packets: obs.ch0_rx_packets,
+                ch1_tx_messages: obs.ch1_tx_messages,
+                ch1_rx_messages: obs.ch1_rx_messages,
+                players: obs.players.map((p) => ({
+                  id: p.id,
+                  slot: p.slot,
+                  color_index: p.color_index,
+                  position: p.position,
+                  velocity: p.velocity,
+                  yaw: p.yaw,
+                })),
+              });
+            }
+          }
+
+          frameObservations.push({
+            frame: frameCount,
+            wall_ms: Math.round(nowMs - runStartMs),
+            raw_dt_ms: Math.round(rawGapMs),
+            visibility_state: document.visibilityState,
+            hidden: document.hidden,
+            state: obs ? obs.state : null,
+            peer_count: obs ? obs.peer_count : 0,
+            calculated_tick: obs ? obs.calculated_tick : null,
+            confirmed_tick: obs ? obs.confirmed_tick : null,
+            ch0_tx_packets: obs ? obs.ch0_tx_packets : 0,
+            ch0_rx_packets: obs ? obs.ch0_rx_packets : 0,
+            unit_contact_ticks: obs ? obs.unit_contact_ticks : 0,
+          });
+
+          statusEl.textContent = `state=${obs ? obs.state : "?"} vis=${document.visibilityState} tick=${obs ? obs.calculated_tick : "-"} conf=${obs ? obs.confirmed_tick : "-"} ch0_rx=${obs ? obs.ch0_rx_packets : 0} contacts=${obs ? obs.unit_contact_ticks : 0}`;
+
+          if (nowMs >= deadlineMs) {
+            clearInterval(watchdog);
+            finalizeAndReport();
+            return;
+          }
+          requestAnimationFrame(stepFrame);
+        }
+
+        requestAnimationFrame(stepFrame);
+      }
+
+      main();
+    </script>
+  </body>
+</html>
