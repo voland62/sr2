@@ -7,6 +7,8 @@ mod bot;
 #[allow(dead_code)]
 mod cluster;
 #[cfg(feature = "net-lightyear")]
+mod lightyear_net_suite;
+#[cfg(feature = "net-lightyear")]
 mod lightyear_suite;
 #[cfg(feature = "net-reference")]
 #[allow(dead_code)]
@@ -92,6 +94,7 @@ fn main() -> ExitCode {
         "bot" => run_bot_subcommand(&args[1..]),
         "peer" => run_peer_subcommand(&args[1..]),
         "lightyear-peer" => run_lightyear_peer_subcommand(&args[1..]),
+        "lightyear-dyn-peer" => run_lightyear_dyn_peer_subcommand(&args[1..]),
         "suite" => parse_and_run_suite(&args[1..]),
         _ => parse_and_run_suite(&args),
     }
@@ -150,12 +153,26 @@ fn run_lightyear_peer_subcommand(args: &[String]) -> ExitCode {
     }
 }
 
+fn run_lightyear_dyn_peer_subcommand(args: &[String]) -> ExitCode {
+    #[cfg(feature = "net-lightyear")]
+    {
+        lightyear_net_suite::run_lightyear_dyn_peer(args)
+    }
+    #[cfg(not(feature = "net-lightyear"))]
+    {
+        let _ = args;
+        eprintln!("'lightyear-dyn-peer' subcommand requires feature 'net-lightyear'.");
+        ExitCode::FAILURE
+    }
+}
+
 fn parse_and_run_suite(args: &[String]) -> ExitCode {
     let mut provider = ProviderChoice::Reference;
     let mut sync_override: Option<SyncMode> = None;
     let mut mode_override: Option<ModeChoice> = None;
     let mut input_delay_override: Option<u16> = None;
     let mut prediction_window_override: Option<u16> = None;
+    let mut suite_opt: Option<String> = None;
     let mut scenario_opt: Option<String> = None;
     let mut positional_opt: Option<String> = None;
     let mut seed: u64 = 0x5EED_1601;
@@ -324,11 +341,20 @@ fn parse_and_run_suite(args: &[String]) -> ExitCode {
                 save_artifacts = true;
                 ref_args.push(args[i].clone());
             }
+            "--suite" => {
+                ref_args.push(args[i].clone());
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("Missing value for --suite");
+                    return ExitCode::FAILURE;
+                };
+                suite_opt = Some(val.clone());
+                ref_args.push(val.clone());
+            }
             // Reference-specific value-taking flags must consume their argument cleanly so
             // their values are never misparsed as positional scenario filters.
-            flag @ ("--suite" | "--peers" | "--profile" | "--impairment" | "--duration") => {
+            flag @ ("--peers" | "--profile" | "--impairment" | "--duration") => {
                 let flag_name: &'static str = match flag {
-                    "--suite" => "--suite",
                     "--peers" => "--peers",
                     "--profile" => "--profile",
                     "--impairment" => "--impairment",
@@ -421,7 +447,31 @@ fn parse_and_run_suite(args: &[String]) -> ExitCode {
                 );
                 return ExitCode::FAILURE;
             }
+            let suite_is_net = match suite_opt.as_deref() {
+                None => false,
+                Some(s) if s.eq_ignore_ascii_case("net") => true,
+                Some(other) => {
+                    eprintln!(
+                        "Unsupported --suite '{other}' for --provider lightyear (expected: net or omit --suite)"
+                    );
+                    return ExitCode::FAILURE;
+                }
+            };
             if list_only {
+                if suite_is_net {
+                    #[cfg(feature = "net-lightyear")]
+                    {
+                        lightyear_net_suite::print_net_scenarios_list(sync_mode);
+                        return ExitCode::SUCCESS;
+                    }
+                    #[cfg(not(feature = "net-lightyear"))]
+                    {
+                        eprintln!(
+                            "Provider 'lightyear' is not compiled in. Rebuild with `--features net-lightyear`."
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                }
                 match sync_mode {
                     SyncMode::Lockstep => {
                         println!(
@@ -459,7 +509,7 @@ fn parse_and_run_suite(args: &[String]) -> ExitCode {
             }
             #[cfg(feature = "net-lightyear")]
             {
-                lightyear_suite::run_lightyear_suite(lightyear_suite::LightyearSuiteOptions {
+                let opts = lightyear_suite::LightyearSuiteOptions {
                     sync_mode,
                     scenario_filter: scenario_opt.or(positional_opt),
                     tick_rate_hz,
@@ -469,11 +519,17 @@ fn parse_and_run_suite(args: &[String]) -> ExitCode {
                     repeat,
                     save_artifacts,
                     artifacts_root,
-                })
+                };
+                if suite_is_net {
+                    lightyear_net_suite::run_lightyear_net_suite(opts)
+                } else {
+                    lightyear_suite::run_lightyear_suite(opts)
+                }
             }
             #[cfg(not(feature = "net-lightyear"))]
             {
                 let _ = (
+                    suite_is_net,
                     scenario_opt,
                     positional_opt,
                     seed,

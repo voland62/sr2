@@ -221,7 +221,7 @@ pub struct LightyearSuiteReport {
 
 struct ManagedSignaling {
     url: String,
-    child: Child,
+    child: Option<Child>,
 }
 
 impl ManagedSignaling {
@@ -278,7 +278,10 @@ impl ManagedSignaling {
             .ok();
 
         match rx.recv_timeout(SIGNALING_READY_TIMEOUT) {
-            Ok(url) => Ok(Self { url, child }),
+            Ok(url) => Ok(Self {
+                url,
+                child: Some(child),
+            }),
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -286,13 +289,27 @@ impl ManagedSignaling {
             }
         }
     }
+
+    fn into_parts(mut self) -> (String, Child) {
+        let url = std::mem::take(&mut self.url);
+        let child = self.child.take().expect("signaling child present");
+        (url, child)
+    }
 }
 
 impl Drop for ManagedSignaling {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
+}
+
+pub(crate) fn spawn_signaling_child() -> Result<(String, Child), String> {
+    let (_harness_exe, signaling_exe) = ensure_lightyear_binaries()?;
+    let managed = ManagedSignaling::spawn(&signaling_exe)?;
+    Ok(managed.into_parts())
 }
 
 /// RAII child-process wrapper that drains stdout/stderr on background threads, enforces
