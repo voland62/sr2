@@ -333,3 +333,15 @@ impl WebLightyearSession {
         self.session.leave();
     }
 }
+
+/// Replays an `ArenaJournalSpec` JSON deterministically in browser WebAssembly using the exact
+/// same `sr2_arena_avian` ECS + Avian 3D world as Native Linux (Phase 1.6 acceptance check).
+#[wasm_bindgen]
+pub fn replay_arena_avian_journal_json(journal_json: &str) -> Result<String, JsValue> {
+    let spec: sr2_networking::ArenaJournalSpec = serde_json::from_str(journal_json)
+        .map_err(|e| JsValue::from_str(&format!("invalid ArenaJournalSpec JSON: {e}")))?;
+    spec.validate().map_err(|e| JsValue::from_str(&e))?;
+    let result = sr2_networking::replay_arena_journal("wasm32-web", &spec);
+    serde_json::to_string(&result)
+        .map_err(|e| JsValue::from_str(&format!("serialize ArenaJournalReplayResult: {e}")))
+}

@@ -14,10 +14,15 @@ use std::f32::consts::{PI, TAU};
 use std::fmt::Write as _;
 
 pub mod checkpoint;
+pub mod journal;
 pub use checkpoint::{
     ArenaWorldCheckpoint, CheckpointPlayerState, apply_roster_changes_to_checkpoint,
     capture_world_checkpoint, compute_dynamic_join_spawn_pose, pick_unused_color_index,
     player_unit_bundle_from_checkpoint, restore_world_from_checkpoint,
+};
+pub use journal::{
+    ArenaJournalReplayResult, ArenaJournalSpec, ArenaJournalTickDigest, EXTRA_UNIT_ID_BASE,
+    ExtraUnitOwner, compute_extra_unit_poses, replay_arena_journal,
 };
 
 use avian3d::prelude::*;
@@ -610,6 +615,7 @@ pub fn step_arena_units(
     mut units: Query<(
         Entity,
         &PlayerUnit,
+        Option<&ExtraUnitOwner>,
         &ArenaUnitInput,
         &mut UnitControlState,
         &Position,
@@ -636,7 +642,9 @@ pub fn step_arena_units(
     ordered_entities.sort_unstable_by_key(|(id, _)| *id);
 
     for (_player_id, entity) in ordered_entities {
-        let Ok((_, unit, unit_input, mut control, pos, mut lin_vel)) = units.get_mut(entity) else {
+        let Ok((_, unit, extra_owner, unit_input, mut control, pos, mut lin_vel)) =
+            units.get_mut(entity)
+        else {
             continue;
         };
 
@@ -654,24 +662,28 @@ pub fn step_arena_units(
                     ];
                     control.move_target = Some(clamped_target);
                     control.record_applied_order(order.id);
-                    order_log.records.push(AppliedOrderRecord {
-                        tick: step_tick.0,
-                        player: unit.id,
-                        order_id: order.id,
-                        kind: OneShotOrderKind::Move {
-                            target: clamped_target,
-                        },
-                    });
+                    if extra_owner.is_none() {
+                        order_log.records.push(AppliedOrderRecord {
+                            tick: step_tick.0,
+                            player: unit.id,
+                            order_id: order.id,
+                            kind: OneShotOrderKind::Move {
+                                target: clamped_target,
+                            },
+                        });
+                    }
                 }
                 OneShotOrderKind::Cancel => {
                     control.move_target = None;
                     control.record_applied_order(order.id);
-                    order_log.records.push(AppliedOrderRecord {
-                        tick: step_tick.0,
-                        player: unit.id,
-                        order_id: order.id,
-                        kind: OneShotOrderKind::Cancel,
-                    });
+                    if extra_owner.is_none() {
+                        order_log.records.push(AppliedOrderRecord {
+                            tick: step_tick.0,
+                            player: unit.id,
+                            order_id: order.id,
+                            kind: OneShotOrderKind::Cancel,
+                        });
+                    }
                 }
             }
         }
