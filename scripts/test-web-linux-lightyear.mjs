@@ -453,7 +453,7 @@ class CdpClient {
   }
 }
 
-function launchChrome({ url, enableCdp }) {
+export function launchChrome({ url, enableCdp }) {
   const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "sr2-chrome-lightyear-"));
   const args = [
     "--headless=new",
@@ -1940,7 +1940,9 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (path.resolve(process.argv[1] || "") === import.meta.filename) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

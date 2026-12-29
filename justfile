@@ -32,9 +32,15 @@ test-determinism ticks="1000":
     cargo run -p sr2-app-desktop -- --smoke-check --ticks {{ticks}} --cubes 300 --tick-rate 60
     cargo run -p sr2-app-desktop -- --smoke-check --ticks {{ticks}} --cubes 300 --tick-rate 15
 
-# Level 2.5: Dedicated headless P2P WebRTC E2E harness (zero-Bevy; accepts filter or flags)
+# Level 2.5: Dedicated headless P2P WebRTC E2E harness (zero-Bevy by default; enables net-lightyear when requested)
 test-p2p *args="":
-    cargo run -p sr2-p2p-harness -- {{args}}
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ " {{args}} " == *"--provider lightyear"* || " {{args}} " == *"--provider=lightyear"* || " {{args}} " == *"--provider ly"* || " {{args}} " == *"--suite bench"* || " {{args}} " == *"lightyear-"* ]]; then
+        CARGO_INCREMENTAL=0 cargo run --locked -p sr2-p2p-harness --features net-reference,net-lightyear -- {{args}}
+    else
+        cargo run -p sr2-p2p-harness -- {{args}}
+    fi
 
 # Level 4: Cross-browser + Native Linux 1000-tick bit-exact determinism check (Chromium + Firefox + x86_64)
 test-e2e ticks="1000" cubes="300":

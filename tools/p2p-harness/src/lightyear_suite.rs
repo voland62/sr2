@@ -576,6 +576,9 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
     let mut commands_json: Option<PathBuf> = None;
     let mut corrections_json: Option<PathBuf> = None;
     let mut effects_json: Option<PathBuf> = None;
+    let mut state13_corrupt_tick: Option<u64> = None;
+    let mut state13_corrupt_delta_x: f32 = 1.5;
+    let mut state13_corrupt_fired = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -732,6 +735,18 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
                 i += 1;
                 if let Some(v) = args.get(i) {
                     effects_json = Some(PathBuf::from(v));
+                }
+            }
+            "--state13-corrupt-tick" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    state13_corrupt_tick = v.parse().ok();
+                }
+            }
+            "--state13-corrupt-delta-x" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    state13_corrupt_delta_x = v.parse().unwrap_or(1.5);
                 }
             }
             other => {
@@ -1409,6 +1424,17 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
                         script_step_budget = (script_step_budget + raw_elapsed).min(fixed_dt);
                         if script_step_budget >= fixed_dt {
                             script_step_budget -= fixed_dt;
+                            if !state13_corrupt_fired
+                                && let Some(target_t) = state13_corrupt_tick
+                                && calc_now + 1 == target_t
+                                && let Some(my_id) = session.diagnostics().local_player_id
+                            {
+                                state13_corrupt_fired =
+                                    session.corrupt_player_position_for_state13(
+                                        my_id,
+                                        state13_corrupt_delta_x,
+                                    );
+                            }
                             if let Err(err) = session.advance(fixed_dt) {
                                 err_text = Some(format!("{err:?}"));
                                 break;
@@ -2952,6 +2978,507 @@ fn run_state_05_lockstep(
         passed,
         duration_ms: started.elapsed().as_millis() as u64,
         sync_mode: "lockstep".to_string(),
+        detail,
+        peer_reports,
+    }
+}
+
+/// STATE-05 under Lightyear Rollback (`--provider lightyear --sync rollback --scenario STATE-05`):
+/// exact same head-on collision, separation, delayed B->A order, seed, poses, and END tick as
+/// Lockstep STATE-05; verifies bit-exact post-replay `state_hash`, `extended_state_hash`,
+/// `inputs_by_player`, `applied_orders`, real Avian contact, and clean separation.
+fn run_state_05_rollback(
+    harness_exe: &Path,
+    signaling_url: &str,
+    opts: &LightyearSuiteOptions,
+    iteration: usize,
+    iter_dir: &Path,
+) -> LightyearScenarioResult {
+    let started = Instant::now();
+    let scen_dir = iter_dir.join("state05-rollback");
+    let _ = fs::create_dir_all(&scen_dir);
+    let room = format!("ly-state05-rb-{}-{iteration}", opts.seed);
+    let end_tick = (u64::from(opts.tick_rate_hz) * 4).max(60);
+    let delayed_tick = 2 + u64::from(opts.input_delay_ticks);
+    let delay_ms = 250u64;
+    let duration_ms = ((end_tick * 1000) / u64::from(opts.tick_rate_hz.max(1))) + 10_000;
+    let wait_budget = Duration::from_millis(duration_ms) + CHILD_WAIT_GRACE;
+
+    let fault_cfg = TransportFaultConfig {
+        rules: vec![TransportFaultRule::DelayTicks {
+            from_tick: delayed_tick,
+            to_tick: delayed_tick,
+            delay_ms,
+        }],
+    };
+    let fault_a_path = scen_dir.join("peer_a_fault.json");
+    if let Ok(text) = serde_json::to_string_pretty(&fault_cfg) {
+        let _ = fs::write(&fault_a_path, text);
+    }
+
+    let paths_a = LockstepPeerPaths {
+        output_json: scen_dir.join("peer_a_report.json"),
+        ticks_jsonl: scen_dir.join("peer_a_ticks.jsonl"),
+        pauses_json: scen_dir.join("peer_a_pauses.json"),
+        delivery_json: scen_dir.join("peer_a_delivery.json"),
+        commands_json: scen_dir.join("peer_a_commands.json"),
+        corrections_json: Some(scen_dir.join("peer_a_corrections.json")),
+        effects_json: Some(scen_dir.join("peer_a_effects.json")),
+        fault_json: Some(fault_a_path),
+    };
+    let paths_b = LockstepPeerPaths {
+        output_json: scen_dir.join("peer_b_report.json"),
+        ticks_jsonl: scen_dir.join("peer_b_ticks.jsonl"),
+        pauses_json: scen_dir.join("peer_b_pauses.json"),
+        delivery_json: scen_dir.join("peer_b_delivery.json"),
+        commands_json: scen_dir.join("peer_b_commands.json"),
+        corrections_json: Some(scen_dir.join("peer_b_corrections.json")),
+        effects_json: Some(scen_dir.join("peer_b_effects.json")),
+        fault_json: None,
+    };
+
+    let mut peer_reports = Vec::new();
+    let mut child_a = match spawn_scripted_peer_process(
+        harness_exe,
+        "peer-a",
+        signaling_url,
+        &room,
+        SyncMode::Rollback,
+        opts.tick_rate_hz,
+        opts.input_delay_ticks,
+        opts.prediction_window_ticks,
+        opts.seed,
+        1001,
+        "state05-a",
+        end_tick,
+        None,
+        duration_ms,
+        &paths_a,
+    ) {
+        Ok(c) => c,
+        Err(detail) => {
+            return LightyearScenarioResult {
+                id: "STATE-05".to_string(),
+                name: "lightyear-rollback-state05".to_string(),
+                iteration,
+                passed: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+                sync_mode: "rollback".to_string(),
+                detail,
+                peer_reports,
+            };
+        }
+    };
+
+    let mut child_b = match spawn_scripted_peer_process(
+        harness_exe,
+        "peer-b",
+        signaling_url,
+        &room,
+        SyncMode::Rollback,
+        opts.tick_rate_hz,
+        opts.input_delay_ticks,
+        opts.prediction_window_ticks,
+        opts.seed,
+        1002,
+        "state05-b",
+        end_tick,
+        None,
+        duration_ms,
+        &paths_b,
+    ) {
+        Ok(c) => c,
+        Err(detail) => {
+            child_a.stop_and_reap();
+            return LightyearScenarioResult {
+                id: "STATE-05".to_string(),
+                name: "lightyear-rollback-state05".to_string(),
+                iteration,
+                passed: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+                sync_mode: "rollback".to_string(),
+                detail,
+                peer_reports,
+            };
+        }
+    };
+
+    let wait_a = child_a.wait_with_timeout(wait_budget);
+    let wait_b = child_b.wait_with_timeout(wait_budget);
+    child_a.write_logs(&scen_dir, "peer_a");
+    child_b.write_logs(&scen_dir, "peer_b");
+
+    let check = (|| -> Result<String, String> {
+        wait_a?;
+        wait_b?;
+        let a = read_peer_report(&paths_a.output_json)?;
+        let b = read_peer_report(&paths_b.output_json)?;
+        let raw_a = read_ticks_jsonl(&paths_a.ticks_jsonl)?;
+        let raw_b = read_ticks_jsonl(&paths_b.ticks_jsonl)?;
+
+        let mut final_a: BTreeMap<u64, LockstepTickRecord> = BTreeMap::new();
+        for rec in raw_a {
+            final_a.insert(rec.gameplay_tick, rec);
+        }
+        let mut final_b: BTreeMap<u64, LockstepTickRecord> = BTreeMap::new();
+        for rec in raw_b {
+            final_b.insert(rec.gameplay_tick, rec);
+        }
+
+        let mut failures = Vec::new();
+        if a.pid == b.pid {
+            failures.push("expected two distinct OS processes".to_string());
+        }
+        if a.final_state != "Ready" || b.final_state != "Ready" {
+            failures.push(format!("final states=({},{})", a.final_state, b.final_state));
+        }
+        if a.confirmed_tick != Some(end_tick) || b.confirmed_tick != Some(end_tick) {
+            failures.push(format!(
+                "incomplete confirmation: a={:?} b={:?} expected={end_tick}",
+                a.confirmed_tick, b.confirmed_tick
+            ));
+        }
+        if a.lockstep_tick_records_dropped > 0 || b.lockstep_tick_records_dropped > 0 {
+            failures.push("dropped tick records".to_string());
+        }
+
+        let mut hash_matches = 0u64;
+        let mut ext_matches = 0u64;
+        let mut max_pos_diff_m = 0.0f32;
+        let mut min_pair_dist_m = f32::INFINITY;
+        let mut final_pair_dist_m = 0.0f32;
+        let mut order_201_a = Vec::new();
+        let mut order_201_b = Vec::new();
+
+        for t in 1..=end_tick {
+            let (Some(ra), Some(rb)) = (final_a.get(&t), final_b.get(&t)) else {
+                failures.push(format!("missing tick {t} on peer A or B"));
+                continue;
+            };
+            if ra.state_hash == rb.state_hash {
+                hash_matches += 1;
+            } else {
+                failures.push(format!("state_hash mismatch at tick {t}"));
+            }
+            if ra.extended_state_hash == rb.extended_state_hash {
+                ext_matches += 1;
+            } else {
+                failures.push(format!("extended_state_hash mismatch at tick {t}"));
+            }
+            if ra.inputs_by_player != rb.inputs_by_player {
+                failures.push(format!("inputs_by_player mismatch at tick {t}"));
+            }
+            if ra.applied_orders != rb.applied_orders {
+                failures.push(format!("applied_orders mismatch at tick {t}"));
+            }
+            max_pos_diff_m = max_pos_diff_m.max(max_snapshot_pos_diff(&ra.snapshot, &rb.snapshot));
+            if let (Some(p1), Some(p2)) = (
+                ra.snapshot.players.iter().find(|p| p.id == 1001),
+                ra.snapshot.players.iter().find(|p| p.id == 1002),
+            ) {
+                let d = ((p1.position[0] - p2.position[0]).powi(2)
+                    + (p1.position[2] - p2.position[2]).powi(2))
+                .sqrt();
+                min_pair_dist_m = min_pair_dist_m.min(d);
+                if t == end_tick {
+                    final_pair_dist_m = d;
+                }
+            }
+            if ra.applied_orders.iter().any(|o| o.order_id == 201) {
+                order_201_a.push(t);
+            }
+            if rb.applied_orders.iter().any(|o| o.order_id == 201) {
+                order_201_b.push(t);
+            }
+        }
+
+        if a.unit_contact_ticks == 0 || b.unit_contact_ticks == 0 {
+            failures.push(format!(
+                "expected physical Avian collision on both peers (a={}, b={})",
+                a.unit_contact_ticks, b.unit_contact_ticks
+            ));
+        }
+        if final_pair_dist_m < min_pair_dist_m + 2.0 {
+            failures.push(format!(
+                "expected clean separation after collision (min={min_pair_dist_m:.2}m final={final_pair_dist_m:.2}m)"
+            ));
+        }
+        if order_201_a != vec![delayed_tick] || order_201_b != vec![delayed_tick] {
+            failures.push(format!(
+                "expected order 201 exact-once at tick {delayed_tick}, got a={order_201_a:?} b={order_201_b:?}"
+            ));
+        }
+
+        let detail = format!(
+            "pids=({},{}) W={} hash_eq={}/{} ext_eq={}/{} max_pos_diff={:.6}m contacts=({},{}) dist=({:.2}m->{:.2}m) rollbacks=({},{}) order201=({:?},{:?})",
+            a.pid,
+            b.pid,
+            opts.prediction_window_ticks,
+            hash_matches,
+            end_tick,
+            ext_matches,
+            end_tick,
+            max_pos_diff_m,
+            a.unit_contact_ticks,
+            b.unit_contact_ticks,
+            min_pair_dist_m,
+            final_pair_dist_m,
+            a.rollback_count,
+            b.rollback_count,
+            order_201_a.first().copied(),
+            order_201_b.first().copied()
+        );
+        peer_reports.push(a);
+        peer_reports.push(b);
+        if failures.is_empty() {
+            Ok(detail)
+        } else {
+            Err(format!("{} | {}", failures.join("; "), detail))
+        }
+    })();
+
+    let (passed, detail) = match check {
+        Ok(s) => (true, s),
+        Err(e) => (false, e),
+    };
+    LightyearScenarioResult {
+        id: "STATE-05".to_string(),
+        name: "lightyear-rollback-state05".to_string(),
+        iteration,
+        passed,
+        duration_ms: started.elapsed().as_millis() as u64,
+        sync_mode: "rollback".to_string(),
+        detail,
+        peer_reports,
+    }
+}
+
+/// Negative control STATE-13 for Lightyear (both Lockstep & Rollback):
+/// injects a 1.5m local Avian Position.x shift on Peer A immediately before tick 20 and verifies
+/// that the unchanged pairwise comparator matches ticks 1..=19 bit-for-bit and detects exact
+/// `first_diff == Some(20)` on BOTH `state_hash` and `extended_state_hash` without crashing.
+fn run_state_13_lightyear(
+    harness_exe: &Path,
+    signaling_url: &str,
+    opts: &LightyearSuiteOptions,
+    iteration: usize,
+    iter_dir: &Path,
+) -> LightyearScenarioResult {
+    let started = Instant::now();
+    let mode_label = sync_mode_str(opts.sync_mode);
+    let scen_dir = iter_dir.join(format!("state13-{mode_label}"));
+    let _ = fs::create_dir_all(&scen_dir);
+    let room = format!("ly-state13-{mode_label}-{}-{iteration}", opts.seed);
+    let end_tick = 40u64;
+    let corrupt_tick = 20u64;
+    let duration_ms = 12_000u64;
+    let wait_budget = Duration::from_millis(duration_ms) + CHILD_WAIT_GRACE;
+
+    let paths_a = LockstepPeerPaths {
+        output_json: scen_dir.join("peer_a_report.json"),
+        ticks_jsonl: scen_dir.join("peer_a_ticks.jsonl"),
+        pauses_json: scen_dir.join("peer_a_pauses.json"),
+        delivery_json: scen_dir.join("peer_a_delivery.json"),
+        commands_json: scen_dir.join("peer_a_commands.json"),
+        corrections_json: None,
+        effects_json: None,
+        fault_json: None,
+    };
+    let paths_b = LockstepPeerPaths {
+        output_json: scen_dir.join("peer_b_report.json"),
+        ticks_jsonl: scen_dir.join("peer_b_ticks.jsonl"),
+        pauses_json: scen_dir.join("peer_b_pauses.json"),
+        delivery_json: scen_dir.join("peer_b_delivery.json"),
+        commands_json: scen_dir.join("peer_b_commands.json"),
+        corrections_json: None,
+        effects_json: None,
+        fault_json: None,
+    };
+
+    let build_cmd = |name: &str, pid: PlayerId, script: &str, paths: &LockstepPeerPaths, corrupt: bool| {
+        let mut cmd = ProcessCommand::new(harness_exe);
+        cmd.args([
+            "lightyear-peer",
+            "--name",
+            name,
+            "--signaling",
+            signaling_url,
+            "--room",
+            &room,
+            "--sync",
+            mode_label,
+            "--tick-rate",
+            &opts.tick_rate_hz.to_string(),
+            "--input-delay",
+            &opts.input_delay_ticks.to_string(),
+            "--prediction-window",
+            &opts.prediction_window_ticks.to_string(),
+            "--expected-peers",
+            "2",
+            "--seed",
+            &opts.seed.to_string(),
+            "--player-id",
+            &pid.to_string(),
+            "--end-tick",
+            &end_tick.to_string(),
+            "--script",
+            script,
+            "--duration-ms",
+            &duration_ms.to_string(),
+            "--output-json",
+            &paths.output_json.to_string_lossy(),
+            "--ticks-jsonl",
+            &paths.ticks_jsonl.to_string_lossy(),
+            "--pauses-json",
+            &paths.pauses_json.to_string_lossy(),
+            "--delivery-json",
+            &paths.delivery_json.to_string_lossy(),
+            "--commands-json",
+            &paths.commands_json.to_string_lossy(),
+        ]);
+        if corrupt {
+            cmd.args([
+                "--state13-corrupt-tick",
+                &corrupt_tick.to_string(),
+                "--state13-corrupt-delta-x",
+                "1.5",
+            ]);
+        }
+        ManagedPeerChild::spawn(name, cmd)
+    };
+
+    let mut peer_reports = Vec::new();
+    let mut child_a = match build_cmd("peer-a", 1001, "state05-a", &paths_a, true) {
+        Ok(c) => c,
+        Err(detail) => {
+            return LightyearScenarioResult {
+                id: "STATE-13".to_string(),
+                name: format!("lightyear-{mode_label}-state13-neg"),
+                iteration,
+                passed: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+                sync_mode: mode_label.to_string(),
+                detail,
+                peer_reports,
+            };
+        }
+    };
+    let mut child_b = match build_cmd("peer-b", 1002, "state05-b", &paths_b, false) {
+        Ok(c) => c,
+        Err(detail) => {
+            child_a.stop_and_reap();
+            return LightyearScenarioResult {
+                id: "STATE-13".to_string(),
+                name: format!("lightyear-{mode_label}-state13-neg"),
+                iteration,
+                passed: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+                sync_mode: mode_label.to_string(),
+                detail,
+                peer_reports,
+            };
+        }
+    };
+
+    let wait_a = child_a.wait_with_timeout(wait_budget);
+    let wait_b = child_b.wait_with_timeout(wait_budget);
+    child_a.write_logs(&scen_dir, "peer_a");
+    child_b.write_logs(&scen_dir, "peer_b");
+
+    let check = (|| -> Result<String, String> {
+        wait_a?;
+        wait_b?;
+        let a = read_peer_report(&paths_a.output_json)?;
+        let b = read_peer_report(&paths_b.output_json)?;
+        let raw_a = read_ticks_jsonl(&paths_a.ticks_jsonl)?;
+        let raw_b = read_ticks_jsonl(&paths_b.ticks_jsonl)?;
+        let mut final_a: BTreeMap<u64, LockstepTickRecord> = BTreeMap::new();
+        for rec in raw_a {
+            final_a.insert(rec.gameplay_tick, rec);
+        }
+        let mut final_b: BTreeMap<u64, LockstepTickRecord> = BTreeMap::new();
+        for rec in raw_b {
+            final_b.insert(rec.gameplay_tick, rec);
+        }
+
+        let mut failures = Vec::new();
+        if a.final_state != "Ready" || b.final_state != "Ready" {
+            failures.push(format!("final states=({},{})", a.final_state, b.final_state));
+        }
+        if a.confirmed_tick != Some(end_tick) || b.confirmed_tick != Some(end_tick) {
+            failures.push(format!("incomplete run: a={:?} b={:?}", a.confirmed_tick, b.confirmed_tick));
+        }
+        let mut first_state_diff: Option<u64> = None;
+        let mut first_ext_diff: Option<u64> = None;
+        let mut diff_at_target_m = 0.0f32;
+        for t in 1..=end_tick {
+            let (Some(ra), Some(rb)) = (final_a.get(&t), final_b.get(&t)) else {
+                failures.push(format!("missing tick {t}"));
+                continue;
+            };
+            if ra.state_hash != rb.state_hash && first_state_diff.is_none() {
+                first_state_diff = Some(t);
+            }
+            if ra.extended_state_hash != rb.extended_state_hash && first_ext_diff.is_none() {
+                first_ext_diff = Some(t);
+            }
+            if t == corrupt_tick {
+                diff_at_target_m = max_snapshot_pos_diff(&ra.snapshot, &rb.snapshot);
+            }
+        }
+        if first_state_diff != Some(corrupt_tick) {
+            failures.push(format!(
+                "expected first state_hash divergence at tick {corrupt_tick}, got {first_state_diff:?}"
+            ));
+        }
+        if first_ext_diff != Some(corrupt_tick) {
+            failures.push(format!(
+                "expected first extended_state_hash divergence at tick {corrupt_tick}, got {first_ext_diff:?}"
+            ));
+        }
+        if diff_at_target_m < 1.0 {
+            failures.push(format!(
+                "expected position diff >= 1.0m at tick {corrupt_tick}, got {diff_at_target_m:.3}m"
+            ));
+        }
+        let diff_artifact = serde_json::json!({
+            "scenario": "STATE-13",
+            "sync_mode": mode_label,
+            "injected_tick": corrupt_tick,
+            "first_state_diff_tick": first_state_diff,
+            "first_extended_diff_tick": first_ext_diff,
+            "pos_diff_at_target_m": diff_at_target_m,
+        });
+        let _ = fs::write(
+            scen_dir.join("first-divergence.json"),
+            serde_json::to_string_pretty(&diff_artifact).unwrap_or_default(),
+        );
+        let detail = format!(
+            "NEGATIVE CONTROL VERIFIED (pids=({},{}), pre_match=1..={}, first_state_diff={first_state_diff:?}, first_ext_diff={first_ext_diff:?}, pos_diff@T={diff_at_target_m:.3}m)",
+            a.pid,
+            b.pid,
+            corrupt_tick - 1
+        );
+        peer_reports.push(a);
+        peer_reports.push(b);
+        if failures.is_empty() {
+            Ok(detail)
+        } else {
+            Err(format!("{} | {}", failures.join("; "), detail))
+        }
+    })();
+
+    let (passed, detail) = match check {
+        Ok(s) => (true, s),
+        Err(e) => (false, e),
+    };
+    LightyearScenarioResult {
+        id: "STATE-13".to_string(),
+        name: format!("lightyear-{mode_label}-state13-neg"),
+        iteration,
+        passed,
+        duration_ms: started.elapsed().as_millis() as u64,
+        sync_mode: mode_label.to_string(),
         detail,
         peer_reports,
     }
@@ -5136,12 +5663,15 @@ pub fn run_lightyear_suite(opts: LightyearSuiteOptions) -> ExitCode {
     let all: Vec<(&str, &str)> = match opts.sync_mode {
         SyncMode::Lockstep => vec![
             ("STATE-05", "lightyear-lockstep-state05"),
+            ("STATE-13", "lightyear-lockstep-state13-neg"),
             ("LOCKSTEP-LOSS", "lightyear-lockstep-burst-reorder-dup"),
             ("SEAM-02", "lightyear-incompatible-config"),
             ("SESSION-01", "session-01-lifecycle"),
             ("SESSION-02", "session-02-move-order"),
         ],
         SyncMode::Rollback | SyncMode::StateSync => vec![
+            ("STATE-05", "lightyear-rollback-state05"),
+            ("STATE-13", "lightyear-rollback-state13-neg"),
             ("ROLLBACK-01", "lightyear-rollback01"),
             ("ROLLBACK-01-NEG", "lightyear-rollback01-neg-control"),
             ("ROLLBACK-WINDOW", "lightyear-rollback-window-exceeded"),
@@ -5217,7 +5747,23 @@ pub fn run_lightyear_suite(opts: LightyearSuiteOptions) -> ExitCode {
                     iteration,
                     &iter_dir,
                 ),
-                "STATE-05" => run_state_05_lockstep(
+                "STATE-05" => match opts.sync_mode {
+                    SyncMode::Lockstep => run_state_05_lockstep(
+                        &harness_exe,
+                        &signaling.url,
+                        &opts,
+                        iteration,
+                        &iter_dir,
+                    ),
+                    SyncMode::Rollback | SyncMode::StateSync => run_state_05_rollback(
+                        &harness_exe,
+                        &signaling.url,
+                        &opts,
+                        iteration,
+                        &iter_dir,
+                    ),
+                },
+                "STATE-13" => run_state_13_lightyear(
                     &harness_exe,
                     &signaling.url,
                     &opts,

@@ -10,7 +10,8 @@ mod cluster;
 mod lightyear_net_suite;
 #[cfg(feature = "net-lightyear")]
 mod lightyear_suite;
-#[cfg(feature = "net-reference")]
+#[cfg(any(feature = "net-lightyear", feature = "net-reference"))]
+mod measure;
 #[allow(dead_code)]
 mod network_profile;
 #[cfg(feature = "net-reference")]
@@ -82,6 +83,31 @@ fn parse_sync_mode(s: &str) -> Result<SyncMode, String> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    #[cfg(any(feature = "net-lightyear", feature = "net-reference"))]
+    if args.first().is_some_and(|a| a == "measure-peer") {
+        return match measure::run(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(reason) => {
+                eprintln!("measurement peer: {reason}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args.windows(2).any(|pair| pair == ["--suite", "bench"]) {
+        #[cfg(all(feature = "net-lightyear", unix))]
+        {
+            use std::os::unix::process::CommandExt;
+            let err = std::process::Command::new("node")
+                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/bench-network.mjs"))
+                .args(&args)
+                .env("SR2_MEASURE_HARNESS", env::current_exe().expect("current harness"))
+                .exec();
+            eprintln!("cannot launch benchmark controller: {err}");
+        }
+        #[cfg(not(all(feature = "net-lightyear", unix)))]
+        eprintln!("benchmark suite requires the native Unix net-lightyear harness");
+        return ExitCode::FAILURE;
+    }
     if args.is_empty() {
         return run_default_suite();
     }
@@ -478,6 +504,9 @@ fn parse_and_run_suite(args: &[String]) -> ExitCode {
                             "STATE-05       lightyear-lockstep-state05               peers=2 — 2-process strict Lockstep collision, separation, delayed B->A order, pause & bit-exact hashes"
                         );
                         println!(
+                            "STATE-13       lightyear-lockstep-state13-neg           peers=2 — 2-process strict Lockstep divergence injection negative control"
+                        );
+                        println!(
                             "LOCKSTEP-LOSS  lightyear-lockstep-burst-reorder-dup     peers=2 — 2-process strict Lockstep burst loss (>redundancy), reorder, duplicates & NACK repair"
                         );
                         println!(
@@ -492,16 +521,37 @@ fn parse_and_run_suite(args: &[String]) -> ExitCode {
                     }
                     SyncMode::Rollback | SyncMode::StateSync => {
                         println!(
-                            "SEAM-01    lightyear-seam-collision                     peers=2 — 2-process ch0/ch1 handshake, bidirectional movement & Avian collision"
+                            "STATE-05       lightyear-rollback-state05               peers=2 — 2-process Rollback head-on collision, separation, delayed B->A order & bit-exact confirmed hashes"
                         );
                         println!(
-                            "SEAM-02    lightyear-incompatible-config                peers=2 — 2-process ch1 config mismatch rejected before P2PStart"
+                            "STATE-13       lightyear-rollback-state13-neg           peers=2 — 2-process Rollback divergence injection negative control"
                         );
                         println!(
-                            "SESSION-01 session-01-lifecycle                         peers=2 — sr2_session_contract::Case::lifecycle on live Lightyear+Avian pair"
+                            "ROLLBACK-01    lightyear-rollback01                     peers=2 — 2-process Rollback misprediction, restore, replay & golden Lockstep parity"
                         );
                         println!(
-                            "SESSION-02 session-02-move-order                        peers=2 — sr2_session_contract::Case::move_order on live Lightyear+Avian pair"
+                            "ROLLBACK-01-NEG lightyear-rollback01-neg-control        peers=2 — 2-process Rollback post-restore velocity corruption negative control"
+                        );
+                        println!(
+                            "ROLLBACK-WINDOW lightyear-rollback-window-exceeded      peers=2 — 2-process Rollback >W pause & lossless recovery"
+                        );
+                        println!(
+                            "ROLLBACK-LOSS  lightyear-rollback-burst-reorder-dup     peers=2 — 2-process Rollback burst loss, reorder, duplicates & NACK repair"
+                        );
+                        println!(
+                            "SEAM-01        lightyear-seam-collision                 peers=2 — 2-process ch0/ch1 handshake, bidirectional movement & Avian collision"
+                        );
+                        println!(
+                            "SEAM-02        lightyear-incompatible-config            peers=2 — 2-process ch1 config mismatch rejected before P2PStart"
+                        );
+                        println!(
+                            "SESSION-01     session-01-lifecycle                     peers=2 — sr2_session_contract::Case::lifecycle on live Lightyear+Avian pair"
+                        );
+                        println!(
+                            "SESSION-02     session-02-move-order                    peers=2 — sr2_session_contract::Case::move_order on live Lightyear+Avian pair"
+                        );
+                        println!(
+                            "SESSION-03     session-03-confirmation                  peers=2 — sr2_session_contract::Case::confirmation on live Lightyear+Avian pair"
                         );
                     }
                 }
