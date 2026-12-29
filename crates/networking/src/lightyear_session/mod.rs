@@ -3236,6 +3236,27 @@ mod tests {
         assert_eq!(b.state(), SessionState::Ready, "peer B not ready: {:?}", b.diagnostics());
     }
 
+    /// Steps a session towards an exact `end_tick` boundary without accumulating
+    /// extra `fixed_dt` backlog inside `lockstep_accumulator` while paused.
+    /// When paused, `advance(Duration::ZERO)` keeps network/NACK polling active
+    /// and consumes the single pending `fixed_dt` on unblock so CPU contention
+    /// can never cause multi-tick catch-up to overshoot `end_tick`.
+    fn step_session_towards_end(
+        session: &mut LightyearAvianSession,
+        fixed_dt: Duration,
+        end_tick: u64,
+    ) -> Result<(), SessionError> {
+        if session.progress().is_some_and(|p| p.calculated < end_tick) {
+            let dt = if session.is_lockstep_paused() {
+                Duration::ZERO
+            } else {
+                fixed_dt
+            };
+            session.advance(dt)?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn rejects_invalid_config_before_starting() {
         let mut session = LightyearAvianSession::new(LightyearSessionConfig {
@@ -3588,18 +3609,14 @@ mod tests {
                     .expect("submit cancel order on b");
             }
 
-            // Deliberately pass 3 fixed steps in a single advance() call to prove multi-step gating!
-            let step_a = if a.progress().unwrap().calculated == 3 {
-                fixed_dt * 3
+            // Deliberately pass 3 fixed steps in a single advance() call at tick 3 to prove multi-step gating,
+            // while avoiding extra pause-backlog accumulation near `end_tick`.
+            if a.progress().unwrap().calculated == 3 {
+                a.advance(fixed_dt * 3).expect("advance a");
             } else {
-                fixed_dt
-            };
-            if a.progress().unwrap().calculated < end_tick {
-                a.advance(step_a).expect("advance a");
+                step_session_towards_end(&mut a, fixed_dt, end_tick).expect("advance a");
             }
-            if b.progress().unwrap().calculated < end_tick {
-                b.advance(fixed_dt).expect("advance b");
-            }
+            step_session_towards_end(&mut b, fixed_dt, end_tick).expect("advance b");
 
             if a.is_lockstep_paused() && a.progress().unwrap().calculated == 3 {
                 saw_pause_at_tick_3 = true;
@@ -3765,12 +3782,8 @@ mod tests {
                 .expect("submit 302");
             }
 
-            if a.progress().unwrap().calculated < end_tick {
-                a.advance(fixed_dt).expect("advance a");
-            }
-            if b.progress().unwrap().calculated < end_tick {
-                b.advance(fixed_dt).expect("advance b");
-            }
+            step_session_towards_end(&mut a, fixed_dt, end_tick).expect("advance a");
+            step_session_towards_end(&mut b, fixed_dt, end_tick).expect("advance b");
 
             events_a.extend(a.drain_events());
             events_b.extend(b.drain_events());
@@ -3910,17 +3923,12 @@ mod tests {
             a.poll().expect("poll a");
             b.poll().expect("poll b");
 
-            if a.progress().unwrap().calculated < end_tick {
-                let step = if a.is_lockstep_paused() {
-                    fixed_dt * 3
-                } else {
-                    fixed_dt
-                };
-                a.advance(step).expect("advance a");
+            if a.is_lockstep_paused() && a.progress().unwrap().calculated == 3 {
+                a.advance(fixed_dt * 3).expect("advance a");
+            } else {
+                step_session_towards_end(&mut a, fixed_dt, end_tick).expect("advance a");
             }
-            if b.progress().unwrap().calculated < end_tick {
-                b.advance(fixed_dt).expect("advance b");
-            }
+            step_session_towards_end(&mut b, fixed_dt, end_tick).expect("advance b");
 
             let calc_a = a.progress().unwrap().calculated;
             let cnt_a = a.sim_step_counters();
@@ -4061,12 +4069,8 @@ mod tests {
                 .expect("submit post-boundary order 402");
             }
 
-            if a.progress().unwrap().calculated < end_tick {
-                a.advance(fixed_dt).expect("advance a");
-            }
-            if b.progress().unwrap().calculated < end_tick {
-                b.advance(fixed_dt).expect("advance b");
-            }
+            step_session_towards_end(&mut a, fixed_dt, end_tick).expect("advance a");
+            step_session_towards_end(&mut b, fixed_dt, end_tick).expect("advance b");
 
             // Peer A streams tick records continuously -> 0 drops, every tick preserved.
             streamed_a.extend(a.drain_lockstep_tick_records());
@@ -4241,12 +4245,8 @@ mod tests {
                 .expect("submit 601 on b");
             }
 
-            if a.progress().unwrap().calculated < end_tick {
-                a.advance(fixed_dt).expect("advance a");
-            }
-            if b.progress().unwrap().calculated < end_tick {
-                b.advance(fixed_dt).expect("advance b");
-            }
+            step_session_towards_end(&mut a, fixed_dt, end_tick).expect("advance a");
+            step_session_towards_end(&mut b, fixed_dt, end_tick).expect("advance b");
 
             let diag_a = a.diagnostics();
             if diag_a.lockstep_paused && diag_a.prediction_window_pause_count > 0 {
@@ -4433,12 +4433,8 @@ mod tests {
                     .expect("submit 703 cancel");
             }
 
-            if a.progress().unwrap().calculated < end_tick {
-                a.advance(fixed_dt).expect("advance a");
-            }
-            if b.progress().unwrap().calculated < end_tick {
-                b.advance(fixed_dt).expect("advance b");
-            }
+            step_session_towards_end(&mut a, fixed_dt, end_tick).expect("advance a");
+            step_session_towards_end(&mut b, fixed_dt, end_tick).expect("advance b");
 
             events_a.extend(a.drain_events());
             events_b.extend(b.drain_events());
@@ -4566,12 +4562,8 @@ mod tests {
                 .expect("submit 801");
             }
 
-            if a.progress().unwrap().calculated < end_tick {
-                a.advance(fixed_dt).expect("advance a");
-            }
-            if b.progress().unwrap().calculated < end_tick {
-                b.advance(fixed_dt).expect("advance b");
-            }
+            step_session_towards_end(&mut a, fixed_dt, end_tick).expect("advance a");
+            step_session_towards_end(&mut b, fixed_dt, end_tick).expect("advance b");
 
             for rec in a.drain_lockstep_tick_records() {
                 ticks_a.insert(rec.gameplay_tick, rec);
@@ -4948,12 +4940,8 @@ mod tests {
                 .expect("submit 912");
             }
 
-            if a.progress().unwrap().calculated < end_tick {
-                a.advance(fixed_dt).expect("advance a");
-            }
-            if b.progress().unwrap().calculated < end_tick {
-                b.advance(fixed_dt).expect("advance b");
-            }
+            step_session_towards_end(&mut a, fixed_dt, end_tick).expect("advance a");
+            step_session_towards_end(&mut b, fixed_dt, end_tick).expect("advance b");
 
             events_a.extend(a.drain_events());
             events_b.extend(b.drain_events());

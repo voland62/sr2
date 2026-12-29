@@ -1378,9 +1378,10 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
             } else {
                 let raw_elapsed = now.saturating_duration_since(last_step_at);
                 last_step_at = now;
-                if is_lockstep_script {
-                    // Step strictly 1 fixed tick per outer loop iteration so deterministic
-                    // tick-indexed scripts NEVER skip a `calc_now` value or misalign
+                if is_lockstep_script || end_tick.is_some() {
+                    // Step strictly 1 fixed tick per outer loop iteration (and pass Duration::ZERO
+                    // while paused) so deterministic tick-indexed scripts and `--end-tick` runs
+                    // NEVER accumulate pause backlog past `end_tick` or misalign
                     // `expected_apply_tick` across Lockstep and Rollback runs.
                     if session.is_lockstep_paused() {
                         if let Err(err) = session.advance(Duration::ZERO) {
