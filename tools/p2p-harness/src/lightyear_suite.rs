@@ -24,9 +24,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sr2_networking::{
-    AppliedOrderSummary, FaultDeliveryEvent, LedgerStats, LightyearAvianSession,
-    LightyearSessionConfig, LockstepPauseRecord, LockstepTickRecord, TransportFaultConfig,
-    TransportFaultRule,
+    AppliedOrderSummary, FaultDeliveryEvent, GameEffectKind, GameEffectRecord, LedgerStats,
+    LightyearAvianSession, LightyearSessionConfig, LockstepPauseRecord, LockstepTickRecord,
+    RollbackCorrectionRecord, TransportFaultConfig, TransportFaultRule,
 };
 use sr2_protocol::session::{Command as SessionCommand, GameSession, SessionState, SyncMode};
 use sr2_protocol::{
@@ -155,8 +155,38 @@ pub struct LightyearPeerReport {
     #[serde(default)]
     pub delivery_log_dropped: u64,
     #[serde(default)]
+    pub rollback_count: u64,
+    #[serde(default)]
+    pub total_replayed_ticks: u64,
+    #[serde(default)]
+    pub max_rollback_depth: u64,
+    #[serde(default)]
+    pub total_rollback_duration_us: u64,
+    #[serde(default)]
+    pub max_rollback_duration_us: u64,
+    #[serde(default)]
+    pub confirm_latency_samples: u64,
+    #[serde(default)]
+    pub max_confirm_latency_ms: u64,
+    #[serde(default)]
+    pub sum_confirm_latency_ms: u64,
+    #[serde(default)]
+    pub cancelled_speculative_event_count: u64,
+    #[serde(default)]
+    pub confirmed_effect_count: u64,
+    #[serde(default)]
+    pub rollback_corrections_dropped: u64,
+    #[serde(default)]
+    pub confirmed_effects_dropped: u64,
+    #[serde(default)]
+    pub prediction_window_pause_count: u64,
+    #[serde(default)]
+    pub history_overflow_count: u64,
+    #[serde(default)]
     pub ledger_stats: LedgerStats,
     pub final_state_hash: Option<String>,
+    #[serde(default)]
+    pub extended_final_state_hash: Option<String>,
     pub error: Option<String>,
 }
 
@@ -496,10 +526,11 @@ pub fn print_lightyear_peer_usage() {
     println!("      --name <label> --signaling <ws://...> --room <id>");
     println!("      --sync <rollback|lockstep> --tick-rate <hz> --input-delay <N>");
     println!("      --prediction-window <N> --expected-peers <N> --protocol-version <u32>");
-    println!("      --seed <u64> --player-id <u64> --end-tick <u64> --fault-json <path>");
-    println!("      --script <idle|collision-a|collision-b|web-linux|state05-a|state05-b|loss-a|loss-b|web-linux-lockstep-a>");
+    println!("      --seed <u64> --player-id <u64> --end-tick <u64> --rollback-tick <u64> --fault-json <path>");
+    println!("      --script <idle|collision-a|collision-b|web-linux|state05-a|state05-b|loss-a|loss-b|web-linux-lockstep-a|rollback01-a|rollback01-b>");
     println!("      --duration-ms <ms> --output-json <path> --samples-json <path>");
     println!("      --ticks-jsonl <path> --pauses-json <path> --delivery-json <path> --commands-json <path>");
+    println!("      --corrections-json <path> --effects-json <path>");
 }
 
 /// Standalone independent OS process running a single `LightyearAvianSession`.
@@ -516,6 +547,7 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
     let mut room_seed_override: Option<u64> = None;
     let mut player_id_override: Option<PlayerId> = None;
     let mut end_tick: Option<u64> = None;
+    let mut rollback_tick: u64 = 63;
     let mut fault_json_path: Option<PathBuf> = None;
     let mut script = "idle".to_string();
     let mut duration_ms: u64 = 8_000;
@@ -525,6 +557,8 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
     let mut pauses_json: Option<PathBuf> = None;
     let mut delivery_json: Option<PathBuf> = None;
     let mut commands_json: Option<PathBuf> = None;
+    let mut corrections_json: Option<PathBuf> = None;
+    let mut effects_json: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -611,6 +645,12 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
                     end_tick = v.parse().ok();
                 }
             }
+            "--rollback-tick" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    rollback_tick = v.parse().unwrap_or(63);
+                }
+            }
             "--fault-json" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -663,6 +703,18 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
                 i += 1;
                 if let Some(v) = args.get(i) {
                     commands_json = Some(PathBuf::from(v));
+                }
+            }
+            "--corrections-json" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    corrections_json = Some(PathBuf::from(v));
+                }
+            }
+            "--effects-json" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    effects_json = Some(PathBuf::from(v));
                 }
             }
             other => {
@@ -720,16 +772,22 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
     let mut ready_at: Option<Instant> = None;
     let mut end_tick_reached_at: Option<Instant> = None;
     let mut last_step_at = Instant::now();
+    let mut script_step_budget = Duration::ZERO;
     let mut initial_positions: BTreeMap<PlayerId, [f32; 3]> = BTreeMap::new();
     let mut initial_pose_records: Vec<InitialPoseRecord> = Vec::new();
     let mut script_commands_sent = false;
     let mut second_order_sent = false;
     let mut third_order_sent = false;
+    let mut fourth_order_sent = false;
+    let mut fifth_order_sent = false;
     let mut order_applied_events = 0usize;
+    let mut order_applied_log: Vec<sr2_protocol::session::GameEvent> = Vec::new();
     let mut tick_samples: Vec<LightyearTickSample> = Vec::new();
     let mut submitted_commands: Vec<SubmittedCommandRecord> = Vec::new();
     let mut streamed_pauses: Vec<LockstepPauseRecord> = Vec::new();
     let mut streamed_delivery: Vec<FaultDeliveryEvent> = Vec::new();
+    let mut streamed_corrections: Vec<RollbackCorrectionRecord> = Vec::new();
+    let mut streamed_effects: Vec<GameEffectRecord> = Vec::new();
     let mut streamed_tick_count = 0usize;
     let mut ticks_writer: Option<BufWriter<File>> = ticks_jsonl.as_ref().and_then(|path| {
         if let Some(parent) = path.parent() {
@@ -740,7 +798,17 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
     let mut last_recorded_tick: Option<u64> = None;
     let is_lockstep_script = matches!(
         script.as_str(),
-        "state05-a" | "state05-b" | "loss-a" | "loss-b" | "web-linux-lockstep-a"
+        "state05-a"
+            | "state05-b"
+            | "loss-a"
+            | "loss-b"
+            | "web-linux-lockstep-a"
+            | "rollback01-a"
+            | "rollback01-b"
+            | "window-a"
+            | "window-b"
+            | "rb-loss-a"
+            | "rb-loss-b"
     );
 
     while err_text.is_none() && Instant::now() < overall_deadline {
@@ -993,6 +1061,287 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
                             });
                         }
                     }
+                    "rollback01-a" => {
+                        if let (Some(a_init), Some(b_init)) = (local_init_xz, remote_init_xz) {
+                            let mx = (a_init[0] + b_init[0]) * 0.5;
+                            let mz = (a_init[1] + b_init[1]) * 0.5;
+                            let sign_a = if a_init[0] <= b_init[0] { -1.0f32 } else { 1.0f32 };
+                            let sign_b = -sign_a;
+                            let delay_u64 = u64::from(input_delay_ticks);
+                            let engage_calc = rollback_tick.saturating_add(12).saturating_sub(1 + delay_u64);
+                            let sep_calc = rollback_tick.saturating_add(38).saturating_sub(1 + delay_u64);
+
+                            // Stage A at [mx + sign_a * 0.44, mz] (stops ~0.77m from midpoint, zero contact).
+                            if !script_commands_sent && calc_now >= 1 {
+                                script_commands_sent = true;
+                                let target = [mx + sign_a * 0.44, mz];
+                                let _ = session.submit(SessionCommand::MoveOrder { id: 101, target });
+                                submitted_commands.push(SubmittedCommandRecord {
+                                    wall_ms: wall_ms_now,
+                                    submitted_at_calc_tick: calc_now,
+                                    expected_apply_tick,
+                                    player_id: my_id,
+                                    order_id: 101,
+                                    kind: OneShotOrderKind::Move { target },
+                                    units: Vec::new(),
+                                });
+                            }
+                            // Real confirmed collision after rollback recovery.
+                            if !second_order_sent && calc_now >= engage_calc {
+                                second_order_sent = true;
+                                let target = [mx + sign_b * 4.0, mz];
+                                let _ = session.submit(SessionCommand::MoveOrder { id: 102, target });
+                                submitted_commands.push(SubmittedCommandRecord {
+                                    wall_ms: wall_ms_now,
+                                    submitted_at_calc_tick: calc_now,
+                                    expected_apply_tick,
+                                    player_id: my_id,
+                                    order_id: 102,
+                                    kind: OneShotOrderKind::Move { target },
+                                    units: Vec::new(),
+                                });
+                            }
+                            // Post-collision separation.
+                            if !third_order_sent && calc_now >= sep_calc {
+                                third_order_sent = true;
+                                let target = a_init;
+                                let _ = session.submit(SessionCommand::MoveOrder { id: 103, target });
+                                submitted_commands.push(SubmittedCommandRecord {
+                                    wall_ms: wall_ms_now,
+                                    submitted_at_calc_tick: calc_now,
+                                    expected_apply_tick,
+                                    player_id: my_id,
+                                    order_id: 103,
+                                    kind: OneShotOrderKind::Move { target },
+                                    units: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                    "rollback01-b" => {
+                        if let (Some(b_init), Some(a_init)) = (local_init_xz, remote_init_xz) {
+                            let mx = (a_init[0] + b_init[0]) * 0.5;
+                            let mz = (a_init[1] + b_init[1]) * 0.5;
+                            let sign_a = if a_init[0] <= b_init[0] { -1.0f32 } else { 1.0f32 };
+                            let sign_b = -sign_a;
+                            let delay_u64 = u64::from(input_delay_ticks);
+                            let lunge_calc = rollback_tick.saturating_sub(1).saturating_sub(1 + delay_u64);
+                            let evade_calc = rollback_tick.saturating_sub(1 + delay_u64);
+                            let engage_calc = rollback_tick.saturating_add(12).saturating_sub(1 + delay_u64);
+                            let sep_calc = rollback_tick.saturating_add(38).saturating_sub(1 + delay_u64);
+
+                            // Stage B at [mx + sign_b * 0.44, mz] (~1.54m from A, zero contact).
+                            if !script_commands_sent && calc_now >= 1 {
+                                script_commands_sent = true;
+                                let target = [mx + sign_b * 0.44, mz];
+                                let _ = session.submit(SessionCommand::MoveOrder { id: 201, target });
+                                submitted_commands.push(SubmittedCommandRecord {
+                                    wall_ms: wall_ms_now,
+                                    submitted_at_calc_tick: calc_now,
+                                    expected_apply_tick,
+                                    player_id: my_id,
+                                    order_id: 201,
+                                    kind: OneShotOrderKind::Move { target },
+                                    units: Vec::new(),
+                                });
+                            }
+                            // Tick T-1 (NOT delayed): B lunges straight into A so A's prediction
+                            // (missing tick T) predicts a collision inside T..=T+2!
+                            if !second_order_sent && calc_now >= lunge_calc {
+                                second_order_sent = true;
+                                let target = [mx + sign_a * 2.0, mz];
+                                let _ = session.submit(SessionCommand::MoveOrder { id: 202, target });
+                                submitted_commands.push(SubmittedCommandRecord {
+                                    wall_ms: wall_ms_now,
+                                    submitted_at_calc_tick: calc_now,
+                                    expected_apply_tick,
+                                    player_id: my_id,
+                                    order_id: 202,
+                                    kind: OneShotOrderKind::Move { target },
+                                    units: Vec::new(),
+                                });
+                            }
+                            // Tick T (DELAYED B->A until A calculates T+2): one-shot evade reverses B
+                            // sharply away from A, preventing contact inside T..=T+2!
+                            if !third_order_sent && calc_now >= evade_calc {
+                                third_order_sent = true;
+                                let target = [mx + sign_b * 6.0, mz];
+                                let _ = session.submit(SessionCommand::MoveOrder { id: 203, target });
+                                submitted_commands.push(SubmittedCommandRecord {
+                                    wall_ms: wall_ms_now,
+                                    submitted_at_calc_tick: calc_now,
+                                    expected_apply_tick,
+                                    player_id: my_id,
+                                    order_id: 203,
+                                    kind: OneShotOrderKind::Move { target },
+                                    units: Vec::new(),
+                                });
+                            }
+                            // Real confirmed collision after rollback recovery.
+                            if !fourth_order_sent && calc_now >= engage_calc {
+                                fourth_order_sent = true;
+                                let target = [mx + sign_a * 4.0, mz];
+                                let _ = session.submit(SessionCommand::MoveOrder { id: 204, target });
+                                submitted_commands.push(SubmittedCommandRecord {
+                                    wall_ms: wall_ms_now,
+                                    submitted_at_calc_tick: calc_now,
+                                    expected_apply_tick,
+                                    player_id: my_id,
+                                    order_id: 204,
+                                    kind: OneShotOrderKind::Move { target },
+                                    units: Vec::new(),
+                                });
+                            }
+                            // Post-collision separation.
+                            if !fifth_order_sent && calc_now >= sep_calc {
+                                fifth_order_sent = true;
+                                let target = b_init;
+                                let _ = session.submit(SessionCommand::MoveOrder { id: 205, target });
+                                submitted_commands.push(SubmittedCommandRecord {
+                                    wall_ms: wall_ms_now,
+                                    submitted_at_calc_tick: calc_now,
+                                    expected_apply_tick,
+                                    player_id: my_id,
+                                    order_id: 205,
+                                    kind: OneShotOrderKind::Move { target },
+                                    units: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                    "window-a" => {
+                        // Submit MoveOrder(501) specifically WHILE paused on prediction_window_exceeded
+                        // to prove commands submitted during window pause are never lost!
+                        let diag_now = session.diagnostics();
+                        if !script_commands_sent
+                            && diag_now.lockstep_paused
+                            && diag_now.prediction_window_pause_count > 0
+                        {
+                            script_commands_sent = true;
+                            let target = [-6.0, 2.0];
+                            let _ = session.submit(SessionCommand::MoveOrder { id: 501, target });
+                            submitted_commands.push(SubmittedCommandRecord {
+                                wall_ms: wall_ms_now,
+                                submitted_at_calc_tick: calc_now,
+                                expected_apply_tick,
+                                player_id: my_id,
+                                order_id: 501,
+                                kind: OneShotOrderKind::Move { target },
+                                units: Vec::new(),
+                            });
+                        }
+                    }
+                    "window-b" => {
+                        if !script_commands_sent && calc_now >= 8 {
+                            script_commands_sent = true;
+                            let target = [5.0, -3.0];
+                            let _ = session.submit(SessionCommand::MoveOrder { id: 601, target });
+                            submitted_commands.push(SubmittedCommandRecord {
+                                wall_ms: wall_ms_now,
+                                submitted_at_calc_tick: calc_now,
+                                expected_apply_tick,
+                                player_id: my_id,
+                                order_id: 601,
+                                kind: OneShotOrderKind::Move { target },
+                                units: Vec::new(),
+                            });
+                        }
+                    }
+                    "rb-loss-a" => {
+                        if !script_commands_sent && calc_now >= 1 {
+                            script_commands_sent = true;
+                            if let Some(target) = remote_init_xz {
+                                let _ =
+                                    session.submit(SessionCommand::MoveOrder { id: 101, target });
+                                submitted_commands.push(SubmittedCommandRecord {
+                                    wall_ms: wall_ms_now,
+                                    submitted_at_calc_tick: calc_now,
+                                    expected_apply_tick,
+                                    player_id: my_id,
+                                    order_id: 101,
+                                    kind: OneShotOrderKind::Move { target },
+                                    units: Vec::new(),
+                                });
+                            }
+                        }
+                        if !second_order_sent && calc_now >= 36 {
+                            second_order_sent = true;
+                            let order = TickOrder {
+                                id: 102,
+                                units: vec![my_id],
+                                kind: OneShotOrderKind::Cancel,
+                            };
+                            let _ = session.submit_tick_order(order);
+                            submitted_commands.push(SubmittedCommandRecord {
+                                wall_ms: wall_ms_now,
+                                submitted_at_calc_tick: calc_now,
+                                expected_apply_tick,
+                                player_id: my_id,
+                                order_id: 102,
+                                kind: OneShotOrderKind::Cancel,
+                                units: vec![my_id],
+                            });
+                        }
+                    }
+                    "rb-loss-b" => {
+                        // Continuous held movement + one-shot orders inside 15-tick burst loss (10..=24)
+                        // and on reordered+duplicated tick 30.
+                        if !fourth_order_sent && calc_now >= 1 {
+                            fourth_order_sent = true;
+                            let _ = session.submit(SessionCommand::Input(MoveInput {
+                                forward: 1,
+                                strafe: 0,
+                                turn: 1,
+                                world_relative: false,
+                            }));
+                        }
+                        if !script_commands_sent && calc_now >= 12 {
+                            script_commands_sent = true;
+                            let target = [6.0, 4.0];
+                            let _ = session.submit(SessionCommand::MoveOrder { id: 301, target });
+                            submitted_commands.push(SubmittedCommandRecord {
+                                wall_ms: wall_ms_now,
+                                submitted_at_calc_tick: calc_now,
+                                expected_apply_tick,
+                                player_id: my_id,
+                                order_id: 301,
+                                kind: OneShotOrderKind::Move { target },
+                                units: Vec::new(),
+                            });
+                        }
+                        if !second_order_sent && calc_now >= 28 {
+                            second_order_sent = true;
+                            let target = [-5.0, -5.0];
+                            let _ = session.submit(SessionCommand::MoveOrder { id: 302, target });
+                            submitted_commands.push(SubmittedCommandRecord {
+                                wall_ms: wall_ms_now,
+                                submitted_at_calc_tick: calc_now,
+                                expected_apply_tick,
+                                player_id: my_id,
+                                order_id: 302,
+                                kind: OneShotOrderKind::Move { target },
+                                units: Vec::new(),
+                            });
+                        }
+                        if !third_order_sent && calc_now >= 40 {
+                            third_order_sent = true;
+                            let order = TickOrder {
+                                id: 303,
+                                units: vec![my_id],
+                                kind: OneShotOrderKind::Cancel,
+                            };
+                            let _ = session.submit_tick_order(order);
+                            submitted_commands.push(SubmittedCommandRecord {
+                                wall_ms: wall_ms_now,
+                                submitted_at_calc_tick: calc_now,
+                                expected_apply_tick,
+                                player_id: my_id,
+                                order_id: 303,
+                                kind: OneShotOrderKind::Cancel,
+                                units: vec![my_id],
+                            });
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1009,28 +1358,52 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
                 });
             }
 
+            let confirmed_now = session.progress().and_then(|p| p.confirmed);
             let reached_end_tick = end_tick.is_some_and(|target| calc_now >= target);
+            let confirmed_end_tick =
+                end_tick.is_some_and(|target| confirmed_now.is_some_and(|c| c >= target));
             if reached_end_tick {
-                let reached_at = *end_tick_reached_at.get_or_insert(now);
-                // Keep polling briefly after reaching end_tick so the remote peer receives our
-                // final InputBatch / NACK repairs before this OS process terminates.
-                if now.saturating_duration_since(reached_at) >= Duration::from_millis(450) {
-                    break;
+                let drained = session.drain_events();
+                order_applied_events += drained.len();
+                order_applied_log.extend(drained);
+                if confirmed_end_tick {
+                    let reached_at = *end_tick_reached_at.get_or_insert(now);
+                    // Keep polling briefly after reaching & confirming end_tick so the remote peer
+                    // receives our final InputBatch / NACK repairs before this OS process terminates.
+                    if now.saturating_duration_since(reached_at) >= Duration::from_millis(450) {
+                        break;
+                    }
                 }
                 last_step_at = now;
             } else {
                 let raw_elapsed = now.saturating_duration_since(last_step_at);
                 last_step_at = now;
-                let elapsed = if is_lockstep_script {
-                    raw_elapsed.min(fixed_dt)
-                } else {
-                    raw_elapsed
-                };
-                if let Err(err) = session.advance(elapsed) {
+                if is_lockstep_script {
+                    // Step strictly 1 fixed tick per outer loop iteration so deterministic
+                    // tick-indexed scripts NEVER skip a `calc_now` value or misalign
+                    // `expected_apply_tick` across Lockstep and Rollback runs.
+                    if session.is_lockstep_paused() {
+                        if let Err(err) = session.advance(Duration::ZERO) {
+                            err_text = Some(format!("{err:?}"));
+                            break;
+                        }
+                    } else {
+                        script_step_budget = (script_step_budget + raw_elapsed).min(fixed_dt);
+                        if script_step_budget >= fixed_dt {
+                            script_step_budget -= fixed_dt;
+                            if let Err(err) = session.advance(fixed_dt) {
+                                err_text = Some(format!("{err:?}"));
+                                break;
+                            }
+                        }
+                    }
+                } else if let Err(err) = session.advance(raw_elapsed) {
                     err_text = Some(format!("{err:?}"));
                     break;
                 }
-                order_applied_events += session.drain_events().len();
+                let drained = session.drain_events();
+                order_applied_events += drained.len();
+                order_applied_log.extend(drained);
             }
 
             if samples_json.is_some()
@@ -1090,12 +1463,26 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
             } else {
                 let _ = session.drain_delivery_log();
             }
+            if corrections_json.is_some() {
+                streamed_corrections.extend(session.drain_rollback_corrections());
+            } else {
+                let _ = session.drain_rollback_corrections();
+            }
+            if effects_json.is_some() {
+                streamed_effects.extend(session.drain_confirmed_effects());
+            } else {
+                let _ = session.drain_confirmed_effects();
+            }
         }
 
         thread::sleep(POLL_SLEEP);
     }
 
     // Drain any final tail records before shutting down.
+    let tail_events = session.drain_events();
+    order_applied_events += tail_events.len();
+    order_applied_log.extend(tail_events);
+    let _ = &order_applied_log;
     let tail_ticks = session.drain_lockstep_tick_records();
     if !tail_ticks.is_empty() {
         streamed_tick_count += tail_ticks.len();
@@ -1121,6 +1508,12 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
     }
     if delivery_json.is_some() {
         streamed_delivery.extend(session.drain_delivery_log());
+    }
+    if corrections_json.is_some() {
+        streamed_corrections.extend(session.drain_rollback_corrections());
+    }
+    if effects_json.is_some() {
+        streamed_effects.extend(session.drain_confirmed_effects());
     }
 
     // If the session rejected or failed, keep the Matchbox background thread alive briefly
@@ -1191,8 +1584,23 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
         lockstep_tick_records_dropped: diag.lockstep_tick_records_dropped,
         lockstep_pauses_dropped: diag.lockstep_pauses_dropped,
         delivery_log_dropped: session.delivery_log_dropped(),
+        rollback_count: diag.rollback_count,
+        total_replayed_ticks: diag.total_replayed_ticks,
+        max_rollback_depth: diag.max_rollback_depth,
+        total_rollback_duration_us: diag.total_rollback_duration_us,
+        max_rollback_duration_us: diag.max_rollback_duration_us,
+        confirm_latency_samples: diag.confirm_latency_samples,
+        max_confirm_latency_ms: diag.max_confirm_latency_ms,
+        sum_confirm_latency_ms: diag.sum_confirm_latency_ms,
+        cancelled_speculative_event_count: diag.cancelled_speculative_event_count,
+        confirmed_effect_count: diag.confirmed_effect_count,
+        rollback_corrections_dropped: diag.rollback_corrections_dropped,
+        confirmed_effects_dropped: diag.confirmed_effects_dropped,
+        prediction_window_pause_count: diag.prediction_window_pause_count,
+        history_overflow_count: diag.history_overflow_count,
         ledger_stats: diag.ledger_stats,
         final_state_hash: diag.state_hash,
+        extended_final_state_hash: diag.extended_state_hash,
         error: err_text.or(diag.last_error),
     };
 
@@ -1232,6 +1640,22 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
             let _ = fs::create_dir_all(parent);
         }
         let text = serde_json::to_string_pretty(&submitted_commands)
+            .unwrap_or_else(|_| "[]".to_string());
+        let _ = fs::write(&path, text);
+    }
+    if let Some(path) = corrections_json {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let text = serde_json::to_string_pretty(&streamed_corrections)
+            .unwrap_or_else(|_| "[]".to_string());
+        let _ = fs::write(&path, text);
+    }
+    if let Some(path) = effects_json {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let text = serde_json::to_string_pretty(&streamed_effects)
             .unwrap_or_else(|_| "[]".to_string());
         let _ = fs::write(&path, text);
     }
@@ -1700,6 +2124,21 @@ fn run_contract_case(
     };
     let companion_pid = companion.pid();
 
+    let test_fault_injector = if id == "SESSION-03" {
+        // Deterministically induce a short prediction gap (ticks 1..=2 confirm first, then
+        // tick 3 waits until local_calc >= 5) so unmodified `Case::confirmation()` observes
+        // `confirmed < calculated` and subsequent monotonic catch-up on real WebRTC.
+        Some(TransportFaultConfig {
+            rules: vec![TransportFaultRule::HoldUntilLocalCalculated {
+                from_tick: 3,
+                to_tick: 3,
+                release_when_local_calc_ge: 5,
+            }],
+        })
+    } else {
+        None
+    };
+
     let cfg = LightyearSessionConfig {
         signaling_url: signaling_url.to_string(),
         sync_mode: opts.sync_mode,
@@ -1709,6 +2148,7 @@ fn run_contract_case(
         prediction_window_ticks: opts.prediction_window_ticks,
         p2p_start_delay_ticks: 10,
         handshake_timeout: Duration::from_secs(10),
+        test_fault_injector,
         ..Default::default()
     };
 
@@ -1881,19 +2321,26 @@ struct LockstepPeerPaths {
     pauses_json: PathBuf,
     delivery_json: PathBuf,
     commands_json: PathBuf,
+    corrections_json: Option<PathBuf>,
+    effects_json: Option<PathBuf>,
     fault_json: Option<PathBuf>,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_lockstep_peer_process(
+fn spawn_scripted_peer_process(
     harness_exe: &Path,
     name: &str,
     signaling_url: &str,
     room: &str,
-    opts: &LightyearSuiteOptions,
+    sync_mode: SyncMode,
+    tick_rate_hz: u32,
+    input_delay_ticks: u16,
+    prediction_window_ticks: u16,
+    seed: u64,
     player_id: PlayerId,
     script: &str,
     end_tick: u64,
+    rollback_tick: Option<u64>,
     duration_ms: u64,
     paths: &LockstepPeerPaths,
 ) -> Result<ManagedPeerChild, String> {
@@ -1907,17 +2354,17 @@ fn spawn_lockstep_peer_process(
         "--room",
         room,
         "--sync",
-        "lockstep",
+        sync_mode_str(sync_mode),
         "--tick-rate",
-        &opts.tick_rate_hz.to_string(),
+        &tick_rate_hz.to_string(),
         "--input-delay",
-        &opts.input_delay_ticks.to_string(),
+        &input_delay_ticks.to_string(),
         "--prediction-window",
-        "0",
+        &prediction_window_ticks.to_string(),
         "--expected-peers",
         "2",
         "--seed",
-        &opts.seed.to_string(),
+        &seed.to_string(),
         "--player-id",
         &player_id.to_string(),
         "--end-tick",
@@ -1937,10 +2384,51 @@ fn spawn_lockstep_peer_process(
         "--commands-json",
         &paths.commands_json.to_string_lossy(),
     ]);
+    if let Some(t) = rollback_tick {
+        cmd.args(["--rollback-tick", &t.to_string()]);
+    }
+    if let Some(path) = &paths.corrections_json {
+        cmd.args(["--corrections-json", &path.to_string_lossy()]);
+    }
+    if let Some(path) = &paths.effects_json {
+        cmd.args(["--effects-json", &path.to_string_lossy()]);
+    }
     if let Some(fault_path) = &paths.fault_json {
         cmd.args(["--fault-json", &fault_path.to_string_lossy()]);
     }
     ManagedPeerChild::spawn(name, cmd)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_lockstep_peer_process(
+    harness_exe: &Path,
+    name: &str,
+    signaling_url: &str,
+    room: &str,
+    opts: &LightyearSuiteOptions,
+    player_id: PlayerId,
+    script: &str,
+    end_tick: u64,
+    duration_ms: u64,
+    paths: &LockstepPeerPaths,
+) -> Result<ManagedPeerChild, String> {
+    spawn_scripted_peer_process(
+        harness_exe,
+        name,
+        signaling_url,
+        room,
+        SyncMode::Lockstep,
+        opts.tick_rate_hz,
+        opts.input_delay_ticks,
+        0,
+        opts.seed,
+        player_id,
+        script,
+        end_tick,
+        None,
+        duration_ms,
+        paths,
+    )
 }
 
 fn read_ticks_jsonl(path: &Path) -> Result<Vec<LockstepTickRecord>, String> {
@@ -2032,6 +2520,8 @@ fn run_state_05_lockstep(
         pauses_json: scen_dir.join("peer_a_pauses.json"),
         delivery_json: scen_dir.join("peer_a_delivery.json"),
         commands_json: scen_dir.join("peer_a_commands.json"),
+        corrections_json: None,
+        effects_json: None,
         fault_json: Some(fault_a_path),
     };
     let paths_b = LockstepPeerPaths {
@@ -2040,6 +2530,8 @@ fn run_state_05_lockstep(
         pauses_json: scen_dir.join("peer_b_pauses.json"),
         delivery_json: scen_dir.join("peer_b_delivery.json"),
         commands_json: scen_dir.join("peer_b_commands.json"),
+        corrections_json: None,
+        effects_json: None,
         fault_json: None,
     };
 
@@ -2320,7 +2812,10 @@ fn run_state_05_lockstep(
                 a.unit_contact_ticks, b.unit_contact_ticks
             ));
         }
-        if !(final_pair_dist_m >= min_pair_dist_m + 1.0) {
+        if !final_pair_dist_m.is_finite()
+            || !min_pair_dist_m.is_finite()
+            || final_pair_dist_m < min_pair_dist_m + 1.0
+        {
             failures.push(format!(
                 "expected post-collision separation >= 1.0m, got min={min_pair_dist_m:.2}m final={final_pair_dist_m:.2}m"
             ));
@@ -2486,6 +2981,8 @@ fn run_lockstep_loss_reorder(
         pauses_json: scen_dir.join("peer_a_pauses.json"),
         delivery_json: scen_dir.join("peer_a_delivery.json"),
         commands_json: scen_dir.join("peer_a_commands.json"),
+        corrections_json: None,
+        effects_json: None,
         fault_json: Some(fault_a_path),
     };
     let paths_b = LockstepPeerPaths {
@@ -2494,6 +2991,8 @@ fn run_lockstep_loss_reorder(
         pauses_json: scen_dir.join("peer_b_pauses.json"),
         delivery_json: scen_dir.join("peer_b_delivery.json"),
         commands_json: scen_dir.join("peer_b_commands.json"),
+        corrections_json: None,
+        effects_json: None,
         fault_json: None,
     };
 
@@ -2804,6 +3303,1281 @@ fn run_lockstep_loss_reorder(
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RollbackVerificationSummary {
+    scenario: String,
+    passed: bool,
+    seed: u64,
+    tick_rate_hz: u32,
+    input_delay_ticks: u16,
+    prediction_window_ticks: u16,
+    rollback_tick: u64,
+    end_tick: u64,
+    peer_a_pid: u32,
+    peer_b_pid: u32,
+    p2p_start_tick: Option<u32>,
+    substep_count: u32,
+    provisional_diverged_ticks: Vec<u64>,
+    provisional_contact_at_t_plus_2: Option<u64>,
+    golden_contact_at_t_plus_2: Option<u64>,
+    peer_a_rollback_count: u64,
+    peer_a_replayed_ticks: u64,
+    peer_a_max_rollback_depth: u64,
+    peer_a_max_rollback_duration_us: u64,
+    peer_a_max_confirm_latency_ms: u64,
+    peer_a_cancelled_speculative_events: u64,
+    final_bit_exact_matches: usize,
+    final_extended_hash_matches: usize,
+    max_pos_diff_m: f32,
+    golden_unit_contact_ticks: u64,
+    peer_a_unit_contact_ticks: u64,
+    peer_b_unit_contact_ticks: u64,
+    first_diff: Option<FirstDiffArtifact>,
+    failures: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_rollback_01(
+    harness_exe: &Path,
+    signaling_url: &str,
+    opts: &LightyearSuiteOptions,
+    iteration: usize,
+    iter_dir: &Path,
+    negative_control: bool,
+) -> LightyearScenarioResult {
+    let started = Instant::now();
+    let scen_id = if negative_control {
+        "ROLLBACK-01-NEG"
+    } else {
+        "ROLLBACK-01"
+    };
+    let scen_name = if negative_control {
+        "lightyear-rollback01-neg-control"
+    } else {
+        "lightyear-rollback01"
+    };
+    let scen_dir = iter_dir.join(if negative_control {
+        "rollback01-neg"
+    } else {
+        "rollback01"
+    });
+    let ref_dir = scen_dir.join("lockstep_ref");
+    let rb_dir = scen_dir.join("rollback_run");
+    let _ = fs::create_dir_all(&ref_dir);
+    let _ = fs::create_dir_all(&rb_dir);
+
+    let tick_rate_hz = opts.tick_rate_hz;
+    let input_delay_ticks = opts.input_delay_ticks;
+    let prediction_window = opts.prediction_window_ticks.max(4);
+    let rollback_tick = 63u64;
+    let end_tick = 120u64;
+    let duration_ms = ((end_tick * 1000) / u64::from(tick_rate_hz.max(1))) + 12_000;
+    let wait_budget = Duration::from_millis(duration_ms) + CHILD_WAIT_GRACE;
+
+    // Step 1: Separate real 2-process strict Lockstep golden reference run with identical
+    // seed, roster [1001, 1002], tick_rate_hz, input_delay_ticks, command schedule, and end_tick.
+    let ref_room = format!("ly-rb01-ref-{}-{iteration}-{}", opts.seed, negative_control as u8);
+    let ref_paths_a = LockstepPeerPaths {
+        output_json: ref_dir.join("peer_a_report.json"),
+        ticks_jsonl: ref_dir.join("peer_a_ticks.jsonl"),
+        pauses_json: ref_dir.join("peer_a_pauses.json"),
+        delivery_json: ref_dir.join("peer_a_delivery.json"),
+        commands_json: ref_dir.join("peer_a_commands.json"),
+        corrections_json: None,
+        effects_json: Some(ref_dir.join("peer_a_effects.json")),
+        fault_json: None,
+    };
+    let ref_paths_b = LockstepPeerPaths {
+        output_json: ref_dir.join("peer_b_report.json"),
+        ticks_jsonl: ref_dir.join("peer_b_ticks.jsonl"),
+        pauses_json: ref_dir.join("peer_b_pauses.json"),
+        delivery_json: ref_dir.join("peer_b_delivery.json"),
+        commands_json: ref_dir.join("peer_b_commands.json"),
+        corrections_json: None,
+        effects_json: Some(ref_dir.join("peer_b_effects.json")),
+        fault_json: None,
+    };
+
+    let mut ref_a_child = match spawn_scripted_peer_process(
+        harness_exe,
+        "ref-a",
+        signaling_url,
+        &ref_room,
+        SyncMode::Lockstep,
+        tick_rate_hz,
+        input_delay_ticks,
+        0,
+        opts.seed,
+        1001,
+        "rollback01-a",
+        end_tick,
+        Some(rollback_tick),
+        duration_ms,
+        &ref_paths_a,
+    ) {
+        Ok(c) => c,
+        Err(detail) => {
+            return LightyearScenarioResult {
+                id: scen_id.to_string(),
+                name: scen_name.to_string(),
+                iteration,
+                passed: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+                sync_mode: "rollback".to_string(),
+                detail,
+                peer_reports: Vec::new(),
+            };
+        }
+    };
+    let mut ref_b_child = match spawn_scripted_peer_process(
+        harness_exe,
+        "ref-b",
+        signaling_url,
+        &ref_room,
+        SyncMode::Lockstep,
+        tick_rate_hz,
+        input_delay_ticks,
+        0,
+        opts.seed,
+        1002,
+        "rollback01-b",
+        end_tick,
+        Some(rollback_tick),
+        duration_ms,
+        &ref_paths_b,
+    ) {
+        Ok(c) => c,
+        Err(detail) => {
+            ref_a_child.stop_and_reap();
+            return LightyearScenarioResult {
+                id: scen_id.to_string(),
+                name: scen_name.to_string(),
+                iteration,
+                passed: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+                sync_mode: "rollback".to_string(),
+                detail,
+                peer_reports: Vec::new(),
+            };
+        }
+    };
+    let ref_wait_a = ref_a_child.wait_with_timeout(wait_budget);
+    let ref_wait_b = ref_b_child.wait_with_timeout(wait_budget);
+    ref_a_child.write_logs(&ref_dir, "peer_a");
+    ref_b_child.write_logs(&ref_dir, "peer_b");
+
+    // Step 2: Real 2-process Rollback run (W = prediction_window, default 4).
+    // Delay ALL copies of B->A input for tick T (including redundancy & NACK repairs)
+    // until Peer A has calculated tick T+2.
+    let rb_room = format!("ly-rb01-run-{}-{iteration}-{}", opts.seed, negative_control as u8);
+    let mut fault_rules = vec![TransportFaultRule::HoldUntilLocalCalculated {
+        from_tick: rollback_tick,
+        to_tick: rollback_tick,
+        release_when_local_calc_ge: rollback_tick + 2,
+    }];
+    if negative_control {
+        fault_rules.push(TransportFaultRule::CorruptVelocityAfterRestore {
+            target_player: 1002,
+            at_restore_tick: rollback_tick - 1,
+            delta_vx_mm_per_sec: 3_500,
+        });
+    }
+    let fault_a_path = rb_dir.join("peer_a_fault.json");
+    if let Ok(text) = serde_json::to_string_pretty(&TransportFaultConfig { rules: fault_rules }) {
+        let _ = fs::write(&fault_a_path, text);
+    }
+
+    let rb_paths_a = LockstepPeerPaths {
+        output_json: rb_dir.join("peer_a_report.json"),
+        ticks_jsonl: rb_dir.join("peer_a_ticks.jsonl"),
+        pauses_json: rb_dir.join("peer_a_pauses.json"),
+        delivery_json: rb_dir.join("peer_a_delivery.json"),
+        commands_json: rb_dir.join("peer_a_commands.json"),
+        corrections_json: Some(rb_dir.join("peer_a_corrections.json")),
+        effects_json: Some(rb_dir.join("peer_a_effects.json")),
+        fault_json: Some(fault_a_path),
+    };
+    let rb_paths_b = LockstepPeerPaths {
+        output_json: rb_dir.join("peer_b_report.json"),
+        ticks_jsonl: rb_dir.join("peer_b_ticks.jsonl"),
+        pauses_json: rb_dir.join("peer_b_pauses.json"),
+        delivery_json: rb_dir.join("peer_b_delivery.json"),
+        commands_json: rb_dir.join("peer_b_commands.json"),
+        corrections_json: Some(rb_dir.join("peer_b_corrections.json")),
+        effects_json: Some(rb_dir.join("peer_b_effects.json")),
+        fault_json: None,
+    };
+
+    let mut peer_reports = Vec::new();
+    let mut rb_a_child = match spawn_scripted_peer_process(
+        harness_exe,
+        "rb-a",
+        signaling_url,
+        &rb_room,
+        SyncMode::Rollback,
+        tick_rate_hz,
+        input_delay_ticks,
+        prediction_window,
+        opts.seed,
+        1001,
+        "rollback01-a",
+        end_tick,
+        Some(rollback_tick),
+        duration_ms,
+        &rb_paths_a,
+    ) {
+        Ok(c) => c,
+        Err(detail) => {
+            return LightyearScenarioResult {
+                id: scen_id.to_string(),
+                name: scen_name.to_string(),
+                iteration,
+                passed: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+                sync_mode: "rollback".to_string(),
+                detail,
+                peer_reports,
+            };
+        }
+    };
+    let mut rb_b_child = match spawn_scripted_peer_process(
+        harness_exe,
+        "rb-b",
+        signaling_url,
+        &rb_room,
+        SyncMode::Rollback,
+        tick_rate_hz,
+        input_delay_ticks,
+        prediction_window,
+        opts.seed,
+        1002,
+        "rollback01-b",
+        end_tick,
+        Some(rollback_tick),
+        duration_ms,
+        &rb_paths_b,
+    ) {
+        Ok(c) => c,
+        Err(detail) => {
+            rb_a_child.stop_and_reap();
+            return LightyearScenarioResult {
+                id: scen_id.to_string(),
+                name: scen_name.to_string(),
+                iteration,
+                passed: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+                sync_mode: "rollback".to_string(),
+                detail,
+                peer_reports,
+            };
+        }
+    };
+
+    let rb_wait_a = rb_a_child.wait_with_timeout(wait_budget);
+    let rb_wait_b = rb_b_child.wait_with_timeout(wait_budget);
+    rb_a_child.write_logs(&rb_dir, "peer_a");
+    rb_b_child.write_logs(&rb_dir, "peer_b");
+
+    // Step 3: Unmodified independent verifier operating strictly on disk artifacts.
+    let check = (|| -> Result<(String, Option<u64>), String> {
+        ref_wait_a?;
+        ref_wait_b?;
+        rb_wait_a?;
+        rb_wait_b?;
+
+        let ref_a = read_peer_report(&ref_paths_a.output_json)?;
+        let ref_b = read_peer_report(&ref_paths_b.output_json)?;
+        let ref_ticks_a = read_ticks_jsonl(&ref_paths_a.ticks_jsonl)?;
+        let ref_ticks_b = read_ticks_jsonl(&ref_paths_b.ticks_jsonl)?;
+        let ref_effects_a: Vec<GameEffectRecord> = read_json_vec(
+            ref_paths_a.effects_json.as_ref().unwrap(),
+            "ref_effects_a",
+        )?;
+
+        let a = read_peer_report(&rb_paths_a.output_json)?;
+        let b = read_peer_report(&rb_paths_b.output_json)?;
+        let raw_ticks_a = read_ticks_jsonl(&rb_paths_a.ticks_jsonl)?;
+        let raw_ticks_b = read_ticks_jsonl(&rb_paths_b.ticks_jsonl)?;
+        let delivery_a: Vec<FaultDeliveryEvent> =
+            read_json_vec(&rb_paths_a.delivery_json, "delivery_a")?;
+        let corrections_a: Vec<RollbackCorrectionRecord> = read_json_vec(
+            rb_paths_a.corrections_json.as_ref().unwrap(),
+            "corrections_a",
+        )?;
+        let effects_a: Vec<GameEffectRecord> =
+            read_json_vec(rb_paths_a.effects_json.as_ref().unwrap(), "effects_a")?;
+        let effects_b: Vec<GameEffectRecord> =
+            read_json_vec(rb_paths_b.effects_json.as_ref().unwrap(), "effects_b")?;
+
+        let mut failures = Vec::new();
+
+        // 3a. Validate Lockstep golden reference itself first (no broken reference!).
+        let expected_len = end_tick as usize;
+        if ref_a.final_state != "Ready" || ref_b.final_state != "Ready" {
+            failures.push(format!(
+                "Lockstep reference failed: a={} b={}",
+                ref_a.final_state, ref_b.final_state
+            ));
+        }
+        if ref_ticks_a.len() != expected_len || ref_ticks_b.len() != expected_len {
+            failures.push(format!(
+                "Lockstep reference incomplete ticks: a={} b={} expected={expected_len}",
+                ref_ticks_a.len(),
+                ref_ticks_b.len()
+            ));
+        }
+        let mut golden_by_tick: BTreeMap<u64, &LockstepTickRecord> = BTreeMap::new();
+        for (ra, rb) in ref_ticks_a.iter().zip(ref_ticks_b.iter()) {
+            if ra.gameplay_tick != rb.gameplay_tick
+                || ra.state_hash != rb.state_hash
+                || ra.extended_state_hash != rb.extended_state_hash
+                || ra.extended_state_hash.is_empty()
+            {
+                failures.push(format!(
+                    "Lockstep reference itself diverged at tick {}",
+                    ra.gameplay_tick
+                ));
+                break;
+            }
+            golden_by_tick.insert(ra.gameplay_tick, ra);
+        }
+        if ref_a.unit_contact_ticks == 0 || ref_a.unit_contact_ticks != ref_b.unit_contact_ticks {
+            failures.push(format!(
+                "Lockstep reference expected real Avian contact > 0, got a={} b={}",
+                ref_a.unit_contact_ticks, ref_b.unit_contact_ticks
+            ));
+        }
+
+        // 3b. Validate Rollback run basic connectivity, roster, initial hash, traffic.
+        if a.pid == b.pid {
+            failures.push("Rollback peers did not run in separate OS processes".to_string());
+        }
+        if a.final_state != "Ready" || b.final_state != "Ready" {
+            failures.push(format!(
+                "Rollback peers not Ready: a={} b={}",
+                a.final_state, b.final_state
+            ));
+        }
+        if a.error.is_some() || b.error.is_some() {
+            failures.push(format!("Rollback peer error: a={:?} b={:?}", a.error, b.error));
+        }
+        if !a.ch1_handshake_complete || !b.ch1_handshake_complete || !a.p2p_started || !b.p2p_started {
+            failures.push("Rollback ch1/P2PStart incomplete".to_string());
+        }
+        if a.p2p_start_tick.is_none() || a.p2p_start_tick != b.p2p_start_tick || a.p2p_start_tick == Some(0) {
+            failures.push(format!(
+                "Rollback start_tick invalid: a={:?} b={:?}",
+                a.p2p_start_tick, b.p2p_start_tick
+            ));
+        }
+        if a.roster != vec![1001, 1002] || b.roster != vec![1001, 1002] {
+            failures.push(format!("Rollback roster mismatch: a={:?} b={:?}", a.roster, b.roster));
+        }
+        if a.initial_state_hash.is_none()
+            || a.initial_state_hash != b.initial_state_hash
+            || a.initial_state_hash != ref_a.initial_state_hash
+        {
+            failures.push(format!(
+                "initial_state_hash mismatch across Lockstep/Rollback: ref={:?} a={:?} b={:?}",
+                ref_a.initial_state_hash, a.initial_state_hash, b.initial_state_hash
+            ));
+        }
+        if a.ch0_rx_packets == 0 || b.ch0_rx_packets == 0 || a.ch1_rx_messages < 2 || b.ch1_rx_messages < 2 {
+            failures.push("Rollback missing real WebRTC ch0/ch1 traffic".to_string());
+        }
+        if a.lockstep_tick_records_dropped != 0
+            || b.lockstep_tick_records_dropped != 0
+            || a.rollback_corrections_dropped != 0
+            || a.confirmed_effects_dropped != 0
+            || b.confirmed_effects_dropped != 0
+            || a.history_overflow_count != 0
+            || b.history_overflow_count != 0
+        {
+            failures.push(format!(
+                "unexpected dropped telemetry or history overflow: a_ticks_drop={} b_ticks_drop={} corr_drop={} eff_drop=({},{}) hist_ovf=({},{})",
+                a.lockstep_tick_records_dropped,
+                b.lockstep_tick_records_dropped,
+                a.rollback_corrections_dropped,
+                a.confirmed_effects_dropped,
+                b.confirmed_effects_dropped,
+                a.history_overflow_count,
+                b.history_overflow_count
+            ));
+        }
+
+        // 3c. Verify delivery injector held B->A tick T until local_calc >= T+2 and then released it.
+        let saw_delayed = delivery_a
+            .iter()
+            .any(|e| e.action == "delayed" && e.ticks.contains(&rollback_tick));
+        let saw_released = delivery_a
+            .iter()
+            .any(|e| e.action == "released" && e.ticks.contains(&rollback_tick));
+        if !saw_delayed || !saw_released {
+            failures.push(format!(
+                "expected delivery timeline delayed+released for tick {rollback_tick} on Peer A (delayed={saw_delayed}, released={saw_released})"
+            ));
+        }
+
+        // 3d. Build first (provisional) and final (post-replay) tick maps per peer.
+        let mut first_a: BTreeMap<u64, &LockstepTickRecord> = BTreeMap::new();
+        let mut final_a: BTreeMap<u64, &LockstepTickRecord> = BTreeMap::new();
+        for rec in &raw_ticks_a {
+            first_a.entry(rec.gameplay_tick).or_insert(rec);
+            final_a.insert(rec.gameplay_tick, rec);
+        }
+        let mut final_b: BTreeMap<u64, &LockstepTickRecord> = BTreeMap::new();
+        for rec in &raw_ticks_b {
+            final_b.insert(rec.gameplay_tick, rec);
+        }
+
+        // 3e. Prove real misprediction on Peer A in T..=T+2, no premature confirmation of T,
+        // and actual contact-outcome change in T..=T+2 vs Lockstep golden reference.
+        let mut provisional_diverged_ticks = Vec::new();
+        for t in rollback_tick..=(rollback_tick + 2) {
+            if let (Some(prov), Some(gold)) = (first_a.get(&t), golden_by_tick.get(&t)) {
+                if prov.confirmed_tick.is_some_and(|c| c >= rollback_tick) {
+                    failures.push(format!(
+                        "premature confirmation during prediction at tick {t}: confirmed_tick={:?} >= T={rollback_tick}",
+                        prov.confirmed_tick
+                    ));
+                }
+                if !prov.is_provisional {
+                    failures.push(format!(
+                        "expected tick {t} to be initially calculated provisionally on Peer A"
+                    ));
+                }
+                if prov.state_hash != gold.state_hash || prov.extended_state_hash != gold.extended_state_hash {
+                    provisional_diverged_ticks.push(t);
+                }
+            } else {
+                failures.push(format!(
+                    "missing provisional tick record at tick {t} on Peer A (total raw records={})",
+                    raw_ticks_a.len()
+                ));
+            }
+        }
+        if provisional_diverged_ticks.is_empty() {
+            failures.push(format!(
+                "no prediction divergence observed on Peer A in {}..={}",
+                rollback_tick,
+                rollback_tick + 2
+            ));
+        }
+
+        let provisional_contact_at_t_plus_2 = first_a
+            .get(&(rollback_tick + 2))
+            .map(|r| r.unit_contact_ticks);
+        let golden_contact_at_t_plus_2 = golden_by_tick
+            .get(&(rollback_tick + 2))
+            .map(|r| r.unit_contact_ticks);
+        if provisional_contact_at_t_plus_2.is_none()
+            || golden_contact_at_t_plus_2.is_none()
+            || provisional_contact_at_t_plus_2 == golden_contact_at_t_plus_2
+        {
+            failures.push(format!(
+                "contact outcome did not change in T..=T+2 (predicted_contacts@T+2={provisional_contact_at_t_plus_2:?} vs golden_contacts@T+2={golden_contact_at_t_plus_2:?})"
+            ));
+        }
+
+        // 3f. Prove real stock Lightyear rollback occurred, restored T-1, replayed T..>=T+2,
+        // and cancelled false speculative contact event(s).
+        let matching_corr = corrections_a.iter().find(|c| {
+            c.restore_tick < rollback_tick
+                && c.replay_from_tick <= rollback_tick
+                && c.replay_to_tick >= rollback_tick + 2
+                && c.replayed_ticks >= 3
+        });
+        if a.rollback_count == 0 || matching_corr.is_none() {
+            failures.push(format!(
+                "expected real rollback restoring <= T-1 ({}) and replaying T..>=T+2 ({}..={}), got rollback_count={} corrections={corrections_a:?}",
+                rollback_tick - 1,
+                rollback_tick,
+                rollback_tick + 2,
+                a.rollback_count
+            ));
+        } else if let Some(corr) = matching_corr {
+            if corr.pre_rollback_state_hash == corr.post_rollback_state_hash {
+                failures.push("rollback pre/post state hash did not change".to_string());
+            }
+            if corr.pre_rollback_contact_ticks == corr.post_rollback_contact_ticks {
+                failures.push(format!(
+                    "rollback did not restore Avian collision stats (pre={} post={})",
+                    corr.pre_rollback_contact_ticks, corr.post_rollback_contact_ticks
+                ));
+            }
+            if corr.cancelled_speculative_events.is_empty() {
+                failures.push(
+                    "expected rollback to cancel at least one false speculative event (Task 1.6.5)"
+                        .to_string(),
+                );
+            }
+        }
+
+        // 3g. Verify every single final confirmed tick 1..=END matches bit-for-bit across
+        // Peer A, Peer B, AND Lockstep golden reference (both ArenaSnapshot hash and Extended hash).
+        if a.confirmed_tick.is_none_or(|c| c < end_tick)
+            || b.confirmed_tick.is_none_or(|c| c < end_tick)
+        {
+            failures.push(format!(
+                "incomplete confirmation at end_tick={end_tick}: a={:?} b={:?}",
+                a.confirmed_tick, b.confirmed_tick
+            ));
+        }
+        let mut final_hash_matches = 0usize;
+        let mut final_ext_matches = 0usize;
+        let mut max_pos_diff_m = 0.0f32;
+        let mut first_diff: Option<FirstDiffArtifact> = None;
+
+        for t in 1..=end_tick {
+            let (Some(ra), Some(rb), Some(rg)) =
+                (final_a.get(&t), final_b.get(&t), golden_by_tick.get(&t))
+            else {
+                failures.push(format!(
+                    "missing final tick record at tick {t} (a_present={} b_present={} golden_present={})",
+                    final_a.contains_key(&t),
+                    final_b.contains_key(&t),
+                    golden_by_tick.contains_key(&t)
+                ));
+                break;
+            };
+            let diff_ab = max_snapshot_pos_diff(&ra.snapshot, &rb.snapshot);
+            let diff_ag = max_snapshot_pos_diff(&ra.snapshot, &rg.snapshot);
+            let pos_diff = diff_ab.max(diff_ag);
+            max_pos_diff_m = max_pos_diff_m.max(pos_diff);
+
+            let base_eq = ra.state_hash == rb.state_hash && ra.state_hash == rg.state_hash;
+            let ext_eq = !ra.extended_state_hash.is_empty()
+                && ra.extended_state_hash == rb.extended_state_hash
+                && ra.extended_state_hash == rg.extended_state_hash;
+            if base_eq {
+                final_hash_matches += 1;
+            }
+            if ext_eq {
+                final_ext_matches += 1;
+            }
+            if (!base_eq || !ext_eq) && first_diff.is_none() {
+                first_diff = Some(FirstDiffArtifact {
+                    gameplay_tick: t,
+                    peer_a_hash: format!("{} / ext:{}", ra.state_hash, ra.extended_state_hash),
+                    peer_b_hash: format!(
+                        "b:{} / g:{} / ext_b:{} / ext_g:{}",
+                        rb.state_hash, rg.state_hash, rb.extended_state_hash, rg.extended_state_hash
+                    ),
+                    max_pos_diff_m: pos_diff,
+                    peer_a_inputs: ra.inputs_by_player.clone(),
+                    peer_b_inputs: rg.inputs_by_player.clone(),
+                    peer_a_snapshot: ra.snapshot.clone(),
+                    peer_b_snapshot: rg.snapshot.clone(),
+                });
+            }
+        }
+
+        if let Some(diff) = &first_diff {
+            failures.push(format!(
+                "confirmed state/extended hash divergence at tick {} (max_pos_diff={:.6}m)",
+                diff.gameplay_tick, diff.max_pos_diff_m
+            ));
+            if let Ok(text) = serde_json::to_string_pretty(diff) {
+                let _ = fs::write(scen_dir.join("first_diff.json"), text);
+            }
+        }
+
+        // 3h. Exact-once confirmed OrderApplied + Task 1.6.5 confirmed effects parity.
+        let normalize_effects = |src: &[GameEffectRecord]| -> Vec<(u64, PlayerId, u32, String)> {
+            src.iter()
+                .map(|e| {
+                    (
+                        e.tick,
+                        e.source,
+                        e.seq,
+                        serde_json::to_string(&e.effect).unwrap_or_default(),
+                    )
+                })
+                .collect()
+        };
+        let norm_ref = normalize_effects(&ref_effects_a);
+        let norm_a = normalize_effects(&effects_a);
+        let norm_b = normalize_effects(&effects_b);
+        if norm_a != norm_ref || norm_b != norm_ref {
+            failures.push(format!(
+                "confirmed effects mismatch vs Lockstep golden (ref={} a={} b={})",
+                norm_ref.len(),
+                norm_a.len(),
+                norm_b.len()
+            ));
+        }
+        for &(player, order_id) in &[
+            (1001u64, 101u64),
+            (1001, 102),
+            (1001, 103),
+            (1002, 201),
+            (1002, 202),
+            (1002, 203),
+            (1002, 204),
+            (1002, 205),
+        ] {
+            let count_a = effects_a
+                .iter()
+                .filter(|e| {
+                    e.source == player
+                        && matches!(e.effect, GameEffectKind::OrderApplied { order_id: id, .. } if id == order_id)
+                })
+                .count();
+            let count_b = effects_b
+                .iter()
+                .filter(|e| {
+                    e.source == player
+                        && matches!(e.effect, GameEffectKind::OrderApplied { order_id: id, .. } if id == order_id)
+                })
+                .count();
+            if count_a != 1 || count_b != 1 {
+                failures.push(format!(
+                    "order ({player},{order_id}) confirmed effect count must be 1 on both peers, got a={count_a} b={count_b}"
+                ));
+            }
+        }
+        if a.unit_contact_ticks != ref_a.unit_contact_ticks
+            || b.unit_contact_ticks != ref_a.unit_contact_ticks
+        {
+            failures.push(format!(
+                "final Avian contact ticks mismatch vs golden: golden={} a={} b={}",
+                ref_a.unit_contact_ticks, a.unit_contact_ticks, b.unit_contact_ticks
+            ));
+        }
+
+        let summary_struct = RollbackVerificationSummary {
+            scenario: scen_id.to_string(),
+            passed: failures.is_empty(),
+            seed: opts.seed,
+            tick_rate_hz,
+            input_delay_ticks,
+            prediction_window_ticks: prediction_window,
+            rollback_tick,
+            end_tick,
+            peer_a_pid: a.pid,
+            peer_b_pid: b.pid,
+            p2p_start_tick: a.p2p_start_tick,
+            substep_count: a.substep_count,
+            provisional_diverged_ticks: provisional_diverged_ticks.clone(),
+            provisional_contact_at_t_plus_2,
+            golden_contact_at_t_plus_2,
+            peer_a_rollback_count: a.rollback_count,
+            peer_a_replayed_ticks: a.total_replayed_ticks,
+            peer_a_max_rollback_depth: a.max_rollback_depth,
+            peer_a_max_rollback_duration_us: a.max_rollback_duration_us,
+            peer_a_max_confirm_latency_ms: a.max_confirm_latency_ms,
+            peer_a_cancelled_speculative_events: a.cancelled_speculative_event_count,
+            final_bit_exact_matches: final_hash_matches,
+            final_extended_hash_matches: final_ext_matches,
+            max_pos_diff_m,
+            golden_unit_contact_ticks: ref_a.unit_contact_ticks,
+            peer_a_unit_contact_ticks: a.unit_contact_ticks,
+            peer_b_unit_contact_ticks: b.unit_contact_ticks,
+            first_diff: first_diff.clone(),
+            failures: failures.clone(),
+        };
+        if let Ok(text) = serde_json::to_string_pretty(&summary_struct) {
+            let _ = fs::write(scen_dir.join("verification.json"), text);
+        }
+
+        let detail = format!(
+            "pids=({},{}) T={rollback_tick} W={prediction_window} prov_div={provisional_diverged_ticks:?} contact@T+2=({provisional_contact_at_t_plus_2:?}->{golden_contact_at_t_plus_2:?}) rollbacks={} replayed={} max_dur={}us max_conf_lat={}ms cancelled_spec={} hash_eq={}/{end_tick} ext_eq={}/{end_tick} contacts=({},{},gold={})",
+            a.pid,
+            b.pid,
+            a.rollback_count,
+            a.total_replayed_ticks,
+            a.max_rollback_duration_us,
+            a.max_confirm_latency_ms,
+            a.cancelled_speculative_event_count,
+            final_hash_matches,
+            final_ext_matches,
+            a.unit_contact_ticks,
+            b.unit_contact_ticks,
+            ref_a.unit_contact_ticks
+        );
+
+        peer_reports.push(a);
+        peer_reports.push(b);
+
+        let first_diff_tick = first_diff.map(|d| d.gameplay_tick);
+        if failures.is_empty() {
+            Ok((detail, first_diff_tick))
+        } else {
+            Err(format!(
+                "{} | {} (first_diff_tick={:?})",
+                failures.join("; "),
+                detail,
+                first_diff_tick
+            ))
+        }
+    })();
+
+    let (passed, detail) = if negative_control {
+        // For mandatory Negative Control, the UNMODIFIED verifier above MUST FAIL by detecting
+        // state/extended divergence specifically at expected tick T = rollback_tick (NOT crash/timeout)!
+        match check {
+            Ok((s, _)) => (
+                false,
+                format!("NEGATIVE CONTROL FAILED: unmodified verifier unexpectedly passed despite velocity corruption! | {s}"),
+            ),
+            Err(err_msg) => {
+                let expected_marker =
+                    format!("confirmed state/extended hash divergence at tick {rollback_tick}");
+                let detected_at_expected = err_msg.contains(&expected_marker);
+                let had_startup_or_timeout = err_msg.contains("hung and was killed")
+                    || err_msg.contains("exited with")
+                    || err_msg.contains("not Ready");
+                if detected_at_expected && !had_startup_or_timeout {
+                    (
+                        true,
+                        format!("NEGATIVE CONTROL DETECTED EXPECTED DIVERGENCE at tick {rollback_tick}: {err_msg}"),
+                    )
+                } else {
+                    (
+                        false,
+                        format!("NEGATIVE CONTROL FAILED (expected clean divergence detection at tick {rollback_tick}): {err_msg}"),
+                    )
+                }
+            }
+        }
+    } else {
+        match check {
+            Ok((s, _)) => (true, s),
+            Err(e) => (false, e),
+        }
+    };
+
+    LightyearScenarioResult {
+        id: scen_id.to_string(),
+        name: scen_name.to_string(),
+        iteration,
+        passed,
+        duration_ms: started.elapsed().as_millis() as u64,
+        sync_mode: "rollback".to_string(),
+        detail,
+        peer_reports,
+    }
+}
+
+fn run_rollback_window_exceeded(
+    harness_exe: &Path,
+    signaling_url: &str,
+    opts: &LightyearSuiteOptions,
+    iteration: usize,
+    iter_dir: &Path,
+) -> LightyearScenarioResult {
+    let started = Instant::now();
+    let scen_dir = iter_dir.join("rollback-window");
+    let _ = fs::create_dir_all(&scen_dir);
+    let room = format!("ly-rb-win-{}-{iteration}", opts.seed);
+    let tick_rate_hz = opts.tick_rate_hz;
+    let prediction_window = opts.prediction_window_ticks.max(4);
+    let end_tick = 42u64;
+    let delay_ms = 500u64;
+    let duration_ms = ((end_tick * 1000) / u64::from(tick_rate_hz.max(1))) + 10_000;
+    let wait_budget = Duration::from_millis(duration_ms) + CHILD_WAIT_GRACE;
+
+    let fault_cfg = TransportFaultConfig {
+        rules: vec![TransportFaultRule::DelayTicks {
+            from_tick: 10,
+            to_tick: 10,
+            delay_ms,
+        }],
+    };
+    let fault_a_path = scen_dir.join("peer_a_fault.json");
+    if let Ok(text) = serde_json::to_string_pretty(&fault_cfg) {
+        let _ = fs::write(&fault_a_path, text);
+    }
+
+    let paths_a = LockstepPeerPaths {
+        output_json: scen_dir.join("peer_a_report.json"),
+        ticks_jsonl: scen_dir.join("peer_a_ticks.jsonl"),
+        pauses_json: scen_dir.join("peer_a_pauses.json"),
+        delivery_json: scen_dir.join("peer_a_delivery.json"),
+        commands_json: scen_dir.join("peer_a_commands.json"),
+        corrections_json: Some(scen_dir.join("peer_a_corrections.json")),
+        effects_json: Some(scen_dir.join("peer_a_effects.json")),
+        fault_json: Some(fault_a_path),
+    };
+    let paths_b = LockstepPeerPaths {
+        output_json: scen_dir.join("peer_b_report.json"),
+        ticks_jsonl: scen_dir.join("peer_b_ticks.jsonl"),
+        pauses_json: scen_dir.join("peer_b_pauses.json"),
+        delivery_json: scen_dir.join("peer_b_delivery.json"),
+        commands_json: scen_dir.join("peer_b_commands.json"),
+        corrections_json: Some(scen_dir.join("peer_b_corrections.json")),
+        effects_json: Some(scen_dir.join("peer_b_effects.json")),
+        fault_json: None,
+    };
+
+    let mut peer_reports = Vec::new();
+    let mut child_a = match spawn_scripted_peer_process(
+        harness_exe,
+        "peer-a",
+        signaling_url,
+        &room,
+        SyncMode::Rollback,
+        tick_rate_hz,
+        opts.input_delay_ticks,
+        prediction_window,
+        opts.seed,
+        1001,
+        "window-a",
+        end_tick,
+        None,
+        duration_ms,
+        &paths_a,
+    ) {
+        Ok(c) => c,
+        Err(detail) => {
+            return LightyearScenarioResult {
+                id: "ROLLBACK-WINDOW".to_string(),
+                name: "lightyear-rollback-window-exceeded".to_string(),
+                iteration,
+                passed: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+                sync_mode: "rollback".to_string(),
+                detail,
+                peer_reports,
+            };
+        }
+    };
+    let mut child_b = match spawn_scripted_peer_process(
+        harness_exe,
+        "peer-b",
+        signaling_url,
+        &room,
+        SyncMode::Rollback,
+        tick_rate_hz,
+        opts.input_delay_ticks,
+        prediction_window,
+        opts.seed,
+        1002,
+        "window-b",
+        end_tick,
+        None,
+        duration_ms,
+        &paths_b,
+    ) {
+        Ok(c) => c,
+        Err(detail) => {
+            child_a.stop_and_reap();
+            return LightyearScenarioResult {
+                id: "ROLLBACK-WINDOW".to_string(),
+                name: "lightyear-rollback-window-exceeded".to_string(),
+                iteration,
+                passed: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+                sync_mode: "rollback".to_string(),
+                detail,
+                peer_reports,
+            };
+        }
+    };
+
+    let wait_a = child_a.wait_with_timeout(wait_budget);
+    let wait_b = child_b.wait_with_timeout(wait_budget);
+    child_a.write_logs(&scen_dir, "peer_a");
+    child_b.write_logs(&scen_dir, "peer_b");
+
+    let check = (|| -> Result<String, String> {
+        wait_a?;
+        wait_b?;
+        let a = read_peer_report(&paths_a.output_json)?;
+        let b = read_peer_report(&paths_b.output_json)?;
+        let raw_a = read_ticks_jsonl(&paths_a.ticks_jsonl)?;
+        let raw_b = read_ticks_jsonl(&paths_b.ticks_jsonl)?;
+        let pauses_a: Vec<LockstepPauseRecord> = read_json_vec(&paths_a.pauses_json, "pauses_a")?;
+        let effects_a: Vec<GameEffectRecord> =
+            read_json_vec(paths_a.effects_json.as_ref().unwrap(), "effects_a")?;
+        let effects_b: Vec<GameEffectRecord> =
+            read_json_vec(paths_b.effects_json.as_ref().unwrap(), "effects_b")?;
+
+        let mut failures = Vec::new();
+        if a.pid == b.pid {
+            failures.push("peers did not run in separate OS processes".to_string());
+        }
+        if a.final_state != "Ready" || b.final_state != "Ready" || a.error.is_some() || b.error.is_some() {
+            failures.push(format!(
+                "unexpected peer state/error: a=({}, {:?}) b=({}, {:?})",
+                a.final_state, a.error, b.final_state, b.error
+            ));
+        }
+        if a.prediction_window_pause_count == 0 {
+            failures.push("expected prediction_window_pause_count >= 1 on Peer A".to_string());
+        }
+        let win_pause = pauses_a
+            .iter()
+            .find(|p| p.reason == "prediction_window_exceeded" && p.polls_during_pause >= 3);
+        if win_pause.is_none() {
+            failures.push(format!(
+                "expected prediction_window_exceeded pause with >=3 active polls, got {pauses_a:?}"
+            ));
+        }
+        if a.rollback_count == 0 {
+            failures.push("expected rollback_count >= 1 after delayed tick 10 released".to_string());
+        }
+        if a.confirmed_tick != Some(end_tick) || b.confirmed_tick != Some(end_tick) {
+            failures.push(format!(
+                "expected confirmed_tick == {end_tick}, got a={:?} b={:?}",
+                a.confirmed_tick, b.confirmed_tick
+            ));
+        }
+
+        let mut final_a = BTreeMap::new();
+        for r in &raw_a {
+            final_a.insert(r.gameplay_tick, r);
+        }
+        let mut final_b = BTreeMap::new();
+        for r in &raw_b {
+            final_b.insert(r.gameplay_tick, r);
+        }
+        let mut hash_eq = 0usize;
+        for t in 1..=end_tick {
+            if let (Some(ra), Some(rb)) = (final_a.get(&t), final_b.get(&t))
+                && ra.state_hash == rb.state_hash
+                && !ra.extended_state_hash.is_empty()
+                && ra.extended_state_hash == rb.extended_state_hash
+            {
+                hash_eq += 1;
+            } else {
+                failures.push(format!("state/extended hash mismatch or gap at tick {t}"));
+                break;
+            }
+        }
+        for &(player, order_id) in &[(1001u64, 501u64), (1002, 601)] {
+            let ca = effects_a
+                .iter()
+                .filter(|e| e.source == player && matches!(e.effect, GameEffectKind::OrderApplied { order_id: id, .. } if id == order_id))
+                .count();
+            let cb = effects_b
+                .iter()
+                .filter(|e| e.source == player && matches!(e.effect, GameEffectKind::OrderApplied { order_id: id, .. } if id == order_id))
+                .count();
+            if ca != 1 || cb != 1 {
+                failures.push(format!(
+                    "order ({player},{order_id}) must apply exact-once after window recovery, got a={ca} b={cb}"
+                ));
+            }
+        }
+
+        let detail = format!(
+            "pids=({},{}) W={prediction_window} win_pauses={} pause_ms={} polls={} rollbacks={} hash_eq={}/{end_tick}",
+            a.pid,
+            b.pid,
+            a.prediction_window_pause_count,
+            win_pause.map_or(0, |p| p.duration_ms),
+            win_pause.map_or(0, |p| p.polls_during_pause),
+            a.rollback_count,
+            hash_eq
+        );
+        peer_reports.push(a);
+        peer_reports.push(b);
+        if failures.is_empty() {
+            Ok(detail)
+        } else {
+            Err(format!("{} | {}", failures.join("; "), detail))
+        }
+    })();
+
+    let (passed, detail) = match check {
+        Ok(s) => (true, s),
+        Err(e) => (false, e),
+    };
+    LightyearScenarioResult {
+        id: "ROLLBACK-WINDOW".to_string(),
+        name: "lightyear-rollback-window-exceeded".to_string(),
+        iteration,
+        passed,
+        duration_ms: started.elapsed().as_millis() as u64,
+        sync_mode: "rollback".to_string(),
+        detail,
+        peer_reports,
+    }
+}
+
+fn run_rollback_loss_reorder(
+    harness_exe: &Path,
+    signaling_url: &str,
+    opts: &LightyearSuiteOptions,
+    iteration: usize,
+    iter_dir: &Path,
+) -> LightyearScenarioResult {
+    let started = Instant::now();
+    let scen_dir = iter_dir.join("rollback-loss");
+    let _ = fs::create_dir_all(&scen_dir);
+    let room = format!("ly-rb-loss-{}-{iteration}", opts.seed);
+    let tick_rate_hz = opts.tick_rate_hz;
+    let prediction_window = opts.prediction_window_ticks.max(4);
+    let end_tick = (u64::from(tick_rate_hz) * 2).max(52);
+    let duration_ms = ((end_tick * 1000) / u64::from(tick_rate_hz.max(1))) + 12_000;
+    let wait_budget = Duration::from_millis(duration_ms) + CHILD_WAIT_GRACE;
+
+    let fault_cfg = TransportFaultConfig {
+        rules: vec![
+            TransportFaultRule::DropBurstTicks {
+                from_tick: 10,
+                to_tick: 24,
+                max_drops: 45,
+            },
+            TransportFaultRule::ReorderHoldTick {
+                hold_tick: 30,
+                release_after_newer_tick: 32,
+            },
+            TransportFaultRule::DuplicateTick {
+                tick: 30,
+                extra_copies: 3,
+            },
+        ],
+    };
+    let fault_a_path = scen_dir.join("peer_a_fault.json");
+    if let Ok(text) = serde_json::to_string_pretty(&fault_cfg) {
+        let _ = fs::write(&fault_a_path, text);
+    }
+
+    let paths_a = LockstepPeerPaths {
+        output_json: scen_dir.join("peer_a_report.json"),
+        ticks_jsonl: scen_dir.join("peer_a_ticks.jsonl"),
+        pauses_json: scen_dir.join("peer_a_pauses.json"),
+        delivery_json: scen_dir.join("peer_a_delivery.json"),
+        commands_json: scen_dir.join("peer_a_commands.json"),
+        corrections_json: Some(scen_dir.join("peer_a_corrections.json")),
+        effects_json: Some(scen_dir.join("peer_a_effects.json")),
+        fault_json: Some(fault_a_path),
+    };
+    let paths_b = LockstepPeerPaths {
+        output_json: scen_dir.join("peer_b_report.json"),
+        ticks_jsonl: scen_dir.join("peer_b_ticks.jsonl"),
+        pauses_json: scen_dir.join("peer_b_pauses.json"),
+        delivery_json: scen_dir.join("peer_b_delivery.json"),
+        commands_json: scen_dir.join("peer_b_commands.json"),
+        corrections_json: Some(scen_dir.join("peer_b_corrections.json")),
+        effects_json: Some(scen_dir.join("peer_b_effects.json")),
+        fault_json: None,
+    };
+
+    let mut peer_reports = Vec::new();
+    let mut child_a = match spawn_scripted_peer_process(
+        harness_exe,
+        "peer-a",
+        signaling_url,
+        &room,
+        SyncMode::Rollback,
+        tick_rate_hz,
+        opts.input_delay_ticks,
+        prediction_window,
+        opts.seed,
+        1001,
+        "rb-loss-a",
+        end_tick,
+        None,
+        duration_ms,
+        &paths_a,
+    ) {
+        Ok(c) => c,
+        Err(detail) => {
+            return LightyearScenarioResult {
+                id: "ROLLBACK-LOSS".to_string(),
+                name: "lightyear-rollback-burst-reorder-dup".to_string(),
+                iteration,
+                passed: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+                sync_mode: "rollback".to_string(),
+                detail,
+                peer_reports,
+            };
+        }
+    };
+    let mut child_b = match spawn_scripted_peer_process(
+        harness_exe,
+        "peer-b",
+        signaling_url,
+        &room,
+        SyncMode::Rollback,
+        tick_rate_hz,
+        opts.input_delay_ticks,
+        prediction_window,
+        opts.seed,
+        1002,
+        "rb-loss-b",
+        end_tick,
+        None,
+        duration_ms,
+        &paths_b,
+    ) {
+        Ok(c) => c,
+        Err(detail) => {
+            child_a.stop_and_reap();
+            return LightyearScenarioResult {
+                id: "ROLLBACK-LOSS".to_string(),
+                name: "lightyear-rollback-burst-reorder-dup".to_string(),
+                iteration,
+                passed: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+                sync_mode: "rollback".to_string(),
+                detail,
+                peer_reports,
+            };
+        }
+    };
+
+    let wait_a = child_a.wait_with_timeout(wait_budget);
+    let wait_b = child_b.wait_with_timeout(wait_budget);
+    child_a.write_logs(&scen_dir, "peer_a");
+    child_b.write_logs(&scen_dir, "peer_b");
+
+    let check = (|| -> Result<String, String> {
+        wait_a?;
+        wait_b?;
+        let a = read_peer_report(&paths_a.output_json)?;
+        let b = read_peer_report(&paths_b.output_json)?;
+        let raw_a = read_ticks_jsonl(&paths_a.ticks_jsonl)?;
+        let raw_b = read_ticks_jsonl(&paths_b.ticks_jsonl)?;
+        let delivery_a: Vec<FaultDeliveryEvent> =
+            read_json_vec(&paths_a.delivery_json, "delivery_a")?;
+        let effects_a: Vec<GameEffectRecord> =
+            read_json_vec(paths_a.effects_json.as_ref().unwrap(), "effects_a")?;
+        let effects_b: Vec<GameEffectRecord> =
+            read_json_vec(paths_b.effects_json.as_ref().unwrap(), "effects_b")?;
+
+        let mut failures = Vec::new();
+        if a.pid == b.pid {
+            failures.push("peers did not run in separate OS processes".to_string());
+        }
+        if a.final_state != "Ready" || b.final_state != "Ready" || a.error.is_some() || b.error.is_some() {
+            failures.push(format!(
+                "unexpected peer state/error: a=({}, {:?}) b=({}, {:?})",
+                a.final_state, a.error, b.final_state, b.error
+            ));
+        }
+        if a.confirmed_tick != Some(end_tick) || b.confirmed_tick != Some(end_tick) {
+            failures.push(format!(
+                "expected confirmed_tick == {end_tick}, got a={:?} b={:?}",
+                a.confirmed_tick, b.confirmed_tick
+            ));
+        }
+
+        let mut final_a = BTreeMap::new();
+        let mut saw_held_only_prediction = false;
+        for r in &raw_a {
+            if r.is_provisional
+                && let Some(inp_b) = r.inputs_by_player.get(&1002)
+                && inp_b.held.forward == 1
+                && inp_b.orders.is_empty()
+            {
+                saw_held_only_prediction = true;
+            }
+            final_a.insert(r.gameplay_tick, r);
+        }
+        let mut final_b = BTreeMap::new();
+        for r in &raw_b {
+            final_b.insert(r.gameplay_tick, r);
+        }
+        if !saw_held_only_prediction {
+            failures.push("expected provisional ticks to predict held movement without repeating one-shot orders".to_string());
+        }
+
+        let mut hash_eq = 0usize;
+        for t in 1..=end_tick {
+            if let (Some(ra), Some(rb)) = (final_a.get(&t), final_b.get(&t))
+                && ra.state_hash == rb.state_hash
+                && !ra.extended_state_hash.is_empty()
+                && ra.extended_state_hash == rb.extended_state_hash
+            {
+                hash_eq += 1;
+            } else {
+                failures.push(format!("state/extended hash mismatch or gap at tick {t}"));
+                break;
+            }
+        }
+
+        let drops = delivery_a.iter().filter(|e| e.action == "dropped").count();
+        let reorders_held = delivery_a.iter().filter(|e| e.action == "reordered_held").count();
+        let reorders_released = delivery_a.iter().filter(|e| e.action == "reordered_released").count();
+        let dups = delivery_a.iter().filter(|e| e.action == "duplicated").count();
+        if drops == 0 || reorders_held == 0 || reorders_released == 0 || dups == 0 {
+            failures.push(format!(
+                "fault injection incomplete: drops={drops} reorder=({reorders_held}/{reorders_released}) dups={dups}"
+            ));
+        }
+        if a.ledger_stats.nacks_sent == 0
+            || a.ledger_stats.repairs_received == 0
+            || a.ledger_stats.holes_repaired == 0
+            || a.ledger_stats.out_of_order_inputs_accepted == 0
+            || a.ledger_stats.duplicate_inputs_ignored == 0
+        {
+            failures.push(format!("incomplete ledger recovery stats: {:?}", a.ledger_stats));
+        }
+        for &(player, order_id) in &[
+            (1001u64, 101u64),
+            (1001, 102),
+            (1002, 301),
+            (1002, 302),
+            (1002, 303),
+        ] {
+            let ca = effects_a
+                .iter()
+                .filter(|e| e.source == player && matches!(e.effect, GameEffectKind::OrderApplied { order_id: id, .. } if id == order_id))
+                .count();
+            let cb = effects_b
+                .iter()
+                .filter(|e| e.source == player && matches!(e.effect, GameEffectKind::OrderApplied { order_id: id, .. } if id == order_id))
+                .count();
+            if ca != 1 || cb != 1 {
+                failures.push(format!(
+                    "order ({player},{order_id}) confirmed count must be 1 on both peers, got a={ca} b={cb}"
+                ));
+            }
+        }
+        if effects_a != effects_b {
+            failures.push(format!(
+                "confirmed effects diverged between Peer A ({}) and Peer B ({})",
+                effects_a.len(),
+                effects_b.len()
+            ));
+        }
+
+        let detail = format!(
+            "pids=({},{}) W={prediction_window} hash_eq={}/{end_tick} drops={} reorder=({}/{}) dups={} nacks={} repairs={} holes={} ooo={} dup_ign={} rollbacks={}",
+            a.pid,
+            b.pid,
+            hash_eq,
+            drops,
+            reorders_held,
+            reorders_released,
+            dups,
+            a.ledger_stats.nacks_sent,
+            a.ledger_stats.repairs_received,
+            a.ledger_stats.holes_repaired,
+            a.ledger_stats.out_of_order_inputs_accepted,
+            a.ledger_stats.duplicate_inputs_ignored,
+            a.rollback_count
+        );
+        peer_reports.push(a);
+        peer_reports.push(b);
+        if failures.is_empty() {
+            Ok(detail)
+        } else {
+            Err(format!("{} | {}", failures.join("; "), detail))
+        }
+    })();
+
+    let (passed, detail) = match check {
+        Ok(s) => (true, s),
+        Err(e) => (false, e),
+    };
+    LightyearScenarioResult {
+        id: "ROLLBACK-LOSS".to_string(),
+        name: "lightyear-rollback-burst-reorder-dup".to_string(),
+        iteration,
+        passed,
+        duration_ms: started.elapsed().as_millis() as u64,
+        sync_mode: "rollback".to_string(),
+        detail,
+        peer_reports,
+    }
+}
+
 pub fn run_lightyear_suite(opts: LightyearSuiteOptions) -> ExitCode {
     if opts.sync_mode == SyncMode::StateSync {
         eprintln!(
@@ -2871,10 +4645,15 @@ pub fn run_lightyear_suite(opts: LightyearSuiteOptions) -> ExitCode {
             ("SESSION-02", "session-02-move-order"),
         ],
         SyncMode::Rollback | SyncMode::StateSync => vec![
+            ("ROLLBACK-01", "lightyear-rollback01"),
+            ("ROLLBACK-01-NEG", "lightyear-rollback01-neg-control"),
+            ("ROLLBACK-WINDOW", "lightyear-rollback-window-exceeded"),
+            ("ROLLBACK-LOSS", "lightyear-rollback-burst-reorder-dup"),
             ("SEAM-01", "lightyear-seam-collision"),
             ("SEAM-02", "lightyear-incompatible-config"),
             ("SESSION-01", "session-01-lifecycle"),
             ("SESSION-02", "session-02-move-order"),
+            ("SESSION-03", "session-03-confirmation"),
         ],
     };
 
@@ -2911,6 +4690,36 @@ pub fn run_lightyear_suite(opts: LightyearSuiteOptions) -> ExitCode {
 
         for &(id, name) in &selected {
             let res = match id {
+                "ROLLBACK-01" => run_rollback_01(
+                    &harness_exe,
+                    &signaling.url,
+                    &opts,
+                    iteration,
+                    &iter_dir,
+                    false,
+                ),
+                "ROLLBACK-01-NEG" => run_rollback_01(
+                    &harness_exe,
+                    &signaling.url,
+                    &opts,
+                    iteration,
+                    &iter_dir,
+                    true,
+                ),
+                "ROLLBACK-WINDOW" => run_rollback_window_exceeded(
+                    &harness_exe,
+                    &signaling.url,
+                    &opts,
+                    iteration,
+                    &iter_dir,
+                ),
+                "ROLLBACK-LOSS" => run_rollback_loss_reorder(
+                    &harness_exe,
+                    &signaling.url,
+                    &opts,
+                    iteration,
+                    &iter_dir,
+                ),
                 "STATE-05" => run_state_05_lockstep(
                     &harness_exe,
                     &signaling.url,
@@ -2958,6 +4767,16 @@ pub fn run_lightyear_suite(opts: LightyearSuiteOptions) -> ExitCode {
                     iteration,
                     &iter_dir,
                     |c| c.move_order(),
+                ),
+                "SESSION-03" => run_contract_case(
+                    id,
+                    name,
+                    &harness_exe,
+                    &signaling.url,
+                    &opts,
+                    iteration,
+                    &iter_dir,
+                    |c| c.confirmation(),
                 ),
                 _ => unreachable!(),
             };
