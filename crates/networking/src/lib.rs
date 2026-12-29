@@ -14,10 +14,14 @@ pub mod signaling;
 #[cfg(feature = "net-lightyear")]
 pub use lightyear_session::{
     AppliedOrderSummary, ContiguousInputLedger, ControlHandshake, ControlMessage,
-    DualChannelTraffic, FaultDeliveryEvent, LOCKSTEP_INPUT_REDUNDANCY, LedgerStats,
-    LightyearAvianSession, LightyearSessionConfig, LightyearSessionDiagnostics,
-    LockstepPauseRecord, LockstepTickRecord, MatchboxP2PTransport, SR2_LIGHTYEAR_PROTOCOL_VERSION,
-    TransportFaultConfig, TransportFaultRule,
+    DEFAULT_LEDGER_HISTORY_WINDOW, DEFAULT_PAUSE_RECORD_CAP, DEFAULT_TICK_RECORD_RING_CAP,
+    DualChannelTraffic, LOCKSTEP_INPUT_REDUNDANCY, LedgerStats, LightyearAvianSession,
+    LightyearSessionConfig, LightyearSessionDiagnostics, LockstepPauseRecord, LockstepTickRecord,
+    MatchboxP2PTransport, SR2_LIGHTYEAR_PROTOCOL_VERSION,
+};
+#[cfg(all(feature = "net-lightyear", any(test, feature = "test-hooks")))]
+pub use lightyear_session::{
+    DEFAULT_DELIVERY_LOG_CAP, FaultDeliveryEvent, TransportFaultConfig, TransportFaultRule,
 };
 
 pub use matchbox_socket::PeerId;

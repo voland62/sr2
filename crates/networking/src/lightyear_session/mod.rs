@@ -13,6 +13,7 @@
 //!   `Sr2LockstepChannel` NACK/repair over Lightyear `Link` `ch0`, `prediction_window_ticks == 0`).
 
 pub mod config;
+#[cfg(any(test, feature = "test-hooks"))]
 pub mod fault_injector;
 pub mod input;
 pub mod ledger;
@@ -57,8 +58,8 @@ use lightyear_transport::plugin::TransportPlugin;
 use lightyear_transport::prelude::{AppChannelExt, ChannelMode, ChannelSettings};
 use sr2_arena_avian::{
     ARENA_HALF_EXTENT, AngularVelocity, AppliedOrderLog, ArenaAvianConfig, ArenaAvianPlugin,
-    ArenaCollisionStats, ArenaStepTick, ArenaUnitInput, LinearVelocity, LockstepTickGate,
-    PlayerUnit, Position, RigidBody, Rotation, SpawnPose, UnitControlState,
+    ArenaCollisionStats, ArenaSimStepCounters, ArenaStepTick, ArenaUnitInput, LinearVelocity,
+    LockstepTickGate, PlayerUnit, Position, RigidBody, Rotation, SpawnPose, UnitControlState,
     canonical_snapshot_hash_hex, compute_spawn_poses, physics_substep_count, player_unit_bundle,
     project_arena_snapshot, set_physics_paused, spawn_arena_static_geometry,
 };
@@ -75,16 +76,19 @@ pub use config::{
     ControlHandshake, ControlMessage, LIGHTYEAR_PROVIDER_NAME, LightyearSessionConfig,
     SR2_LIGHTYEAR_PROTOCOL_VERSION, WireSyncMode,
 };
+#[cfg(any(test, feature = "test-hooks"))]
 pub use fault_injector::{
-    FaultDeliveryEvent, TransportFaultConfig, TransportFaultInjector, TransportFaultRule,
+    DEFAULT_DELIVERY_LOG_CAP, FaultDeliveryEvent, TransportFaultConfig, TransportFaultInjector,
+    TransportFaultRule,
 };
 pub use input::{
     LocalCommandInbox, LocalInputMarker, Sr2ActionState, Sr2InputBuffer, Sr2InputPlugin,
     Sr2InputSequence, Sr2TickInput,
 };
 pub use ledger::{
-    AppliedOrderSummary, ContiguousInputLedger, LOCKSTEP_INPUT_REDUNDANCY, LedgerStats,
-    LockstepPauseRecord, LockstepTickRecord, Sr2LockstepWireMsg,
+    AppliedOrderSummary, ContiguousInputLedger, DEFAULT_LEDGER_HISTORY_WINDOW,
+    DEFAULT_PAUSE_RECORD_CAP, DEFAULT_TICK_RECORD_RING_CAP, LOCKSTEP_INPUT_REDUNDANCY, LedgerStats,
+    LockstepPauseRecord, LockstepTickRecord, RepairResponse, Sr2LockstepWireMsg,
 };
 pub use matchbox_bridge::{
     CHANNEL_CONTROL, CHANNEL_LIGHTYEAR_LINK, DualChannelTraffic, MatchboxP2PTransport,
@@ -96,6 +100,44 @@ const PLAYER_INPUT_HASH_BASE: u64 = 0x5352_3250_0000_0000;
 
 /// Minimum interval between Lockstep NACK/heartbeat input batch retransmissions during pauses.
 const LOCKSTEP_NACK_INTERVAL: Duration = Duration::from_millis(45);
+
+/// Maximum buffered raw inbound `ch0` packets per peer inside `MatchboxBridgeQueues`.
+const MAX_INBOUND_LINK_QUEUE_PER_PEER: usize = 256;
+
+/// Bounded FIFO deduplication window for already-published `(PlayerId, order_id)` events.
+/// Sized far above any rollback/ring window so deduplication semantics are preserved while
+/// bounding live session memory in arbitrarily long matches.
+const MAX_PUBLISHED_ORDER_MEMORY: usize = 2048;
+
+#[derive(Clone, Debug, Default)]
+struct PublishedOrderWindow {
+    set: BTreeSet<(PlayerId, u64)>,
+    order: VecDeque<(PlayerId, u64)>,
+}
+
+impl PublishedOrderWindow {
+    fn contains(&self, key: &(PlayerId, u64)) -> bool {
+        self.set.contains(key)
+    }
+
+    fn insert(&mut self, key: (PlayerId, u64)) -> bool {
+        if !self.set.insert(key) {
+            return false;
+        }
+        self.order.push_back(key);
+        while self.order.len() > MAX_PUBLISHED_ORDER_MEMORY {
+            if let Some(evicted) = self.order.pop_front() {
+                self.set.remove(&evicted);
+            }
+        }
+        true
+    }
+
+    fn clear(&mut self) {
+        self.set.clear();
+        self.order.clear();
+    }
+}
 
 /// Unordered unreliable Lightyear channel carrying [`Sr2LockstepWireMsg`] packets over `ch0`.
 pub struct Sr2LockstepChannel;
@@ -273,6 +315,8 @@ pub struct LightyearSessionDiagnostics {
     pub p2p_started: bool,
     pub p2p_start_tick: Option<u32>,
     pub substep_count: u32,
+    pub sim_unit_steps: u64,
+    pub sim_physics_steps: u64,
     pub signaling_status: SignalingStatus,
     pub signaling_error: Option<String>,
     pub last_error: Option<String>,
@@ -281,9 +325,11 @@ pub struct LightyearSessionDiagnostics {
     pub state_hash: Option<String>,
     pub lockstep_paused: bool,
     pub lockstep_waiting_for_tick: Option<u64>,
-    pub lockstep_pause_count: usize,
+    pub lockstep_pause_count: u64,
     pub lockstep_total_pause_ms: u64,
     pub lockstep_polls_while_paused: u64,
+    pub lockstep_tick_records_dropped: u64,
+    pub lockstep_pauses_dropped: u64,
     pub ledger_stats: LedgerStats,
 }
 
@@ -328,16 +374,24 @@ pub struct LightyearAvianSession {
 
     // Strict Lockstep state (active only when sync_mode == SyncMode::Lockstep)
     lockstep_ledger: Option<ContiguousInputLedger>,
+    #[cfg(any(test, feature = "test-hooks"))]
     lockstep_fault_injector: Option<TransportFaultInjector>,
-    lockstep_delivery_log: Vec<FaultDeliveryEvent>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    lockstep_delivery_log: VecDeque<FaultDeliveryEvent>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    lockstep_delivery_log_dropped: u64,
     lockstep_executed_tick: u64,
     lockstep_accumulator: Duration,
     lockstep_last_nack_at: Option<Instant>,
     lockstep_last_batch_resend_at: Option<Instant>,
     lockstep_active_pause: Option<ActiveLockstepPause>,
-    lockstep_pauses: Vec<LockstepPauseRecord>,
+    lockstep_completed_pause_count: u64,
+    lockstep_completed_pause_ms: u64,
+    lockstep_pauses: VecDeque<LockstepPauseRecord>,
+    lockstep_pauses_dropped: u64,
     lockstep_polls_while_paused: u64,
-    lockstep_tick_records: Vec<LockstepTickRecord>,
+    lockstep_tick_records: VecDeque<LockstepTickRecord>,
+    lockstep_tick_records_dropped: u64,
 
     // Ready-state projections and confirmation-gated event queue
     cached_snapshot: Option<ArenaSnapshot>,
@@ -345,8 +399,8 @@ pub struct LightyearAvianSession {
     cached_state_hash: Option<String>,
     /// Orders executed during simulation, keyed by `(player, order_id) -> applied_tick`.
     staged_orders: BTreeMap<(PlayerId, u64), u64>,
-    /// Orders already promoted to `ready_events` (prevents duplicate publication).
-    published_orders: BTreeSet<(PlayerId, u64)>,
+    /// Bounded FIFO window of orders already promoted to `ready_events` (prevents duplicate publication).
+    published_orders: PublishedOrderWindow,
     ready_events: Vec<GameEvent>,
 }
 
@@ -377,21 +431,29 @@ impl LightyearAvianSession {
             p2p_start_tick: None,
             peer_links: BTreeMap::new(),
             lockstep_ledger: None,
+            #[cfg(any(test, feature = "test-hooks"))]
             lockstep_fault_injector: None,
-            lockstep_delivery_log: Vec::new(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            lockstep_delivery_log: VecDeque::new(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            lockstep_delivery_log_dropped: 0,
             lockstep_executed_tick: 0,
             lockstep_accumulator: Duration::ZERO,
             lockstep_last_nack_at: None,
             lockstep_last_batch_resend_at: None,
             lockstep_active_pause: None,
-            lockstep_pauses: Vec::new(),
+            lockstep_completed_pause_count: 0,
+            lockstep_completed_pause_ms: 0,
+            lockstep_pauses: VecDeque::new(),
+            lockstep_pauses_dropped: 0,
             lockstep_polls_while_paused: 0,
-            lockstep_tick_records: Vec::new(),
+            lockstep_tick_records: VecDeque::new(),
+            lockstep_tick_records_dropped: 0,
             cached_snapshot: None,
             cached_progress: None,
             cached_state_hash: None,
             staged_orders: BTreeMap::new(),
-            published_orders: BTreeSet::new(),
+            published_orders: PublishedOrderWindow::default(),
             ready_events: Vec::new(),
         }
     }
@@ -412,6 +474,15 @@ impl LightyearAvianSession {
         self.lockstep_active_pause.is_some()
     }
 
+    /// Real internal simulation & Avian physics step counters from the Bevy ECS world.
+    pub fn sim_step_counters(&self) -> ArenaSimStepCounters {
+        self.app
+            .as_ref()
+            .and_then(|app| app.world().get_resource::<ArenaSimStepCounters>())
+            .copied()
+            .unwrap_or_default()
+    }
+
     /// Submits a full protocol [`TickOrder`] (including `Cancel` and variable `UnitId` groups).
     pub fn submit_tick_order(&mut self, order: TickOrder) -> Result<(), SessionError> {
         if self.state != SessionState::Ready {
@@ -423,32 +494,60 @@ impl LightyearAvianSession {
         Ok(())
     }
 
-    /// Completed and (if currently paused) active pause records for Lockstep diagnostics.
+    /// Completed (within the bounded ring) and, if currently paused, active pause record.
     pub fn lockstep_pauses(&self) -> Vec<LockstepPauseRecord> {
-        let mut out = self.lockstep_pauses.clone();
-        if let (Some(active), Some(origin)) = (&self.lockstep_active_pause, self.ready_started_at) {
-            let now = Instant::now();
-            out.push(LockstepPauseRecord {
-                pause_index: active.pause_index,
-                paused_at_tick: active.paused_at_tick,
-                waiting_for_tick: active.waiting_for_tick,
-                missing_peers: active.missing_peers.clone(),
-                reason: active.reason.clone(),
-                start_wall_ms: active
-                    .started_at
-                    .saturating_duration_since(origin)
-                    .as_millis() as u64,
-                end_wall_ms: None,
-                duration_ms: now.saturating_duration_since(active.started_at).as_millis() as u64,
-                polls_during_pause: active.polls_during_pause,
-                advance_calls_during_pause: active.advance_calls_during_pause,
-            });
+        let mut out: Vec<LockstepPauseRecord> = self.lockstep_pauses.iter().cloned().collect();
+        if let Some(active) = self.active_pause_record(Instant::now()) {
+            out.push(active);
         }
         out
     }
 
-    pub fn lockstep_tick_records(&self) -> &[LockstepTickRecord] {
+    /// Drains all completed [`LockstepPauseRecord`] entries from the bounded live ring
+    /// without losing historical totals tracked by `diagnostics()`.
+    pub fn drain_lockstep_pauses(&mut self) -> Vec<LockstepPauseRecord> {
+        self.lockstep_pauses.drain(..).collect()
+    }
+
+    pub fn lockstep_pauses_dropped(&self) -> u64 {
+        self.lockstep_pauses_dropped
+    }
+
+    fn active_pause_record(&self, now: Instant) -> Option<LockstepPauseRecord> {
+        let active = self.lockstep_active_pause.as_ref()?;
+        let origin = self.ready_started_at?;
+        Some(LockstepPauseRecord {
+            pause_index: active.pause_index,
+            paused_at_tick: active.paused_at_tick,
+            waiting_for_tick: active.waiting_for_tick,
+            missing_peers: active.missing_peers.clone(),
+            reason: active.reason.clone(),
+            start_wall_ms: active
+                .started_at
+                .saturating_duration_since(origin)
+                .as_millis() as u64,
+            end_wall_ms: None,
+            duration_ms: now.saturating_duration_since(active.started_at).as_millis() as u64,
+            polls_during_pause: active.polls_during_pause,
+            advance_calls_during_pause: active.advance_calls_during_pause,
+        })
+    }
+
+    /// Bounded live ring of recent post-step Lockstep tick records (without cloning).
+    pub fn lockstep_tick_records(&self) -> &VecDeque<LockstepTickRecord> {
         &self.lockstep_tick_records
+    }
+
+    /// Drains all buffered post-step Lockstep tick records (streaming consumers call this
+    /// incrementally to capture every executed tick with O(1) live session memory).
+    pub fn drain_lockstep_tick_records(&mut self) -> Vec<LockstepTickRecord> {
+        self.lockstep_tick_records.drain(..).collect()
+    }
+
+    /// Number of oldest [`LockstepTickRecord`] entries evicted because the live ring reached
+    /// `config.lockstep_tick_record_cap` before a consumer drained it.
+    pub fn lockstep_tick_records_dropped(&self) -> u64 {
+        self.lockstep_tick_records_dropped
     }
 
     pub fn ledger_stats(&self) -> LedgerStats {
@@ -458,11 +557,34 @@ impl LightyearAvianSession {
             .unwrap_or_default()
     }
 
-    pub fn delivery_log(&self) -> &[FaultDeliveryEvent] {
+    pub fn lockstep_ledger(&self) -> Option<&ContiguousInputLedger> {
+        self.lockstep_ledger.as_ref()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn delivery_log(&self) -> &VecDeque<FaultDeliveryEvent> {
         if let Some(inj) = &self.lockstep_fault_injector {
             inj.delivery_log()
         } else {
             &self.lockstep_delivery_log
+        }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn drain_delivery_log(&mut self) -> Vec<FaultDeliveryEvent> {
+        if let Some(inj) = self.lockstep_fault_injector.as_mut() {
+            inj.drain_delivery_log()
+        } else {
+            self.lockstep_delivery_log.drain(..).collect()
+        }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn delivery_log_dropped(&self) -> u64 {
+        if let Some(inj) = &self.lockstep_fault_injector {
+            inj.delivery_log_dropped()
+        } else {
+            self.lockstep_delivery_log_dropped
         }
     }
 
@@ -499,13 +621,19 @@ impl LightyearAvianSession {
             .and_then(|app| app.world().get_resource::<ArenaCollisionStats>())
             .cloned()
             .unwrap_or_default();
+        let sim_counters = self.sim_step_counters();
         let substep_count = self
             .app
             .as_ref()
             .map(|app| physics_substep_count(app.world()))
             .unwrap_or(0);
-        let pauses = self.lockstep_pauses();
-        let total_pause_ms: u64 = pauses.iter().map(|p| p.duration_ms).sum();
+        let active_pause_ms = self
+            .lockstep_active_pause
+            .as_ref()
+            .map_or(0, |a| Instant::now().saturating_duration_since(a.started_at).as_millis() as u64);
+        let total_pause_count =
+            self.lockstep_completed_pause_count + u64::from(self.lockstep_active_pause.is_some());
+        let total_pause_ms = self.lockstep_completed_pause_ms + active_pause_ms;
 
         LightyearSessionDiagnostics {
             state: self.state,
@@ -518,6 +646,8 @@ impl LightyearAvianSession {
             p2p_started: self.p2p_start_tick.is_some(),
             p2p_start_tick: self.p2p_start_tick.map(|t| t.0),
             substep_count,
+            sim_unit_steps: sim_counters.unit_steps,
+            sim_physics_steps: sim_counters.physics_steps,
             signaling_status,
             signaling_error,
             last_error: self.last_error.clone(),
@@ -529,9 +659,11 @@ impl LightyearAvianSession {
                 .lockstep_active_pause
                 .as_ref()
                 .map(|p| p.waiting_for_tick),
-            lockstep_pause_count: pauses.len(),
+            lockstep_pause_count: total_pause_count,
             lockstep_total_pause_ms: total_pause_ms,
             lockstep_polls_while_paused: self.lockstep_polls_while_paused,
+            lockstep_tick_records_dropped: self.lockstep_tick_records_dropped,
+            lockstep_pauses_dropped: self.lockstep_pauses_dropped,
             ledger_stats: self.ledger_stats(),
         }
     }
@@ -691,16 +823,24 @@ impl LightyearAvianSession {
         self.p2p_start_tick = None;
         self.peer_links.clear();
         self.lockstep_ledger = None;
-        self.lockstep_fault_injector = None;
-        self.lockstep_delivery_log.clear();
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            self.lockstep_fault_injector = None;
+            self.lockstep_delivery_log.clear();
+            self.lockstep_delivery_log_dropped = 0;
+        }
         self.lockstep_executed_tick = 0;
         self.lockstep_accumulator = Duration::ZERO;
         self.lockstep_last_nack_at = None;
         self.lockstep_last_batch_resend_at = None;
         self.lockstep_active_pause = None;
+        self.lockstep_completed_pause_count = 0;
+        self.lockstep_completed_pause_ms = 0;
         self.lockstep_pauses.clear();
+        self.lockstep_pauses_dropped = 0;
         self.lockstep_polls_while_paused = 0;
         self.lockstep_tick_records.clear();
+        self.lockstep_tick_records_dropped = 0;
         self.cached_snapshot = None;
         self.cached_progress = None;
         self.cached_state_hash = None;
@@ -789,9 +929,9 @@ impl LightyearAvianSession {
 
     /// Pumps a 0-duration Lightyear `app.update()` + Matchbox outbound flush without advancing
     /// gameplay ticks or Avian physics, then drains and processes inbound Lockstep wire messages.
-    fn pump_lockstep_network(&mut self) {
-        let Some(now_origin) = self.ready_started_at else {
-            return;
+    fn pump_lockstep_network(&mut self) -> Result<(), SessionError> {
+        let Some(_now_origin) = self.ready_started_at else {
+            return Ok(());
         };
         let now = Instant::now();
 
@@ -810,13 +950,19 @@ impl LightyearAvianSession {
             .map(|app| std::mem::take(&mut app.world_mut().resource_mut::<LockstepWireInbox>().incoming))
             .unwrap_or_default();
 
-        // Route inbound ch0 wire messages through opt-in test fault injector (if enabled).
+        // In normal production builds (without `test-hooks`), deliver inbound messages directly
+        // with zero fault injection code and zero per-packet diagnostic allocation.
+        #[cfg(any(test, feature = "test-hooks"))]
         let deliverable = if let Some(injector) = self.lockstep_fault_injector.as_mut() {
             injector.process(now, incoming)
         } else {
-            let wall_ms = now.saturating_duration_since(now_origin).as_millis() as u64;
+            let wall_ms = now.saturating_duration_since(_now_origin).as_millis() as u64;
             for (from_player, msg) in &incoming {
-                self.lockstep_delivery_log.push(FaultDeliveryEvent {
+                if self.lockstep_delivery_log.len() >= DEFAULT_DELIVERY_LOG_CAP {
+                    self.lockstep_delivery_log.pop_front();
+                    self.lockstep_delivery_log_dropped += 1;
+                }
+                self.lockstep_delivery_log.push_back(FaultDeliveryEvent {
                     wall_ms,
                     from_player: *from_player,
                     action: "delivered".to_string(),
@@ -827,9 +973,12 @@ impl LightyearAvianSession {
             }
             incoming
         };
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let deliverable = incoming;
 
-        // Apply delivered batches/repairs and answer NACKs via ContiguousInputLedger.
-        let mut repairs_to_send: Vec<(PlayerId, Sr2LockstepWireMsg)> = Vec::new();
+        // Apply delivered batches/repairs, answer NACKs, and detect unrecoverable history gaps.
+        let mut outbound_wire: Vec<(PlayerId, Sr2LockstepWireMsg)> = Vec::new();
+        let mut unrecoverable_err: Option<String> = None;
         if let Some(ledger) = self.lockstep_ledger.as_mut() {
             for (from_player, msg) in deliverable {
                 match msg {
@@ -840,8 +989,25 @@ impl LightyearAvianSession {
                         ledger.ingest_remote_entries(from_player, true, entries);
                     }
                     Sr2LockstepWireMsg::InputNack { missing_ticks, .. } => {
-                        if let Some(repair) = ledger.build_repair(&missing_ticks) {
-                            repairs_to_send.push((from_player, repair));
+                        let resp: RepairResponse = ledger.build_repair(&missing_ticks);
+                        if let Some(repair) = resp.repair {
+                            outbound_wire.push((from_player, repair));
+                        }
+                        if let Some(unavail) = resp.unavailable {
+                            outbound_wire.push((from_player, unavail));
+                        }
+                    }
+                    Sr2LockstepWireMsg::InputRepairUnavailable {
+                        unavailable_ticks,
+                        earliest_available_tick,
+                        ..
+                    } => {
+                        let blocking =
+                            ledger.record_unrecoverable_repair(from_player, &unavailable_ticks);
+                        if !blocking.is_empty() && unrecoverable_err.is_none() {
+                            unrecoverable_err = Some(format!(
+                                "unrecoverable lockstep input gap from peer {from_player}: missing tick(s) {blocking:?} were already compacted (earliest_available_tick={earliest_available_tick})"
+                            ));
                         }
                     }
                 }
@@ -849,9 +1015,22 @@ impl LightyearAvianSession {
         }
 
         let mut sent_any = false;
-        for (to_player, repair_msg) in repairs_to_send {
-            self.send_lockstep_wire_msg(to_player, repair_msg);
+        for (to_player, wire_msg) in outbound_wire {
+            self.send_lockstep_wire_msg(to_player, wire_msg);
             sent_any = true;
+        }
+
+        if let Some(reason) = unrecoverable_err {
+            if sent_any {
+                if let Some(app) = self.app.as_mut() {
+                    app.world_mut().resource_mut::<LockstepTickGate>().allow_sim_step = false;
+                    set_physics_paused(app.world_mut(), true);
+                    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+                    app.update();
+                }
+                self.flush_outbound_link_packets();
+            }
+            return Err(self.fail_with(SessionError::Connection(reason)));
         }
 
         // Periodically issue targeted NACKs if we are paused or a hole was detected.
@@ -903,6 +1082,7 @@ impl LightyearAvianSession {
             }
             self.flush_outbound_link_packets();
         }
+        Ok(())
     }
 
     /// Produces and transmits immutable local [`TickInput`] records up to `target_tick` (inclusive).
@@ -964,7 +1144,7 @@ impl LightyearAvianSession {
             }
             self.close_lockstep_pause(now);
         }
-        let pause_index = (self.lockstep_pauses.len() as u64) + 1;
+        let pause_index = self.lockstep_completed_pause_count + 1;
         self.lockstep_active_pause = Some(ActiveLockstepPause {
             pause_index,
             paused_at_tick: self.lockstep_executed_tick,
@@ -988,7 +1168,14 @@ impl LightyearAvianSession {
             .as_millis() as u64;
         let end_wall_ms = now.saturating_duration_since(origin).as_millis() as u64;
         let duration_ms = now.saturating_duration_since(active.started_at).as_millis() as u64;
-        self.lockstep_pauses.push(LockstepPauseRecord {
+        self.lockstep_completed_pause_count += 1;
+        self.lockstep_completed_pause_ms += duration_ms;
+        let pause_cap = self.config.lockstep_pause_record_cap.max(1);
+        if self.lockstep_pauses.len() >= pause_cap {
+            self.lockstep_pauses.pop_front();
+            self.lockstep_pauses_dropped += 1;
+        }
+        self.lockstep_pauses.push_back(LockstepPauseRecord {
             pause_index: active.pause_index,
             paused_at_tick: active.paused_at_tick,
             waiting_for_tick: active.waiting_for_tick,
@@ -1034,21 +1221,33 @@ impl LightyearAvianSession {
         app.update();
 
         // Immediately re-engage strict Lockstep gate & pause Avian physics after the single tick.
-        let (network_tick, substep_count, applied_records, unit_contact_ticks, snapshot) = {
+        let (
+            network_tick,
+            substep_count,
+            sim_counters,
+            applied_records,
+            unit_contact_ticks,
+            snapshot,
+        ) = {
             let world = app.world_mut();
             world.resource_mut::<LockstepTickGate>().allow_sim_step = false;
             set_physics_paused(world, true);
 
             let net_tick = world.resource::<LocalTimeline>().tick().0;
             let substeps = physics_substep_count(world);
+            let counters = *world.resource::<ArenaSimStepCounters>();
             let applied = world.resource_mut::<AppliedOrderLog>().drain_all();
             let contacts = world.resource::<ArenaCollisionStats>().unit_contact_ticks;
             let snap = project_arena_snapshot(world, tick);
-            (net_tick, substeps, applied, contacts, snap)
+            (net_tick, substeps, counters, applied, contacts, snap)
         };
 
         self.flush_outbound_link_packets();
         self.lockstep_executed_tick = tick;
+
+        if let Some(ledger) = self.lockstep_ledger.as_mut() {
+            ledger.compact_through(tick);
+        }
 
         let state_hash = canonical_snapshot_hash_hex(&snapshot);
         let mut applied_summaries = Vec::with_capacity(applied_records.len());
@@ -1084,10 +1283,17 @@ impl LightyearAvianSession {
             .map(|o| Instant::now().saturating_duration_since(o).as_millis() as u64)
             .unwrap_or(0);
 
-        self.lockstep_tick_records.push(LockstepTickRecord {
+        let tick_cap = self.config.lockstep_tick_record_cap.max(1);
+        if self.lockstep_tick_records.len() >= tick_cap {
+            self.lockstep_tick_records.pop_front();
+            self.lockstep_tick_records_dropped += 1;
+        }
+        self.lockstep_tick_records.push_back(LockstepTickRecord {
             gameplay_tick: tick,
             network_tick,
             substep_count,
+            sim_unit_steps: sim_counters.unit_steps,
+            sim_physics_steps: sim_counters.physics_steps,
             confirmed_tick: confirmed,
             wall_ms,
             state_hash: state_hash.clone(),
@@ -1237,11 +1443,13 @@ impl LightyearAvianSession {
         self.ready_started_at = Some(now);
         let local_id = self.local_player_id.expect("local_player_id set");
         let roster = self.local_roster.clone().expect("local_roster set");
-        self.lockstep_ledger = Some(ContiguousInputLedger::new(
+        self.lockstep_ledger = Some(ContiguousInputLedger::with_history_window(
             local_id,
             roster,
             LOCKSTEP_INPUT_REDUNDANCY,
+            self.config.lockstep_history_window,
         ));
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(cfg) = self.config.test_fault_injector.clone()
             && !cfg.is_empty()
         {
@@ -1555,12 +1763,12 @@ impl GameSession for LightyearAvianSession {
                     ..
                 } => {
                     if let Some(app) = self.app.as_mut() {
-                        app.world_mut()
-                            .resource_mut::<MatchboxBridgeQueues>()
-                            .inbound
-                            .entry(from_player)
-                            .or_default()
-                            .push_back(payload);
+                        let mut queues = app.world_mut().resource_mut::<MatchboxBridgeQueues>();
+                        let q = queues.inbound.entry(from_player).or_default();
+                        if q.len() >= MAX_INBOUND_LINK_QUEUE_PER_PEER {
+                            q.pop_front();
+                        }
+                        q.push_back(payload);
                     }
                 }
                 MatchboxTransportEvent::SignalingStatusChanged { .. } => {
@@ -1642,7 +1850,7 @@ impl GameSession for LightyearAvianSession {
             }
         } else if self.state == SessionState::Ready {
             if self.is_lockstep() {
-                self.pump_lockstep_network();
+                self.pump_lockstep_network()?;
                 self.refresh_ready_state();
             } else {
                 // Pump network I/O and Lightyear PreUpdate/PostUpdate without advancing gameplay ticks.
@@ -1689,7 +1897,7 @@ impl GameSession for LightyearAvianSession {
             }
 
             // First drain any freshly delivered network inputs without advancing simulation.
-            self.pump_lockstep_network();
+            self.pump_lockstep_network()?;
 
             while self.lockstep_accumulator >= fixed_dt {
                 let next_tick = self.lockstep_executed_tick + 1;
@@ -1718,7 +1926,7 @@ impl GameSession for LightyearAvianSession {
                         self.lockstep_accumulator = max_backlog;
                     }
                     // Keep network I/O, NACKs, and retransmissions active during pause.
-                    self.pump_lockstep_network();
+                    self.pump_lockstep_network()?;
                     break;
                 }
             }
@@ -2362,5 +2570,347 @@ mod tests {
                 "hash mismatch at tick {t}"
             );
         }
+    }
+
+    /// Proves 1:1 equivalence between admitted Lockstep ticks and REAL internal simulation
+    /// & Avian physics steps (`ArenaSimStepCounters`, NOT external snapshot tick labels):
+    /// - Zero unit steps and zero physics steps while waiting before tick 1.
+    /// - Zero unit steps and zero physics steps while paused on delayed tick T=4,
+    ///   even across repeated `poll()` and multi-step `advance(3 * dt)` calls.
+    /// - Exact `sim_unit_steps == K` and `sim_physics_steps == K` on every admitted tick `1..=25`.
+    #[test]
+    fn green_strict_lockstep_executes_exactly_one_sim_and_physics_step_per_admitted_tick_and_zero_while_waiting()
+    {
+        let addr = spawn_signaling_server("127.0.0.1:0").expect("spawn signaling");
+        let sig_url = format!("ws://{addr}");
+
+        let base_cfg = LightyearSessionConfig {
+            signaling_url: sig_url,
+            sync_mode: SyncMode::Lockstep,
+            tick_rate_hz: 30,
+            expected_peers: 2,
+            input_delay_ticks: 1,
+            prediction_window_ticks: 0,
+            room_seed_override: Some(77777),
+            p2p_start_delay_ticks: 10,
+            handshake_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+
+        let mut cfg_a = base_cfg.clone();
+        cfg_a.player_id_override = Some(1001);
+        cfg_a.test_fault_injector = Some(TransportFaultConfig {
+            rules: vec![TransportFaultRule::DelayTicks {
+                from_tick: 4,
+                to_tick: 4,
+                delay_ms: 260,
+            }],
+        });
+
+        let mut cfg_b = base_cfg;
+        cfg_b.player_id_override = Some(1002);
+
+        let mut a = LightyearAvianSession::new(cfg_a);
+        let mut b = LightyearAvianSession::new(cfg_b);
+
+        a.join("lockstep-1to1-steps").expect("join a");
+        b.join("lockstep-1to1-steps").expect("join b");
+        drive_pair_until_ready(&mut a, &mut b, Duration::from_secs(10));
+
+        // Before any tick is admitted: ZERO real unit or physics steps!
+        assert_eq!(a.sim_step_counters(), ArenaSimStepCounters::default());
+        assert_eq!(b.sim_step_counters(), ArenaSimStepCounters::default());
+
+        let fixed_dt = Duration::from_secs_f64(1.0 / 30.0);
+        // Pump peer A alone before peer B sends tick 1 (holding a non-zero move input on A).
+        a.submit(Command::Input(MoveInput {
+            forward: 1,
+            strafe: 0,
+            turn: 0,
+            world_relative: true,
+        }))
+        .expect("submit input on a");
+        let snap_a0 = a.snapshot().unwrap().clone();
+        // Wait briefly without advancing B's input beyond lead-in; verify polling A executes 0 steps.
+        for _ in 0..4 {
+            a.poll().expect("poll a while idle");
+        }
+        assert_eq!(a.sim_step_counters().unit_steps, 0);
+        assert_eq!(a.sim_step_counters().physics_steps, 0);
+        assert_eq!(a.snapshot().unwrap(), &snap_a0);
+
+        // Now step both peers through tick 25 while observing A's pause at tick 3 (waiting for delayed tick 4).
+        let end_tick = 25u64;
+        let mut observed_zero_step_pause = false;
+        let mut pause_snapshot: Option<ArenaSnapshot> = None;
+        let mut steps_during_pause_checks = 0u32;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+
+        while std::time::Instant::now() < deadline
+            && (a.progress().unwrap().calculated < end_tick
+                || b.progress().unwrap().calculated < end_tick)
+        {
+            a.poll().expect("poll a");
+            b.poll().expect("poll b");
+
+            if a.progress().unwrap().calculated < end_tick {
+                let step = if a.is_lockstep_paused() {
+                    fixed_dt * 3
+                } else {
+                    fixed_dt
+                };
+                a.advance(step).expect("advance a");
+            }
+            if b.progress().unwrap().calculated < end_tick {
+                b.advance(fixed_dt).expect("advance b");
+            }
+
+            let calc_a = a.progress().unwrap().calculated;
+            let cnt_a = a.sim_step_counters();
+            assert_eq!(
+                cnt_a.unit_steps, calc_a,
+                "peer A real unit_steps must equal admitted ticks 1:1"
+            );
+            assert_eq!(
+                cnt_a.physics_steps, calc_a,
+                "peer A real physics_steps must equal admitted ticks 1:1"
+            );
+
+            let calc_b = b.progress().unwrap().calculated;
+            let cnt_b = b.sim_step_counters();
+            assert_eq!(
+                cnt_b.unit_steps, calc_b,
+                "peer B real unit_steps must equal admitted ticks 1:1"
+            );
+            assert_eq!(
+                cnt_b.physics_steps, calc_b,
+                "peer B real physics_steps must equal admitted ticks 1:1"
+            );
+
+            if a.is_lockstep_paused() && calc_a == 3 {
+                observed_zero_step_pause = true;
+                steps_during_pause_checks += 1;
+                let cur_snap = a.snapshot().unwrap().clone();
+                if let Some(prev) = &pause_snapshot {
+                    assert_eq!(
+                        prev, &cur_snap,
+                        "world state must remain frozen bit-for-bit while paused at tick 3"
+                    );
+                } else {
+                    pause_snapshot = Some(cur_snap);
+                }
+                assert_eq!(cnt_a.unit_steps, 3);
+                assert_eq!(cnt_a.physics_steps, 3);
+            }
+
+            std::thread::sleep(Duration::from_millis(12));
+        }
+
+        assert!(
+            observed_zero_step_pause && steps_during_pause_checks >= 3,
+            "expected multiple zero-step checks while paused at tick 3 (checks={steps_during_pause_checks})"
+        );
+        assert_eq!(a.sim_step_counters().unit_steps, end_tick);
+        assert_eq!(a.sim_step_counters().physics_steps, end_tick);
+        assert_eq!(b.sim_step_counters().unit_steps, end_tick);
+        assert_eq!(b.sim_step_counters().physics_steps, end_tick);
+
+        let recs_a = a.drain_lockstep_tick_records();
+        let recs_b = b.drain_lockstep_tick_records();
+        assert_eq!(recs_a.len(), end_tick as usize);
+        assert_eq!(recs_b.len(), end_tick as usize);
+        for (idx, (ra, rb)) in recs_a.iter().zip(recs_b.iter()).enumerate() {
+            let t = (idx as u64) + 1;
+            assert_eq!(ra.gameplay_tick, t);
+            assert_eq!(ra.sim_unit_steps, t);
+            assert_eq!(ra.sim_physics_steps, t);
+            assert_eq!(rb.sim_unit_steps, t);
+            assert_eq!(rb.sim_physics_steps, t);
+            assert_eq!(ra.state_hash, rb.state_hash);
+        }
+    }
+
+    /// Proves bounded sliding windows in a live WebRTC Lockstep session:
+    /// - Small `lockstep_history_window = 16`, `lockstep_tick_record_cap = 12`, `lockstep_pause_record_cap = 4`
+    ///   survive an 80-tick run cleanly past multiple window boundaries with bit-exact hashes.
+    /// - Streaming consumer (`drain_lockstep_tick_records`) observes 80/80 ticks with 0 drops;
+    ///   non-draining peer stays capped at 12 records with exact `lockstep_tick_records_dropped == 68`.
+    /// - Old duplicates behind the compacted boundary are safely ignored without re-applying.
+    /// - An unrecoverable `InputRepairUnavailable` for a missing tick fails the session explicitly.
+    #[test]
+    fn green_strict_lockstep_bounded_windows_survive_long_run_and_fail_explicitly_on_unrecoverable_nack()
+    {
+        let addr = spawn_signaling_server("127.0.0.1:0").expect("spawn signaling");
+        let sig_url = format!("ws://{addr}");
+
+        let base_cfg = LightyearSessionConfig {
+            signaling_url: sig_url,
+            sync_mode: SyncMode::Lockstep,
+            tick_rate_hz: 30,
+            expected_peers: 2,
+            input_delay_ticks: 1,
+            prediction_window_ticks: 0,
+            room_seed_override: Some(88888),
+            p2p_start_delay_ticks: 10,
+            handshake_timeout: Duration::from_secs(10),
+            lockstep_history_window: 16,
+            lockstep_tick_record_cap: 12,
+            lockstep_pause_record_cap: 4,
+            ..Default::default()
+        };
+
+        let mut cfg_a = base_cfg.clone();
+        cfg_a.player_id_override = Some(1001);
+        let mut cfg_b = base_cfg;
+        cfg_b.player_id_override = Some(1002);
+
+        let mut a = LightyearAvianSession::new(cfg_a);
+        let mut b = LightyearAvianSession::new(cfg_b);
+
+        a.join("lockstep-bounded-win").expect("join a");
+        b.join("lockstep-bounded-win").expect("join b");
+        drive_pair_until_ready(&mut a, &mut b, Duration::from_secs(10));
+
+        let fixed_dt = Duration::from_secs_f64(1.0 / 30.0);
+        let end_tick = 80u64;
+        let mut streamed_a: Vec<LockstepTickRecord> = Vec::new();
+        let mut order_sent_early = false;
+        let mut order_sent_post_boundary = false;
+        let mut events_a = Vec::new();
+        let mut events_b = Vec::new();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
+        while std::time::Instant::now() < deadline
+            && (a.progress().unwrap().calculated < end_tick
+                || b.progress().unwrap().calculated < end_tick)
+        {
+            a.poll().expect("poll a");
+            b.poll().expect("poll b");
+
+            if !order_sent_early && b.progress().unwrap().calculated >= 2 {
+                order_sent_early = true;
+                b.submit(Command::MoveOrder {
+                    id: 401,
+                    target: [5.0, -5.0],
+                })
+                .expect("submit early order 401");
+            }
+            if !order_sent_post_boundary && b.progress().unwrap().calculated >= 40 {
+                order_sent_post_boundary = true;
+                b.submit(Command::MoveOrder {
+                    id: 402,
+                    target: [-5.0, 5.0],
+                })
+                .expect("submit post-boundary order 402");
+            }
+
+            if a.progress().unwrap().calculated < end_tick {
+                a.advance(fixed_dt).expect("advance a");
+            }
+            if b.progress().unwrap().calculated < end_tick {
+                b.advance(fixed_dt).expect("advance b");
+            }
+
+            // Peer A streams tick records continuously -> 0 drops, every tick preserved.
+            streamed_a.extend(a.drain_lockstep_tick_records());
+            // Peer B intentionally does NOT drain -> bounded live ring at cap=12, observable drops.
+
+            assert!(a.lockstep_tick_records().len() <= 12);
+            assert!(b.lockstep_tick_records().len() <= 12);
+            assert!(a.lockstep_pauses().len() <= 5); // <= cap (4) + optional 1 active
+            assert!(b.lockstep_pauses().len() <= 5);
+
+            if let Some(ledger_a) = a.lockstep_ledger() {
+                // At most window (16) + lead-in/in-flight (<= 4) ticks retained at any instant.
+                assert!(
+                    ledger_a.local_len() <= 20 && ledger_a.remote_len(1002) <= 20,
+                    "ledger A grew past bounded window: local={} remote={}",
+                    ledger_a.local_len(),
+                    ledger_a.remote_len(1002)
+                );
+            }
+
+            events_a.extend(a.drain_events());
+            events_b.extend(b.drain_events());
+            std::thread::sleep(Duration::from_millis(8));
+        }
+
+        assert_eq!(a.progress().unwrap().calculated, end_tick);
+        assert_eq!(b.progress().unwrap().calculated, end_tick);
+        assert_eq!(a.progress().unwrap().confirmed, Some(end_tick));
+        assert_eq!(b.progress().unwrap().confirmed, Some(end_tick));
+
+        // Streaming consumer captured ALL 80 ticks with 0 drops; non-draining peer evicted exactly 68.
+        assert_eq!(streamed_a.len(), end_tick as usize);
+        assert_eq!(a.lockstep_tick_records_dropped(), 0);
+        assert_eq!(b.lockstep_tick_records().len(), 12);
+        assert_eq!(b.lockstep_tick_records_dropped(), end_tick - 12);
+
+        // Last 12 ticks of non-draining B match streamed A bit-for-bit after crossing multiple window boundaries.
+        let tail_b = b.lockstep_tick_records();
+        for (idx, rb) in tail_b.iter().enumerate() {
+            let expected_tick = (end_tick - 12) + (idx as u64) + 1;
+            let ra = &streamed_a[(expected_tick - 1) as usize];
+            assert_eq!(rb.gameplay_tick, expected_tick);
+            assert_eq!(ra.state_hash, rb.state_hash, "hash mismatch at tick {expected_tick}");
+        }
+
+        // Compaction ran across multiple boundaries and both orders fired once on identical ticks.
+        let stats_a = a.ledger_stats();
+        assert!(
+            stats_a.local_ticks_compacted >= 60 && stats_a.remote_ticks_compacted >= 60,
+            "expected sliding-window compaction, got {stats_a:?}"
+        );
+        assert_eq!(events_a, events_b);
+        assert_eq!(events_a.len(), 2);
+
+        // Inject a stale duplicate of already-compacted tick 5 (carrying order 401 again) directly into
+        // peer A's wire inbox: must be ignored safely without re-application or memory growth.
+        let mut stale_order_input = TickInput::empty();
+        stale_order_input
+            .orders
+            .push(TickOrder::move_primary(401, [5.0, -5.0]));
+        a.app
+            .as_mut()
+            .unwrap()
+            .world_mut()
+            .resource_mut::<LockstepWireInbox>()
+            .incoming
+            .push((
+                1002,
+                Sr2LockstepWireMsg::InputBatch {
+                    from_player: 1002,
+                    entries: vec![(5, stale_order_input)],
+                },
+            ));
+        a.poll().expect("stale duplicate must not fail session");
+        assert!(a.drain_events().is_empty(), "stale duplicate must never re-emit events");
+        assert!(a.ledger_stats().stale_inputs_ignored >= 1);
+
+        // Inject an explicit InputRepairUnavailable for missing future tick end_tick+5 -> session MUST fail
+        // explicitly instead of hanging silently or substituting empty input!
+        a.app
+            .as_mut()
+            .unwrap()
+            .world_mut()
+            .resource_mut::<LockstepWireInbox>()
+            .incoming
+            .push((
+                1002,
+                Sr2LockstepWireMsg::InputRepairUnavailable {
+                    from_player: 1002,
+                    unavailable_ticks: vec![end_tick + 5],
+                    earliest_available_tick: end_tick + 10,
+                },
+            ));
+        let err = a
+            .poll()
+            .expect_err("unrecoverable gap must transition Lockstep session to Failed");
+        assert_eq!(a.state(), SessionState::Failed);
+        assert!(
+            format!("{err:?}").contains("unrecoverable lockstep input gap"),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(a.ledger_stats().unrecoverable_repairs_reported, 1);
     }
 }

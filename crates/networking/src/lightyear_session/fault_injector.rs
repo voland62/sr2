@@ -14,6 +14,9 @@ use sr2_protocol::PlayerId;
 
 use super::ledger::Sr2LockstepWireMsg;
 
+/// Default bounded capacity for per-packet delivery diagnostic records in test builds.
+pub const DEFAULT_DELIVERY_LOG_CAP: usize = 1024;
+
 /// Declarative fault rule applied to inbound `ch0` input traffic in tests.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -99,11 +102,17 @@ pub struct TransportFaultInjector {
     dup_rule_fired: BTreeMap<usize, bool>,
     delayed_queue: VecDeque<DelayedPacket>,
     reorder_held: Vec<ReorderHeldPacket>,
-    delivery_log: Vec<FaultDeliveryEvent>,
+    delivery_log: VecDeque<FaultDeliveryEvent>,
+    delivery_log_cap: usize,
+    delivery_log_dropped: u64,
 }
 
 impl TransportFaultInjector {
     pub fn new(config: TransportFaultConfig, origin: Instant) -> Self {
+        Self::with_log_cap(config, origin, DEFAULT_DELIVERY_LOG_CAP)
+    }
+
+    pub fn with_log_cap(config: TransportFaultConfig, origin: Instant, log_cap: usize) -> Self {
         Self {
             config,
             origin,
@@ -113,12 +122,22 @@ impl TransportFaultInjector {
             dup_rule_fired: BTreeMap::new(),
             delayed_queue: VecDeque::new(),
             reorder_held: Vec::new(),
-            delivery_log: Vec::new(),
+            delivery_log: VecDeque::new(),
+            delivery_log_cap: log_cap.max(1),
+            delivery_log_dropped: 0,
         }
     }
 
-    pub fn delivery_log(&self) -> &[FaultDeliveryEvent] {
+    pub fn delivery_log(&self) -> &VecDeque<FaultDeliveryEvent> {
         &self.delivery_log
+    }
+
+    pub fn drain_delivery_log(&mut self) -> Vec<FaultDeliveryEvent> {
+        self.delivery_log.drain(..).collect()
+    }
+
+    pub fn delivery_log_dropped(&self) -> u64 {
+        self.delivery_log_dropped
     }
 
     fn wall_ms(&self, now: Instant) -> u64 {
@@ -134,7 +153,11 @@ impl TransportFaultInjector {
         ticks: Vec<u64>,
         detail: String,
     ) {
-        self.delivery_log.push(FaultDeliveryEvent {
+        if self.delivery_log.len() >= self.delivery_log_cap {
+            self.delivery_log.pop_front();
+            self.delivery_log_dropped += 1;
+        }
+        self.delivery_log.push_back(FaultDeliveryEvent {
             wall_ms: self.wall_ms(now),
             from_player,
             action: action.to_string(),

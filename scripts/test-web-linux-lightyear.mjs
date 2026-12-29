@@ -1104,6 +1104,21 @@ async function runWebLinuxLockstep({ webServer, signalingUrl, opts, runDir }) {
     if (webLockstepTicks.length !== endTick || linuxLockstepTicks.length !== endTick) {
       failures.push(`expected ${endTick} contiguous ticks on both peers, got web=${webLockstepTicks.length} linux=${linuxLockstepTicks.length}`);
     }
+    if ((webReport.lockstep_tick_records_dropped ?? 0) !== 0 || (linuxReport.lockstep_tick_records_dropped ?? 0) !== 0) {
+      failures.push(
+        `unexpected dropped tick records: web=${webReport.lockstep_tick_records_dropped} linux=${linuxReport.lockstep_tick_records_dropped}`
+      );
+    }
+    if (
+      webReport.sim_unit_steps !== endTick ||
+      webReport.sim_physics_steps !== endTick ||
+      linuxReport.sim_unit_steps !== endTick ||
+      linuxReport.sim_physics_steps !== endTick
+    ) {
+      failures.push(
+        `1:1 sim step counter mismatch: web=(unit=${webReport.sim_unit_steps},phys=${webReport.sim_physics_steps}) linux=(unit=${linuxReport.sim_unit_steps},phys=${linuxReport.sim_physics_steps}) expected=${endTick}`
+      );
+    }
 
     let hashMatches = 0;
     let maxPosDiffM = 0;
@@ -1121,6 +1136,17 @@ async function runWebLinuxLockstep({ webServer, signalingUrl, opts, runDir }) {
       }
       if (wt.confirmed_tick !== expectedTick || lt.confirmed_tick !== expectedTick) {
         failures.push(`unconfirmed lockstep tick ${expectedTick}: web=${wt.confirmed_tick} linux=${lt.confirmed_tick}`);
+        break;
+      }
+      if (
+        wt.sim_unit_steps !== expectedTick ||
+        wt.sim_physics_steps !== expectedTick ||
+        lt.sim_unit_steps !== expectedTick ||
+        lt.sim_physics_steps !== expectedTick
+      ) {
+        failures.push(
+          `per-tick 1:1 sim step mismatch at tick ${expectedTick}: web=(${wt.sim_unit_steps},${wt.sim_physics_steps}) linux=(${lt.sim_unit_steps},${lt.sim_physics_steps})`
+        );
         break;
       }
       const lMap = new Map(lt.snapshot.players.map((p) => [String(p.id), p]));

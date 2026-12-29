@@ -4,7 +4,12 @@ use serde::{Deserialize, Serialize};
 use sr2_protocol::session::{SessionError, SyncMode};
 use sr2_protocol::{DEFAULT_SIGNALING_URL, PlayerId, fnv1a_64};
 
+#[cfg(any(test, feature = "test-hooks"))]
 use super::fault_injector::TransportFaultConfig;
+use super::ledger::{
+    DEFAULT_LEDGER_HISTORY_WINDOW, DEFAULT_PAUSE_RECORD_CAP, DEFAULT_TICK_RECORD_RING_CAP,
+    LOCKSTEP_INPUT_REDUNDANCY,
+};
 
 /// Wire protocol version for SR2's `ch1` pre-game control handshake.
 pub const SR2_LIGHTYEAR_PROTOCOL_VERSION: u32 = 1;
@@ -61,7 +66,16 @@ pub struct LightyearSessionConfig {
     pub p2p_start_delay_ticks: u16,
     /// Timeout waiting for all peers to finish `ch1` handshake + `P2PStarted`.
     pub handshake_timeout: Duration,
-    /// Opt-in, test-only `ch0` delivery fault injector (always `None` in normal gameplay).
+    /// Bounded sliding history window (in confirmed & executed ticks) retained per player
+    /// inside `ContiguousInputLedger` for late NACK recovery.
+    pub lockstep_history_window: usize,
+    /// Bounded live ring capacity for `LockstepTickRecord` entries before oldest records
+    /// are evicted (consumers drain continuously so 0 ticks are lost).
+    pub lockstep_tick_record_cap: usize,
+    /// Bounded live ring capacity for `LockstepPauseRecord` entries.
+    pub lockstep_pause_record_cap: usize,
+    /// Opt-in, test-only `ch0` delivery fault injector (compiled only under `test` or `test-hooks`).
+    #[cfg(any(test, feature = "test-hooks"))]
     pub test_fault_injector: Option<TransportFaultConfig>,
 }
 
@@ -79,6 +93,10 @@ impl Default for LightyearSessionConfig {
             protocol_version_override: None,
             p2p_start_delay_ticks: 12,
             handshake_timeout: Duration::from_secs(12),
+            lockstep_history_window: DEFAULT_LEDGER_HISTORY_WINDOW,
+            lockstep_tick_record_cap: DEFAULT_TICK_RECORD_RING_CAP,
+            lockstep_pause_record_cap: DEFAULT_PAUSE_RECORD_CAP,
+            #[cfg(any(test, feature = "test-hooks"))]
             test_fault_injector: None,
         }
     }
@@ -119,6 +137,22 @@ impl LightyearSessionConfig {
         if self.player_id_override == Some(0) {
             return Err(SessionError::Rejected(
                 "player_id_override must be non-zero".to_string(),
+            ));
+        }
+        if self.lockstep_history_window < LOCKSTEP_INPUT_REDUNDANCY {
+            return Err(SessionError::Rejected(format!(
+                "lockstep_history_window must be >= {} (LOCKSTEP_INPUT_REDUNDANCY), got {}",
+                LOCKSTEP_INPUT_REDUNDANCY, self.lockstep_history_window
+            )));
+        }
+        if self.lockstep_tick_record_cap == 0 {
+            return Err(SessionError::Rejected(
+                "lockstep_tick_record_cap must be >= 1".to_string(),
+            ));
+        }
+        if self.lockstep_pause_record_cap == 0 {
+            return Err(SessionError::Rejected(
+                "lockstep_pause_record_cap must be >= 1".to_string(),
             ));
         }
         Ok(())

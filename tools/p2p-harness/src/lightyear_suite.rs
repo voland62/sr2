@@ -14,8 +14,8 @@
 //!   against a live 2-process Lightyear + Avian peer pair.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcessCommand, ExitCode, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
@@ -124,6 +124,10 @@ pub struct LightyearPeerReport {
     pub p2p_start_tick: Option<u32>,
     #[serde(default)]
     pub substep_count: u32,
+    #[serde(default)]
+    pub sim_unit_steps: u64,
+    #[serde(default)]
+    pub sim_physics_steps: u64,
     pub calculated_tick: Option<u64>,
     pub confirmed_tick: Option<u64>,
     pub unit_contact_ticks: u64,
@@ -137,13 +141,19 @@ pub struct LightyearPeerReport {
     pub remote_displacement_m: f32,
     pub order_applied_events: usize,
     #[serde(default)]
-    pub lockstep_pause_count: usize,
+    pub lockstep_pause_count: u64,
     #[serde(default)]
     pub lockstep_total_pause_ms: u64,
     #[serde(default)]
     pub lockstep_polls_while_paused: u64,
     #[serde(default)]
     pub lockstep_tick_count: usize,
+    #[serde(default)]
+    pub lockstep_tick_records_dropped: u64,
+    #[serde(default)]
+    pub lockstep_pauses_dropped: u64,
+    #[serde(default)]
+    pub delivery_log_dropped: u64,
     #[serde(default)]
     pub ledger_stats: LedgerStats,
     pub final_state_hash: Option<String>,
@@ -718,6 +728,15 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
     let mut order_applied_events = 0usize;
     let mut tick_samples: Vec<LightyearTickSample> = Vec::new();
     let mut submitted_commands: Vec<SubmittedCommandRecord> = Vec::new();
+    let mut streamed_pauses: Vec<LockstepPauseRecord> = Vec::new();
+    let mut streamed_delivery: Vec<FaultDeliveryEvent> = Vec::new();
+    let mut streamed_tick_count = 0usize;
+    let mut ticks_writer: Option<BufWriter<File>> = ticks_jsonl.as_ref().and_then(|path| {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        File::create(path).ok().map(BufWriter::new)
+    });
     let mut last_recorded_tick: Option<u64> = None;
     let is_lockstep_script = matches!(
         script.as_str(),
@@ -1047,9 +1066,61 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
                     players,
                 });
             }
+
+            // Stream bounded session diagnostic rings continuously so live session memory stays O(1)
+            // while the harness captures every single tick, pause, and delivery event with 0 drops.
+            let drained_ticks = session.drain_lockstep_tick_records();
+            if !drained_ticks.is_empty() {
+                streamed_tick_count += drained_ticks.len();
+                if let Some(writer) = ticks_writer.as_mut() {
+                    for rec in &drained_ticks {
+                        if let Ok(line) = serde_json::to_string(rec) {
+                            let _ = writeln!(writer, "{line}");
+                        }
+                    }
+                }
+            }
+            if pauses_json.is_some() {
+                streamed_pauses.extend(session.drain_lockstep_pauses());
+            } else {
+                let _ = session.drain_lockstep_pauses();
+            }
+            if delivery_json.is_some() {
+                streamed_delivery.extend(session.drain_delivery_log());
+            } else {
+                let _ = session.drain_delivery_log();
+            }
         }
 
         thread::sleep(POLL_SLEEP);
+    }
+
+    // Drain any final tail records before shutting down.
+    let tail_ticks = session.drain_lockstep_tick_records();
+    if !tail_ticks.is_empty() {
+        streamed_tick_count += tail_ticks.len();
+        if let Some(writer) = ticks_writer.as_mut() {
+            for rec in &tail_ticks {
+                if let Ok(line) = serde_json::to_string(rec) {
+                    let _ = writeln!(writer, "{line}");
+                }
+            }
+        }
+    }
+    if let Some(mut writer) = ticks_writer {
+        let _ = writer.flush();
+    }
+    if pauses_json.is_some() {
+        streamed_pauses.extend(session.drain_lockstep_pauses());
+        // Include any still-active pause if the run ended mid-pause.
+        for active in session.lockstep_pauses() {
+            if active.end_wall_ms.is_none() {
+                streamed_pauses.push(active);
+            }
+        }
+    }
+    if delivery_json.is_some() {
+        streamed_delivery.extend(session.drain_delivery_log());
     }
 
     // If the session rejected or failed, keep the Matchbox background thread alive briefly
@@ -1099,6 +1170,8 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
         p2p_started: diag.p2p_started,
         p2p_start_tick: diag.p2p_start_tick,
         substep_count: diag.substep_count,
+        sim_unit_steps: diag.sim_unit_steps,
+        sim_physics_steps: diag.sim_physics_steps,
         calculated_tick: prog.map(|p| p.calculated),
         confirmed_tick: prog.and_then(|p| p.confirmed),
         unit_contact_ticks: diag.collision_stats.unit_contact_ticks,
@@ -1114,7 +1187,10 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
         lockstep_pause_count: diag.lockstep_pause_count,
         lockstep_total_pause_ms: diag.lockstep_total_pause_ms,
         lockstep_polls_while_paused: diag.lockstep_polls_while_paused,
-        lockstep_tick_count: session.lockstep_tick_records().len(),
+        lockstep_tick_count: streamed_tick_count,
+        lockstep_tick_records_dropped: diag.lockstep_tick_records_dropped,
+        lockstep_pauses_dropped: diag.lockstep_pauses_dropped,
+        delivery_log_dropped: session.delivery_log_dropped(),
         ledger_stats: diag.ledger_stats,
         final_state_hash: diag.state_hash,
         error: err_text.or(diag.last_error),
@@ -1135,24 +1211,11 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
             serde_json::to_string_pretty(&tick_samples).unwrap_or_else(|_| "[]".to_string());
         let _ = fs::write(&path, &samples_text);
     }
-    if let Some(path) = ticks_jsonl {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let mut lines = String::new();
-        for rec in session.lockstep_tick_records() {
-            if let Ok(line) = serde_json::to_string(rec) {
-                lines.push_str(&line);
-                lines.push('\n');
-            }
-        }
-        let _ = fs::write(&path, lines);
-    }
     if let Some(path) = pauses_json {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let text = serde_json::to_string_pretty(&session.lockstep_pauses())
+        let text = serde_json::to_string_pretty(&streamed_pauses)
             .unwrap_or_else(|_| "[]".to_string());
         let _ = fs::write(&path, text);
     }
@@ -1160,7 +1223,7 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let text = serde_json::to_string_pretty(session.delivery_log())
+        let text = serde_json::to_string_pretty(&streamed_delivery)
             .unwrap_or_else(|_| "[]".to_string());
         let _ = fs::write(&path, text);
     }
@@ -2111,8 +2174,24 @@ fn run_state_05_lockstep(
             failures.push("missing real WebRTC ch0/ch1 traffic".to_string());
         }
 
-        // Strict contiguous tick coverage 1..=end_tick and bit-for-bit SHA-256 parity.
+        // Strict contiguous tick coverage 1..=end_tick, 1:1 real sim step counters, and bit-for-bit SHA-256 parity.
         let expected_len = end_tick as usize;
+        if a.lockstep_tick_records_dropped != 0 || b.lockstep_tick_records_dropped != 0 {
+            failures.push(format!(
+                "unexpected dropped tick records: a={} b={}",
+                a.lockstep_tick_records_dropped, b.lockstep_tick_records_dropped
+            ));
+        }
+        if a.sim_unit_steps != end_tick
+            || a.sim_physics_steps != end_tick
+            || b.sim_unit_steps != end_tick
+            || b.sim_physics_steps != end_tick
+        {
+            failures.push(format!(
+                "1:1 sim step counter mismatch: a=({},{}) b=({},{}) expected={end_tick}",
+                a.sim_unit_steps, a.sim_physics_steps, b.sim_unit_steps, b.sim_physics_steps
+            ));
+        }
         if ticks_a.len() != expected_len || ticks_b.len() != expected_len {
             failures.push(format!(
                 "expected exactly {expected_len} contiguous ticks on both peers, got a={} b={}",
@@ -2144,6 +2223,17 @@ fn run_state_05_lockstep(
                 failures.push(format!(
                     "Lockstep tick {expected_tick} was not confirmed on execution: a={:?} b={:?}",
                     ra.confirmed_tick, rb.confirmed_tick
+                ));
+                break;
+            }
+            if ra.sim_unit_steps != expected_tick
+                || ra.sim_physics_steps != expected_tick
+                || rb.sim_unit_steps != expected_tick
+                || rb.sim_physics_steps != expected_tick
+            {
+                failures.push(format!(
+                    "per-tick 1:1 sim step mismatch at tick {expected_tick}: a=({},{}) b=({},{})",
+                    ra.sim_unit_steps, ra.sim_physics_steps, rb.sim_unit_steps, rb.sim_physics_steps
                 ));
                 break;
             }
@@ -2494,6 +2584,22 @@ fn run_lockstep_loss_reorder(
         }
 
         let expected_len = end_tick as usize;
+        if a.lockstep_tick_records_dropped != 0 || b.lockstep_tick_records_dropped != 0 {
+            failures.push(format!(
+                "unexpected dropped tick records: a={} b={}",
+                a.lockstep_tick_records_dropped, b.lockstep_tick_records_dropped
+            ));
+        }
+        if a.sim_unit_steps != end_tick
+            || a.sim_physics_steps != end_tick
+            || b.sim_unit_steps != end_tick
+            || b.sim_physics_steps != end_tick
+        {
+            failures.push(format!(
+                "1:1 sim step counter mismatch: a=({},{}) b=({},{}) expected={end_tick}",
+                a.sim_unit_steps, a.sim_physics_steps, b.sim_unit_steps, b.sim_physics_steps
+            ));
+        }
         if ticks_a.len() != expected_len || ticks_b.len() != expected_len {
             failures.push(format!(
                 "expected {expected_len} contiguous ticks on both peers, got a={} b={}",

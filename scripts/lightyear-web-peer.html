@@ -52,6 +52,8 @@
       let errorText = null;
       const initialPositions = new Map();
       const tickSamples = [];
+      const streamedLockstepTicks = [];
+      const streamedLockstepPauses = [];
       const frameObservations = [];
       const visibilityEvents = [];
       const appliedEventLog = [];
@@ -165,9 +167,13 @@
           ch1_tx_bytes: obs ? obs.ch1_tx_bytes : 0,
           ch1_rx_bytes: obs ? obs.ch1_rx_bytes : 0,
           substep_count: obs ? obs.substep_count : 0,
+          sim_unit_steps: obs ? obs.sim_unit_steps : 0,
+          sim_physics_steps: obs ? obs.sim_physics_steps : 0,
           lockstep_pause_count: obs ? obs.lockstep_pause_count : 0,
           lockstep_total_pause_ms: obs ? obs.lockstep_total_pause_ms : 0,
           lockstep_polls_while_paused: obs ? obs.lockstep_polls_while_paused : 0,
+          lockstep_tick_records_dropped: obs ? obs.lockstep_tick_records_dropped : 0,
+          lockstep_pauses_dropped: obs ? obs.lockstep_pauses_dropped : 0,
           ledger_stats: obs ? obs.ledger_stats : null,
           local_displacement_m: localDisp,
           remote_displacement_m: remoteDisp,
@@ -183,12 +189,10 @@
           error: errorText || (obs ? obs.last_error : null),
         };
 
-        let lockstepTickRecords = [];
-        let lockstepPauses = [];
         if (session && cfg.sync_mode === "lockstep") {
           try {
-            lockstepTickRecords = JSON.parse(session.lockstep_tick_records_json());
-            lockstepPauses = JSON.parse(session.lockstep_pauses_json());
+            streamedLockstepTicks.push(...JSON.parse(session.drain_lockstep_tick_records_json()));
+            streamedLockstepPauses.push(...JSON.parse(session.drain_lockstep_pauses_json()));
           } catch (_err) {}
         }
 
@@ -198,8 +202,8 @@
           tick_samples: tickSamples,
           frame_observations: frameObservations,
           visibility_events: visibilityEvents,
-          lockstep_tick_records: lockstepTickRecords,
-          lockstep_pauses: lockstepPauses,
+          lockstep_tick_records: streamedLockstepTicks,
+          lockstep_pauses: streamedLockstepPauses,
         });
       }
 
@@ -356,6 +360,17 @@
               appliedEventLog.push(ev);
               if (ev.kind === "OrderApplied") {
                 orderAppliedEvents += 1;
+              }
+            }
+
+            if (cfg.sync_mode === "lockstep") {
+              const freshTicks = JSON.parse(session.drain_lockstep_tick_records_json());
+              if (freshTicks.length > 0) {
+                streamedLockstepTicks.push(...freshTicks);
+              }
+              const freshPauses = JSON.parse(session.drain_lockstep_pauses_json());
+              if (freshPauses.length > 0) {
+                streamedLockstepPauses.push(...freshPauses);
               }
             }
 

@@ -84,11 +84,15 @@ struct ObservedSessionState {
     ch1_tx_bytes: u64,
     ch1_rx_bytes: u64,
     substep_count: u32,
+    sim_unit_steps: u64,
+    sim_physics_steps: u64,
     lockstep_paused: bool,
     lockstep_waiting_for_tick: Option<u64>,
-    lockstep_pause_count: usize,
+    lockstep_pause_count: u64,
     lockstep_total_pause_ms: u64,
     lockstep_polls_while_paused: u64,
+    lockstep_tick_records_dropped: u64,
+    lockstep_pauses_dropped: u64,
     ledger_stats: LedgerStats,
     state_hash: Option<String>,
     players: Vec<ObservedPlayer>,
@@ -290,11 +294,15 @@ impl WebLightyearSession {
             ch1_tx_bytes: diag.traffic.ch1_tx_bytes,
             ch1_rx_bytes: diag.traffic.ch1_rx_bytes,
             substep_count: diag.substep_count,
+            sim_unit_steps: diag.sim_unit_steps,
+            sim_physics_steps: diag.sim_physics_steps,
             lockstep_paused: diag.lockstep_paused,
             lockstep_waiting_for_tick: diag.lockstep_waiting_for_tick,
             lockstep_pause_count: diag.lockstep_pause_count,
             lockstep_total_pause_ms: diag.lockstep_total_pause_ms,
             lockstep_polls_while_paused: diag.lockstep_polls_while_paused,
+            lockstep_tick_records_dropped: diag.lockstep_tick_records_dropped,
+            lockstep_pauses_dropped: diag.lockstep_pauses_dropped,
             ledger_stats: diag.ledger_stats,
             state_hash: diag.state_hash,
             players,
@@ -307,8 +315,18 @@ impl WebLightyearSession {
             .unwrap_or_else(|_| "[]".to_string())
     }
 
+    pub fn drain_lockstep_tick_records_json(&mut self) -> String {
+        serde_json::to_string(&self.session.drain_lockstep_tick_records())
+            .unwrap_or_else(|_| "[]".to_string())
+    }
+
     pub fn lockstep_pauses_json(&self) -> String {
         serde_json::to_string(&self.session.lockstep_pauses()).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    pub fn drain_lockstep_pauses_json(&mut self) -> String {
+        serde_json::to_string(&self.session.drain_lockstep_pauses())
+            .unwrap_or_else(|_| "[]".to_string())
     }
 
     pub fn leave(&mut self) {
