@@ -382,12 +382,18 @@ impl Plugin for ArenaAvianPlugin {
             // requires Transform/GlobalTransform to attach colliders to their RigidBody.
             app.try_register_required_components::<ColliderMarker, bevy_transform::components::Transform>()
                 .ok();
-            // Disable solver warm-starting so Avian physics stepping is strictly Markovian
-            // with respect to canonical (Position, Rotation, LinearVelocity, AngularVelocity)
-            // and never retains hidden Entity-keyed contact impulses across checkpoint restores
-            // or late-join catch-up replays (Task 1.6.3).
+            // Disable solver warm-starting and narrow-phase contact matching/recycling so Avian
+            // physics stepping is strictly Markovian with respect to canonical
+            // `(Position, Rotation, LinearVelocity, AngularVelocity)` and never retains hidden
+            // cross-tick contact impulses or recycled manifolds across checkpoint restores,
+            // late-join catch-up replays, or rollbacks (Task 1.6.3 / 1.6.4).
             app.insert_resource(avian3d::dynamics::solver::SolverConfig {
                 warm_start_coefficient: 0.0,
+                ..Default::default()
+            });
+            app.insert_resource(avian3d::collision::narrow_phase::NarrowPhaseConfig {
+                match_contacts: false,
+                recycle_distance: 0.0,
                 ..Default::default()
             });
         }

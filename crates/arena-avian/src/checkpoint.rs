@@ -557,4 +557,100 @@ mod tests {
         cp_epoch3.verify_integrity().expect("epoch 3 checkpoint integrity");
         assert_eq!(cp_epoch3.roster(), vec![1002, 1003]);
     }
+
+    #[test]
+    fn checkpoint_restore_is_bit_exact_during_active_wall_and_unit_contacts() {
+        let seed = 0x5741_4C4C;
+        let hz = 30;
+        let mut live = build_standalone_app(hz, seed);
+
+        // Place cube 1002 right beside the +X perimeter wall (x=24.0, cube half=0.6 => contact at x=23.4)
+        // and cube 1001 right behind it so both press into each other and bounce off the +X wall.
+        let poses = [
+            SpawnPose {
+                id: 1001,
+                slot: 0,
+                color_index: 0,
+                position: [21.6, crate::PLAYER_CUBE_HALF_EXTENT, 0.0],
+                yaw: 0.0,
+            },
+            SpawnPose {
+                id: 1002,
+                slot: 1,
+                color_index: 1,
+                position: [23.0, crate::PLAYER_CUBE_HALF_EXTENT, 0.0],
+                yaw: 0.0,
+            },
+        ];
+        {
+            let mut commands = live.world_mut().commands();
+            spawn_arena_static_geometry(&mut commands, crate::ARENA_HALF_EXTENT);
+            for p in &poses {
+                commands.spawn(player_unit_bundle(p));
+            }
+        }
+        live.world_mut().flush();
+
+        let press_right = TickInput {
+            held: MoveInput {
+                forward: 0,
+                strafe: 1,
+                turn: 0,
+                world_relative: true,
+            },
+            orders: Vec::new(),
+        };
+
+        // Prime Bevy TimePlugin frame 0 (dt=0, does not step FixedUpdate) so ArenaStepTick == t,
+        // then drive both cubes hard into the +X wall and into each other.
+        live.update();
+        let mut snapshots_by_tick: Vec<(u64, ArenaWorldCheckpoint)> = Vec::new();
+        for t in 1..=25u64 {
+            set_inputs(
+                &mut live,
+                &[(1001, press_right.clone()), (1002, press_right.clone())],
+            );
+            live.update();
+            let cp = capture_world_checkpoint(live.world_mut(), t);
+            snapshots_by_tick.push((t, cp));
+        }
+
+        let live_stats = live.world().resource::<ArenaCollisionStats>().clone();
+        assert!(
+            live_stats.unit_contact_ticks > 0,
+            "test must actually exercise active unit-vs-unit + wall contact"
+        );
+
+        // For every tick during active contact/bounce (ticks 5..=20), restoring the checkpoint
+        // into a completely fresh App and stepping 5 ticks MUST match the live continuous world
+        // bit-for-bit on BOTH state_hash and extended_state_hash!
+        for base_idx in 4..20usize {
+            let (base_tick, ref base_cp) = snapshots_by_tick[base_idx];
+            let mut fresh = build_standalone_app(hz, seed);
+            restore_world_from_checkpoint(fresh.world_mut(), base_cp);
+            // Prime TimePlugin frame 0 (dt=0, does not step FixedUpdate).
+            fresh.update();
+
+            for offset in 1..=5usize {
+                let (expected_tick, ref expected_cp) = snapshots_by_tick[base_idx + offset];
+                set_inputs(
+                    &mut fresh,
+                    &[(1001, press_right.clone()), (1002, press_right.clone())],
+                );
+                fresh.update();
+                let replayed_cp = capture_world_checkpoint(fresh.world_mut(), expected_tick);
+                assert_eq!(
+                    replayed_cp.state_hash, expected_cp.state_hash,
+                    "state_hash diverged replaying from base_tick={base_tick} to tick={expected_tick}: replayed={:?} expected={:?}",
+                    replayed_cp.players, expected_cp.players
+                );
+                assert_eq!(
+                    replayed_cp.extended_state_hash, expected_cp.extended_state_hash,
+                    "extended_state_hash diverged replaying from base_tick={base_tick} to tick={expected_tick}: replayed={:?} expected={:?}",
+                    replayed_cp.to_extended_snapshot(),
+                    expected_cp.to_extended_snapshot()
+                );
+            }
+        }
+    }
 }
