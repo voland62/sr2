@@ -98,7 +98,9 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         #[cfg(not(feature = "net-reference"))]
         {
-            return Err("reference provider is not compiled in (enable feature net-reference)".into());
+            return Err(
+                "reference provider is not compiled in (enable feature net-reference)".into(),
+            );
         }
     }
     #[cfg(feature = "net-lightyear")]
@@ -406,7 +408,6 @@ fn run_reference_peer(dir: &Path, i: usize, cfg: &Config) -> Result<()> {
         || session.local_player_id().is_none()
     {
         session.poll_network();
-        let _ = session.step_fixed(0.012, 0.1);
         if init.elapsed().as_secs() > 24 {
             return Err("reference mesh handshake timeout".into());
         }
@@ -414,9 +415,39 @@ fn run_reference_peer(dir: &Path, i: usize, cfg: &Config) -> Result<()> {
     }
 
     let local_id = session.local_player_id().ok_or("missing local_player_id")?;
+    // Exchange only immutable slot identities here. All gameplay still uses WebRTC.
+    fs::write(file("role.tmp"), local_id.to_string())?;
+    fs::rename(file("role.tmp"), file("role"))?;
+    let paths: Vec<_> = (0..cfg.peers)
+        .map(|p| dir.join(format!("peer-{p}-role")))
+        .collect();
+    while !paths.iter().all(|p| p.exists()) {
+        session.poll_network();
+        if init.elapsed().as_secs() > 26 {
+            return Err("reference role exchange timeout".into());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let roles = paths
+        .iter()
+        .map(|p| -> Result<u64> { Ok(fs::read_to_string(p)?.parse()?) })
+        .collect::<Result<Vec<_>>>()?;
+    // Drain startup announcements before applying the shared tick-zero fixture.
+    let settle = Instant::now();
+    while settle.elapsed() < Duration::from_millis(200) {
+        session.poll_network();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    if !session.test_start_layout(cfg.seed, &roles) {
+        return Err("reference transport roster differs from scenario roles".into());
+    }
     let mut roster: Vec<u64> = session.sim().players().keys().copied().collect();
     roster.sort_unstable();
-    let neighbors: Vec<u64> = roster.iter().copied().filter(|&id| id != local_id).collect();
+    let neighbors: Vec<u64> = roster
+        .iter()
+        .copied()
+        .filter(|&id| id != local_id)
+        .collect();
     let roster_str: Vec<String> = roster.iter().map(u64::to_string).collect();
     let neighbors_str: Vec<String> = neighbors.iter().map(u64::to_string).collect();
     let tx_before = session.traffic_stats().map_or(0u64, |t| t.tx_bytes);
@@ -471,6 +502,9 @@ fn run_reference_peer(dir: &Path, i: usize, cfg: &Config) -> Result<()> {
     }
 
     let start = Instant::now();
+    if session.sim().state_hash_hex() != initial["hash"] {
+        return Err("reference fixture changed before start".into());
+    }
     let mut next_action = 0usize;
     let mut frame = 0_u64;
     let mut step_samples: Vec<Value> = Vec::new();
@@ -543,7 +577,8 @@ fn run_reference_peer(dir: &Path, i: usize, cfg: &Config) -> Result<()> {
             made += 1;
 
             for (kind, order_id, submitted_at) in pending_cmds.drain(..) {
-                let local_effect_us = now_done.saturating_duration_since(submitted_at).as_micros() as u64;
+                let local_effect_us =
+                    now_done.saturating_duration_since(submitted_at).as_micros() as u64;
                 cmd_latencies.push(json!({
                     "kind": kind,
                     "apply_tick": executed_rel_ticks,
@@ -601,7 +636,7 @@ fn run_reference_peer(dir: &Path, i: usize, cfg: &Config) -> Result<()> {
     let diag = session.sync_diagnostics();
     let hash_history_bytes = sr2_networking::HASH_HISTORY_CAPACITY * 96;
     let peak = json!({
-        "state_history_exact_bytes": last_snap_bytes,
+        "state_history_est_bytes": last_snap_bytes,
         "lightyear_component_history_est_bytes": 0,
         "input_ledger_bytes": 0,
         "hash_record_history_bytes": hash_history_bytes,

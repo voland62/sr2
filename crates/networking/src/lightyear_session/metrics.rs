@@ -76,14 +76,14 @@ pub struct RollbackCpuSample {
 /// Per-peer memory footprint snapshot of history rings and serialized payload sizes (bytes).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryFootprintStats {
-    /// Exact measured bytes of `ConfirmedWorldHistory` + staged checkpoints.
-    pub state_history_exact_bytes: usize,
+    /// Estimated bytes of `ConfirmedWorldHistory` + staged checkpoints.
+    pub state_history_est_bytes: usize,
     /// Documented estimate of Lightyear's internal `PredictionHistory` component buffers
     /// (`history_window_ticks * entity_count * 256` bytes across Position/Rotation/Vel/Control).
     pub lightyear_component_history_est_bytes: usize,
-    /// Exact measured bytes of `ContiguousInputLedger` + `SessionInputJournal` input maps.
+    /// Estimated bytes of `ContiguousInputLedger` + `SessionInputJournal` input maps.
     pub input_ledger_bytes: usize,
-    /// Exact measured bytes of `LockstepTickRecord`, `RollbackCorrectionRecord`, `GameEffectRecord`,
+    /// Estimated bytes of `LockstepTickRecord`, `RollbackCorrectionRecord`, `GameEffectRecord`,
     /// and `LockstepPauseRecord` history rings.
     pub hash_record_history_bytes: usize,
     /// Total accounted history memory (`state_exact + lightyear_est + input_ledger + hash_records`).
@@ -196,9 +196,6 @@ impl PerfMetricsCollector {
             if p.confirmed_us.is_none() && confirmed_tick >= p.apply_tick {
                 let us = now.saturating_duration_since(p.submitted_at).as_micros() as u64;
                 p.confirmed_us = Some(us);
-                if p.local_effect_us.is_none() {
-                    p.local_effect_us = Some(us);
-                }
                 if self.completed_commands.len() >= DEFAULT_PERF_CMD_LATENCY_CAP {
                     self.completed_commands.pop_front();
                     self.command_latencies_dropped += 1;

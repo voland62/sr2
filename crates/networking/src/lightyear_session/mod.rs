@@ -1329,7 +1329,7 @@ impl LightyearAvianSession {
             .saturating_add(self.config.extra_units);
         let history_window_ticks = usize::from(self.rollback_history_cap());
 
-        // Exact measured bytes of confirmed checkpoints + staged checkpoints.
+        // Estimated bytes of confirmed checkpoints + staged checkpoints.
         let snapshot_serialized_bytes = self
             .cached_snapshot
             .as_ref()
@@ -1338,7 +1338,7 @@ impl LightyearAvianSession {
             .confirmed_history
             .latest_checkpoint()
             .map_or(self.perf.last_checkpoint_bytes, metrics::serialized_json_len);
-        let state_history_exact_bytes = self
+        let state_history_est_bytes = self
             .confirmed_history
             .len()
             .saturating_add(self.staged_checkpoints_by_tick.len())
@@ -1354,7 +1354,7 @@ impl LightyearAvianSession {
                 .saturating_mul(256)
         };
 
-        // Exact measured bytes of ContiguousInputLedger + SessionInputJournal input maps.
+        // Estimated bytes of ContiguousInputLedger + SessionInputJournal input maps.
         let ledger_entries = self.lockstep_ledger.as_ref().map_or(0, |l| {
             l.retained_tick_count()
         });
@@ -1367,7 +1367,7 @@ impl LightyearAvianSession {
             .saturating_mul(std::mem::size_of::<TickInput>() + 48)
             .saturating_add(journal_bytes);
 
-        // Exact measured bytes of hash/tick records, rollback corrections, effects, and pauses.
+        // Estimated bytes of hash/tick records, rollback corrections, effects, and pauses.
         let tick_rec_bytes = self
             .lockstep_tick_records
             .len()
@@ -1386,13 +1386,13 @@ impl LightyearAvianSession {
             .saturating_mul(std::mem::size_of::<LockstepPauseRecord>() + 64);
         let hash_record_history_bytes = tick_rec_bytes + rb_bytes + eff_bytes + pause_bytes;
 
-        let total_history_bytes = state_history_exact_bytes
+        let total_history_bytes = state_history_est_bytes
             + lightyear_component_history_est_bytes
             + input_ledger_bytes
             + hash_record_history_bytes;
 
         MemoryFootprintStats {
-            state_history_exact_bytes,
+            state_history_est_bytes,
             lightyear_component_history_est_bytes,
             input_ledger_bytes,
             hash_record_history_bytes,
@@ -2282,7 +2282,9 @@ impl LightyearAvianSession {
         self.lockstep_executed_tick = tick;
 
         if let Some(cp) = checkpoint {
-            self.perf.last_checkpoint_bytes = metrics::serialized_json_len(&cp);
+            if self.config.enable_perf_metrics {
+                self.perf.last_checkpoint_bytes = metrics::serialized_json_len(&cp);
+            }
             self.confirmed_history
                 .record_confirmed(tick, cp, inputs_by_player.clone());
         }
@@ -3342,7 +3344,9 @@ impl LightyearAvianSession {
             }
             for t in (prev_confirmed + 1)..=next_confirmed_u64 {
                 if let Some((cp, inputs)) = self.staged_checkpoints_by_tick.remove(&t) {
-                    self.perf.last_checkpoint_bytes = metrics::serialized_json_len(&cp);
+                    if self.config.enable_perf_metrics {
+                        self.perf.last_checkpoint_bytes = metrics::serialized_json_len(&cp);
+                    }
                     self.confirmed_history.record_confirmed(t, cp, inputs);
                 }
                 if let Some(calc_at) = self.tick_first_calculated_at.remove(&t) {

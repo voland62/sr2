@@ -1344,6 +1344,40 @@ impl ArenaNetSession {
         (self.accumulator / self.sim.dt).clamp(0.0, 1.0)
     }
 
+    /// Use the same seeded layout as the benchmark's logical slots. Transport IDs
+    /// remain untouched. Only called after the full mesh has joined, before tick 1.
+    #[cfg(feature = "test-hooks")]
+    pub fn test_start_layout(&mut self, seed: u64, roles: &[PlayerId]) -> bool {
+        let ids: BTreeSet<_> = roles.iter().copied().collect();
+        if ids.len() != roles.len() || ids != self.sim.players().keys().copied().collect() {
+            return false;
+        }
+        let mut layout = ArenaSim::new(self.sim.tick_rate_hz, seed);
+        for i in 0..roles.len() {
+            layout.spawn_player(1001 + i as u64);
+        }
+        let mut snap = layout.to_snapshot();
+        for (player, &id) in snap.players.iter_mut().zip(roles) {
+            player.id = id;
+        }
+        #[cfg(feature = "net-lightyear")]
+        {
+            let logical = (1001..1001 + roles.len() as u64).collect::<Vec<_>>();
+            let poses = sr2_arena_avian::compute_spawn_poses(seed, snap.arena_half_extent, &logical);
+            for (player, pose) in snap.players.iter_mut().zip(poses) {
+                player.position = pose.position;
+                player.yaw = pose.yaw;
+                player.color_index = pose.color_index;
+            }
+        }
+        self.sim.apply_snapshot(&snap);
+        self.prev_players = self.sim.players().clone();
+        self.last_hash_check_tick = 0;
+        self.begin_new_sync_epoch(true);
+        self.record_local_hash(0, self.sim.state_hash_hex());
+        true
+    }
+
     /// Test-only hook (never compiled into game builds) that injects a local XZ position
     /// perturbation on `target_player` to verify built-in and observer divergence detection.
     #[cfg(feature = "test-hooks")]

@@ -745,7 +745,7 @@ export function analyzeIterationDir(iterDir, { deferNetemProof = false, deferPro
       tx_bytes: rep.tx_bytes || 0,
       rx_bytes: rep.rx_bytes || 0,
       peak_history_bytes: peakHistory.total_history_bytes ?? 0,
-      peak_state_history_exact_bytes: peakHistory.state_history_exact_bytes ?? 0,
+      peak_state_history_est_bytes: peakHistory.state_history_est_bytes ?? 0,
       peak_lightyear_history_est_bytes: peakHistory.lightyear_component_history_est_bytes ?? 0,
       peak_input_ledger_bytes: peakHistory.input_ledger_bytes ?? 0,
       peak_hash_record_bytes: peakHistory.hash_record_history_bytes ?? 0,
@@ -2174,6 +2174,7 @@ async function runSelfTests() {
           substeps: 6,
           physics: makePhysicsFixture(false, 30),
           hash: "init-hash",
+          poses: { players: [1001, 1002].map((id,i) => ({id, position:[i,0.6,0], color_index:i, yaw:0})) },
           neighbors: [other],
           neighbors_str: [String(other)],
         };

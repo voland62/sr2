@@ -134,13 +134,11 @@ export function buildStageCells(stage) {
           peers, units: peers, hz: 30, fps: 60, delay: 1, window: 8, history: 32,
           profile, impairment: imp, seed: 12345, repeat: peers === 6 && profile === "normal" ? 3 : 1,
         });
-        if (profile !== "good") {
-          add(`D-LS-${peers}p-30hz-${profile}`, "D", {
-            provider: "lightyear", sync: "lockstep", comparePair: false,
-            peers, units: peers, hz: 30, fps: 60, delay: 1, window: 0, history: 32,
-            profile, impairment: imp, seed: 12345, repeat: 1,
-          });
-        }
+        add(`D-LS-${peers}p-30hz-${profile}`, "D", {
+          provider: "lightyear", sync: "lockstep", comparePair: false,
+          peers, units: peers, hz: 30, fps: 60, delay: 1, window: 0, history: 32,
+          profile, impairment: imp, seed: 12345, repeat: 1,
+        });
       }
     }
   }
@@ -227,6 +225,41 @@ function scenarioKey(cell) {
 
 function exactProfileKey(cell) {
   return [cell.stage, cell.peers, cell.units, cell.hz, cell.delay, cell.seed, cell.profile, cell.impairment].join("|");
+}
+
+// Check the fixture across providers using the requested slot, never the random
+// transport id or array order. All peers must see the same initial transforms.
+function checkLayouts(cells) {
+  const layouts = new Map(), errors = [];
+  let checked = 0;
+  for (const cell of cells) {
+    if (!cell.run_root || !fs.existsSync(cell.run_root)) continue;
+    for (const name of fs.readdirSync(cell.run_root).filter(n => n.startsWith("iter-"))) {
+      const dir = path.join(cell.run_root, name);
+      try {
+        const read = file => JSON.parse(fs.readFileSync(path.join(dir, file), "utf8"));
+        const cfg = read("config.json");
+        const peers = Array.from({length: cfg.peers}, (_, i) => read(`peer-${i}-ready.json`));
+        for (const peer of peers) {
+          const pose = peers.map(owner => {
+            const p = peer.poses.players.find(p => (p.id_str ?? String(p.id)) === owner.id_str);
+            if (!p || !p.position.every(Number.isFinite) || !Number.isFinite(p.yaw)) throw Error("missing spawn");
+            return [p.color_index, ...p.position, p.yaw];
+          });
+          const key = [cfg.seed, cfg.peers].join("/");
+          const first = layouts.get(key);
+          if (first && first.some((p,i) => p.some((x,j) => Math.abs(x-pose[i][j]) > 1e-5))) {
+            throw Error("spawn differs for seed/peers " + key);
+          }
+          layouts.set(key, pose);
+          checked++;
+        }
+      } catch (e) {
+        errors.push([cell.id, name, String(e)]);
+      }
+    }
+  }
+  return { checked, errors };
 }
 
 export function reanalyzeMatrixDir(matrixDir, { quiet = false } = {}) {
@@ -392,7 +425,9 @@ export function reanalyzeMatrixDir(matrixDir, { quiet = false } = {}) {
     }
   }
 
+  const layouts = checkLayouts(results);
   const allCorrect =
+    layouts.errors.length === 0 &&
     results.length > 0 &&
     results.every((c) => c.correctness_passed) &&
     crossModePairs.every((p) => p.passed);
@@ -408,6 +443,7 @@ export function reanalyzeMatrixDir(matrixDir, { quiet = false } = {}) {
     all_budgets_passed: allBudgetsOk,
     cells: results,
     cross_mode_pairs: crossModePairs,
+    layouts,
   };
   fs.writeFileSync(path.join(matrixDir, "matrix-report.json"), JSON.stringify(report, null, 2));
   const md = buildMarkdownSummary(report);
