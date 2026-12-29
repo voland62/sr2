@@ -101,6 +101,17 @@ impl LockstepTickGate {
     }
 }
 
+/// Real internal execution counters incremented strictly inside `FixedUpdate` / `FixedPostUpdate`
+/// when simulation and Avian physics systems actually execute (never assigned from external tick labels).
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
+pub struct ArenaSimStepCounters {
+    /// Actual number of fixed ticks where [`step_arena_units`] executed with `dt > 0`.
+    pub unit_steps: u64,
+    /// Actual number of fixed ticks where `FixedPostUpdate` completed after Avian
+    /// `PhysicsSystems::StepSimulation` with `LockstepTickGate` open and `Time<Physics>` unpaused.
+    pub physics_steps: u64,
+}
+
 /// Returns the active Avian 3D physics [`SubstepCount`] per fixed simulation tick.
 pub fn physics_substep_count(world: &World) -> u32 {
     world
@@ -326,6 +337,7 @@ impl Plugin for ArenaAvianPlugin {
         app.init_resource::<ArenaAvianConfig>();
         app.init_resource::<ArenaStepTick>();
         app.init_resource::<LockstepTickGate>();
+        app.init_resource::<ArenaSimStepCounters>();
         app.init_resource::<AppliedOrderLog>();
         app.init_resource::<ArenaCollisionStats>();
 
@@ -547,11 +559,13 @@ pub fn player_unit_bundle(pose: &SpawnPose) -> impl Bundle {
 }
 
 /// Deterministic fixed-tick unit steering, RTS order application, and velocity update.
+#[allow(clippy::too_many_arguments)]
 pub fn step_arena_units(
     config: Res<ArenaAvianConfig>,
     step_tick: Res<ArenaStepTick>,
     gate: Res<LockstepTickGate>,
     fixed_time: Res<Time<Fixed>>,
+    mut sim_counters: ResMut<ArenaSimStepCounters>,
     mut order_log: ResMut<AppliedOrderLog>,
     mut units: Query<(
         Entity,
@@ -569,6 +583,7 @@ pub fn step_arena_units(
     if dt <= 0.0 {
         return;
     }
+    sim_counters.unit_steps += 1;
 
     let max_delta_v = PLAYER_ACCEL * dt;
     let target_limit = config.arena_half_extent - PLAYER_CUBE_HALF_EXTENT - 0.25;
@@ -711,13 +726,16 @@ pub fn step_arena_units(
 pub fn record_unit_collisions(
     step_tick: Res<ArenaStepTick>,
     gate: Res<LockstepTickGate>,
+    physics_time: Res<Time<Physics>>,
     collisions: Collisions,
     units: Query<&PlayerUnit>,
+    mut sim_counters: ResMut<ArenaSimStepCounters>,
     mut stats: ResMut<ArenaCollisionStats>,
 ) {
-    if !gate.should_step() {
+    if !gate.should_step() || physics_time.is_paused() || physics_time.delta_secs() <= 0.0 {
         return;
     }
+    sim_counters.physics_steps += 1;
     let mut tick_pairs: Vec<(PlayerId, PlayerId)> = Vec::new();
     for pair in collisions.iter() {
         if !pair.is_touching() {
@@ -1171,6 +1189,80 @@ mod tests {
         assert_eq!(
             app_ab.world().resource::<ArenaCollisionStats>(),
             app_ba.world().resource::<ArenaCollisionStats>()
+        );
+    }
+
+    #[test]
+    fn lockstep_gate_and_physics_pause_yield_exact_one_to_one_sim_and_physics_steps() {
+        let poses = compute_spawn_poses(0x5151, ARENA_HALF_EXTENT, &[1001, 1002]);
+        let mut app = build_standalone_app(30, 0x5151);
+        let entities = spawn_world_with_poses(&mut app, &poses);
+        let fixed_dt = Duration::from_secs_f64(1.0 / 30.0);
+
+        // Engage Lockstep gate closed + physics paused (simulating waiting state).
+        app.insert_resource(LockstepTickGate {
+            enabled: true,
+            allow_sim_step: false,
+        });
+        set_physics_paused(app.world_mut(), true);
+
+        // Prime TimePlugin with dt=0 and pump multiple updates while gated/paused.
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+        app.update();
+        app.world_mut()
+            .get_mut::<ArenaUnitInput>(entities[&1001])
+            .unwrap()
+            .tick_input
+            .held = MoveInput {
+            forward: 1,
+            strafe: 0,
+            turn: 0,
+            world_relative: true,
+        };
+        let pos_before = app.world().get::<Position>(entities[&1001]).unwrap().0;
+
+        // Even with non-zero ManualDuration while gate is closed & physics paused, ZERO steps execute.
+        for _ in 0..5 {
+            app.insert_resource(TimeUpdateStrategy::ManualDuration(fixed_dt));
+            app.update();
+        }
+        let counters = *app.world().resource::<ArenaSimStepCounters>();
+        assert_eq!(counters.unit_steps, 0, "no unit steps while gated");
+        assert_eq!(counters.physics_steps, 0, "no physics steps while paused");
+        assert_eq!(
+            app.world().get::<Position>(entities[&1001]).unwrap().0,
+            pos_before,
+            "body position must not drift while waiting"
+        );
+
+        // Admit exactly 10 ticks one by one, interspersed with paused network-pump updates (dt=0).
+        for admitted in 1..=10u64 {
+            app.world_mut().resource_mut::<LockstepTickGate>().allow_sim_step = true;
+            set_physics_paused(app.world_mut(), false);
+            app.insert_resource(TimeUpdateStrategy::ManualDuration(fixed_dt));
+            app.update();
+
+            // Immediately re-close gate and pump 3 zero-dt network updates.
+            app.world_mut().resource_mut::<LockstepTickGate>().allow_sim_step = false;
+            set_physics_paused(app.world_mut(), true);
+            for _ in 0..3 {
+                app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+                app.update();
+            }
+
+            let c = *app.world().resource::<ArenaSimStepCounters>();
+            assert_eq!(
+                c.unit_steps, admitted,
+                "expected exact 1:1 unit_steps on admitted tick {admitted}"
+            );
+            assert_eq!(
+                c.physics_steps, admitted,
+                "expected exact 1:1 physics_steps on admitted tick {admitted}"
+            );
+        }
+        assert!(
+            app.world().get::<Position>(entities[&1001]).unwrap().0.distance(pos_before) > 0.5,
+            "expected unit to move once ticks were admitted"
         );
     }
 }
