@@ -13,6 +13,8 @@
 //!   `Sr2LockstepChannel` NACK/repair over Lightyear `Link` `ch0`, `prediction_window_ticks == 0`).
 
 pub mod config;
+mod dynamic_impl;
+pub mod dynamic_room;
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod fault_injector;
 pub mod input;
@@ -61,10 +63,12 @@ use lightyear_transport::prelude::{AppChannelExt, ChannelMode, ChannelSettings};
 use sr2_arena_avian::{
     ARENA_HALF_EXTENT, AngularVelocity, AppliedOrderLog, ArenaAvianConfig, ArenaAvianPlugin,
     ArenaAvianSystems, ArenaCollisionStats, ArenaSimStepCounters, ArenaStepTick, ArenaUnitInput,
-    LinearVelocity, LockstepTickGate, PlayerUnit, Position, RigidBody, Rotation, SpawnPose,
-    UnitControlState, canonical_extended_snapshot_hash_hex, canonical_snapshot_hash_hex,
-    compute_spawn_poses, physics_substep_count, player_unit_bundle, project_arena_snapshot,
-    project_extended_arena_snapshot, set_physics_paused, spawn_arena_static_geometry,
+    ArenaWorldCheckpoint, LinearVelocity, LockstepTickGate, PlayerUnit, Position, RigidBody,
+    Rotation, SpawnPose, UnitControlState, canonical_extended_snapshot_hash_hex,
+    canonical_snapshot_hash_hex, capture_world_checkpoint, compute_spawn_poses,
+    physics_substep_count, player_unit_bundle, player_unit_bundle_from_checkpoint,
+    project_arena_snapshot, project_extended_arena_snapshot, set_physics_paused,
+    spawn_arena_static_geometry,
 };
 use sr2_protocol::session::{
     Capabilities, Command, GameEvent, GameSession, Progress, SessionError, SessionState, SyncMode,
@@ -78,6 +82,10 @@ use crate::PeerId;
 pub use config::{
     ControlHandshake, ControlMessage, LIGHTYEAR_PROVIDER_NAME, LightyearSessionConfig,
     SR2_LIGHTYEAR_PROTOCOL_VERSION, WireSyncMode,
+};
+pub use dynamic_room::{
+    ConfirmedWorldHistory, DEFAULT_EPOCH_TRANSITION_CAP, DynamicRoomStats, EpochTransitionRecord,
+    elect_room_coordinator, replay_checkpoint_tail, unwrap_ch0_epoch_packet, wrap_ch0_epoch_packet,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub use fault_injector::{
@@ -134,6 +142,10 @@ impl PublishedOrderWindow {
         true
     }
 
+    fn contains(&self, key: &(PlayerId, u64)) -> bool {
+        self.set.contains(key)
+    }
+
     fn clear(&mut self) {
         self.set.clear();
         self.order.clear();
@@ -143,15 +155,32 @@ impl PublishedOrderWindow {
 /// Unordered unreliable Lightyear channel carrying [`Sr2LockstepWireMsg`] packets over `ch0`.
 pub struct Sr2LockstepChannel;
 
-/// Session-origin raw Lightyear tick (`start_tick - 1` for Rollback, `start_tick` for Lockstep).
+/// Session-origin raw Lightyear tick mapped onto `base_gameplay_tick` (0 for initial epoch 1,
+/// or `activation_tick` for dynamic epochs `E >= 2`).
 #[derive(Resource, Clone, Copy, Debug)]
-pub struct SessionOriginTick(pub Tick);
+pub struct SessionOriginTick {
+    pub raw_origin: Tick,
+    pub base_gameplay_tick: u64,
+}
 
-/// Agreed pre-game roster and spawn layout verified on `ch1` before `P2PStart`.
+impl SessionOriginTick {
+    pub fn raw_to_gameplay(&self, raw: Tick) -> u64 {
+        self.base_gameplay_tick
+            .saturating_add(u64::from(raw.0.wrapping_sub(self.raw_origin.0)))
+    }
+
+    pub fn gameplay_to_raw(&self, gameplay_tick: u64) -> Tick {
+        let delta = gameplay_tick.saturating_sub(self.base_gameplay_tick) as u32;
+        Tick(self.raw_origin.0.wrapping_add(delta))
+    }
+}
+
+/// Agreed pre-game or epoch-activation roster and spawn layout verified on `ch1` before `P2PStart`.
 #[derive(Resource, Clone, Debug)]
 struct AgreedRoster {
     local_id: PlayerId,
     poses: Vec<SpawnPose>,
+    checkpoint: Option<ArenaWorldCheckpoint>,
     peer_links: BTreeMap<PlayerId, Entity>,
 }
 
@@ -192,6 +221,7 @@ struct CapturedStep {
     effects: Vec<GameEffectRecord>,
     inputs_by_player: BTreeMap<PlayerId, TickInput>,
     snapshot: ArenaSnapshot,
+    checkpoint: Option<ArenaWorldCheckpoint>,
 }
 
 struct ActiveRollbackTrace {
@@ -222,8 +252,10 @@ struct CorruptVelocityHook {
 #[derive(Resource, Default)]
 struct SessionInputJournal {
     enabled: bool,
+    capture_checkpoints: bool,
     epoch: u64,
     origin_tick: Option<Tick>,
+    base_tick: u64,
     roster: Vec<PlayerId>,
     /// Actual recorded/received inputs per player (synced from `ContiguousInputLedger`).
     actual_inputs: BTreeMap<PlayerId, BTreeMap<u64, TickInput>>,
@@ -240,10 +272,17 @@ struct SessionInputJournal {
 }
 
 impl SessionInputJournal {
-    fn reset_for_session(&mut self, epoch: u64, origin_tick: Tick, roster: Vec<PlayerId>) {
+    fn reset_for_session(
+        &mut self,
+        epoch: u64,
+        origin_tick: Tick,
+        base_tick: u64,
+        roster: Vec<PlayerId>,
+    ) {
         self.enabled = true;
         self.epoch = epoch;
         self.origin_tick = Some(origin_tick);
+        self.base_tick = base_tick;
         self.roster = roster.clone();
         self.actual_inputs.clear();
         self.applied_inputs.clear();
@@ -359,7 +398,9 @@ fn apply_journal_inputs(
         return;
     };
     let raw_tick = local_timeline.tick();
-    let gameplay_tick = u64::from(raw_tick.0.wrapping_sub(origin.0));
+    let gameplay_tick = journal
+        .base_tick
+        .saturating_add(u64::from(raw_tick.0.wrapping_sub(origin.0)));
     step_tick.0 = gameplay_tick;
 
     let mut any_predicted = false;
@@ -418,6 +459,8 @@ fn capture_post_step_observation(world: &mut World) {
         .iter()
         .filter_map(|&(t, a, b)| (t == gameplay_tick).then_some((a, b)))
         .collect();
+    let capture_cp = world.resource::<SessionInputJournal>().capture_checkpoints;
+    let checkpoint = capture_cp.then(|| capture_world_checkpoint(world, gameplay_tick));
     let snapshot = project_arena_snapshot(world, gameplay_tick);
     let extended_snapshot = project_extended_arena_snapshot(world, gameplay_tick);
     let state_hash = canonical_snapshot_hash_hex(&snapshot);
@@ -492,14 +535,15 @@ fn capture_post_step_observation(world: &mut World) {
         effects,
         inputs_by_player,
         snapshot,
+        checkpoint,
     });
 }
 
 fn before_rollback_open_gate(world: &mut World) {
-    let origin = world
+    let origin_and_base = world
         .get_resource::<SessionInputJournal>()
-        .and_then(|j| j.origin_tick);
-    let Some(origin) = origin else {
+        .and_then(|j| j.origin_tick.map(|o| (o, j.base_tick)));
+    let Some((origin, base_tick)) = origin_and_base else {
         return;
     };
     let current_raw = world.resource::<LocalTimeline>().tick();
@@ -507,8 +551,9 @@ fn before_rollback_open_gate(world: &mut World) {
         .resource::<PredictionManager>()
         .get_rollback_start_tick()
         .unwrap_or(origin);
-    let restore_tick = u64::from(rollback_start_raw.0.wrapping_sub(origin.0));
-    let replay_to_tick = u64::from(current_raw.0.wrapping_sub(origin.0));
+    let restore_tick =
+        base_tick.saturating_add(u64::from(rollback_start_raw.0.wrapping_sub(origin.0)));
+    let replay_to_tick = base_tick.saturating_add(u64::from(current_raw.0.wrapping_sub(origin.0)));
 
     world.resource_mut::<LockstepTickGate>().allow_sim_step = true;
     set_physics_paused(world, false);
@@ -655,19 +700,59 @@ fn on_p2p_started_spawn_arena(
         return;
     };
     let start_tick = trigger.start_tick;
+    let base_gameplay_tick = roster.checkpoint.as_ref().map_or(0, |cp| cp.tick);
     // In Rollback mode, FixedMain steps start_tick immediately after P2PStarted -> origin = start_tick - 1.
     // In strict Lockstep mode, LockstepTickGate blocks that initial unconfirmed step -> origin = start_tick,
-    // so gameplay tick 1 executes on raw tick start_tick + 1 once all peers' actual inputs arrive.
+    // so gameplay tick `base + 1` executes on raw tick start_tick + 1 once all peers' actual inputs arrive.
     let origin_tick = if gate.enabled {
         start_tick
     } else {
         Tick(start_tick.0.wrapping_sub(1))
     };
-    commands.insert_resource(SessionOriginTick(origin_tick));
-    commands.insert_resource(ArenaStepTick(0));
+    commands.insert_resource(SessionOriginTick {
+        raw_origin: origin_tick,
+        base_gameplay_tick,
+    });
+    commands.insert_resource(ArenaStepTick(base_gameplay_tick));
     commands.insert_resource(P2PReadyMarker { start_tick });
 
     spawn_arena_static_geometry(&mut commands, config.arena_half_extent);
+
+    if let Some(cp) = &roster.checkpoint {
+        commands.insert_resource(cp.collision_stats.clone());
+        let mut ordered = cp.players.clone();
+        ordered.sort_unstable_by_key(|p| p.id);
+        for player in &ordered {
+            let hash = PLAYER_INPUT_HASH_BASE | u64::from(player.slot);
+            let mut prespawned = PreSpawned::new(hash);
+            let is_local = player.id == roster.local_id;
+            if !is_local {
+                if let Some(&link_entity) = roster.peer_links.get(&player.id) {
+                    prespawned = prespawned.for_receiver(link_entity);
+                } else {
+                    tracing::error!(
+                        player_id = player.id,
+                        "missing P2P link entity for remote peer in checkpoint activation"
+                    );
+                    continue;
+                }
+            }
+            let mut entity_cmd = commands.spawn((
+                player_unit_bundle_from_checkpoint(player),
+                DeterministicPredicted {
+                    skip_despawn: true,
+                    enable_rollback_after: 0,
+                },
+                Sr2ActionState::default(),
+                Sr2InputBuffer::default(),
+                prespawned,
+            ));
+            if is_local {
+                entity_cmd.insert(LocalInputMarker);
+            }
+        }
+        return;
+    }
 
     for pose in &roster.poses {
         let hash = PLAYER_INPUT_HASH_BASE | u64::from(pose.slot);
@@ -704,6 +789,9 @@ pub struct LightyearSessionDiagnostics {
     pub state: SessionState,
     pub room_id: String,
     pub local_player_id: Option<PlayerId>,
+    pub host_player_id: Option<PlayerId>,
+    pub is_host: bool,
+    pub epoch: u64,
     pub peer_count: usize,
     pub roster: Vec<PlayerId>,
     pub initial_state_hash: Option<String>,
@@ -742,6 +830,7 @@ pub struct LightyearSessionDiagnostics {
     pub prediction_window_pause_count: u64,
     pub history_overflow_count: u64,
     pub ledger_stats: LedgerStats,
+    pub dynamic_stats: DynamicRoomStats,
 }
 
 struct ActiveLockstepPause {
@@ -770,6 +859,7 @@ pub struct LightyearAvianSession {
 
     // ch1 pre-game handshake state
     local_player_id: Option<PlayerId>,
+    local_assigned_at: Option<Instant>,
     local_handshake: Option<ControlHandshake>,
     hello_sent_to: BTreeSet<PeerId>,
     remote_hellos: BTreeMap<PlayerId, ControlHandshake>,
@@ -832,10 +922,30 @@ pub struct LightyearAvianSession {
     /// Bounded FIFO window of orders already promoted to `ready_events` (prevents duplicate publication).
     published_orders: PublishedOrderWindow,
     ready_events: Vec<GameEvent>,
+
+    // Task 1.6.3 dynamic room membership & epoch coordination state
+    confirmed_history: ConfirmedWorldHistory,
+    staged_checkpoints_by_tick:
+        BTreeMap<u64, (ArenaWorldCheckpoint, BTreeMap<PlayerId, TickInput>)>,
+    epoch_transitions: VecDeque<EpochTransitionRecord>,
+    dynamic_stats: DynamicRoomStats,
+    late_join_client: Option<dynamic_room::LateJoinClientState>,
+    active_proposal: Option<dynamic_room::ActiveEpochProposal>,
+    active_recovery: Option<dynamic_room::ActiveRecoveryTracker>,
+    pending_epoch_activation: Option<dynamic_room::PendingEpochActivation>,
+    pending_join_queue: BTreeSet<PlayerId>,
+    outstanding_catchups: BTreeMap<PlayerId, (u64, String, String)>,
+    previously_departed_players: BTreeSet<PlayerId>,
+    graceful_departures: BTreeSet<PlayerId>,
+    buffered_recovery_reports: BTreeMap<u64, BTreeMap<PlayerId, dynamic_room::PeerRecoveryReport>>,
+    next_epoch_ch0_buffer: dynamic_room::NextEpochCh0Buffer,
+    transition_held_input: Option<MoveInput>,
+    transition_pending_orders: VecDeque<TickOrder>,
 }
 
 impl LightyearAvianSession {
     pub fn new(config: LightyearSessionConfig) -> Self {
+        let history_window = config.lockstep_history_window;
         Self {
             config,
             state: SessionState::Idle,
@@ -848,6 +958,7 @@ impl LightyearAvianSession {
             ready_started_at: None,
             last_poll_at: None,
             local_player_id: None,
+            local_assigned_at: None,
             local_handshake: None,
             hello_sent_to: BTreeSet::new(),
             remote_hellos: BTreeMap::new(),
@@ -903,6 +1014,22 @@ impl LightyearAvianSession {
             tick_first_calculated_at: BTreeMap::new(),
             published_orders: PublishedOrderWindow::default(),
             ready_events: Vec::new(),
+            confirmed_history: ConfirmedWorldHistory::new(history_window),
+            staged_checkpoints_by_tick: BTreeMap::new(),
+            epoch_transitions: VecDeque::new(),
+            dynamic_stats: DynamicRoomStats::default(),
+            late_join_client: None,
+            active_proposal: None,
+            active_recovery: None,
+            pending_epoch_activation: None,
+            pending_join_queue: BTreeSet::new(),
+            outstanding_catchups: BTreeMap::new(),
+            previously_departed_players: BTreeSet::new(),
+            graceful_departures: BTreeSet::new(),
+            buffered_recovery_reports: BTreeMap::new(),
+            next_epoch_ch0_buffer: dynamic_room::NextEpochCh0Buffer::default(),
+            transition_held_input: None,
+            transition_pending_orders: VecDeque::new(),
         }
     }
 
@@ -935,6 +1062,10 @@ impl LightyearAvianSession {
     pub fn submit_tick_order(&mut self, order: TickOrder) -> Result<(), SessionError> {
         if self.state != SessionState::Ready {
             return Err(SessionError::NotReady);
+        }
+        if self.pending_epoch_activation.is_some() || self.active_recovery.is_some() {
+            self.transition_pending_orders.push_back(order);
+            return Ok(());
         }
         let app = self.app.as_mut().ok_or(SessionError::NotReady)?;
         let mut inbox = app.world_mut().resource_mut::<LocalCommandInbox>();
@@ -1112,10 +1243,19 @@ impl LightyearAvianSession {
             self.lockstep_completed_pause_count + u64::from(self.lockstep_active_pause.is_some());
         let total_pause_ms = self.lockstep_completed_pause_ms + active_pause_ms;
 
+        let mut dynamic_stats = self.dynamic_stats;
+        if let Some(t) = &self.transport {
+            dynamic_stats.stale_disconnected_packets_dropped =
+                t.stale_disconnected_packets_dropped();
+        }
+
         LightyearSessionDiagnostics {
             state: self.state,
             room_id: self.room_id.clone(),
             local_player_id: self.local_player_id,
+            host_player_id: self.host_player_id(),
+            is_host: self.is_host(),
+            epoch: self.epoch,
             peer_count,
             roster: self.local_roster.clone().unwrap_or_default(),
             initial_state_hash: self.local_initial_hash.clone(),
@@ -1157,6 +1297,7 @@ impl LightyearAvianSession {
             prediction_window_pause_count: self.prediction_window_pause_count,
             history_overflow_count: self.history_overflow_count,
             ledger_stats: self.ledger_stats(),
+            dynamic_stats,
         }
     }
 
@@ -1231,6 +1372,9 @@ impl LightyearAvianSession {
         app.insert_resource(ArenaAvianConfig::new(self.config.tick_rate_hz, room_seed));
         app.add_plugins(ArenaAvianPlugin::for_lightyear());
         app.add_plugins(Sr2RollbackBridgePlugin);
+        app.world_mut()
+            .resource_mut::<SessionInputJournal>()
+            .capture_checkpoints = self.config.dynamic_membership;
 
         // Gate ArenaAvianSystems and pause Avian Time<Physics> between explicit ticks for BOTH
         // strict Lockstep and Rollback (re-opened during forward steps and stock Lightyear replay).
@@ -1310,6 +1454,7 @@ impl LightyearAvianSession {
         self.ready_started_at = None;
         self.last_poll_at = None;
         self.local_player_id = None;
+        self.local_assigned_at = None;
         self.local_handshake = None;
         self.hello_sent_to.clear();
         self.remote_hellos.clear();
@@ -1365,11 +1510,27 @@ impl LightyearAvianSession {
         self.tick_first_calculated_at.clear();
         self.published_orders.clear();
         self.ready_events.clear();
+        self.confirmed_history = ConfirmedWorldHistory::new(self.config.lockstep_history_window);
+        self.staged_checkpoints_by_tick.clear();
+        self.epoch_transitions.clear();
+        self.dynamic_stats = DynamicRoomStats::default();
+        self.late_join_client = None;
+        self.active_proposal = None;
+        self.active_recovery = None;
+        self.pending_epoch_activation = None;
+        self.pending_join_queue.clear();
+        self.outstanding_catchups.clear();
+        self.previously_departed_players.clear();
+        self.graceful_departures.clear();
+        self.buffered_recovery_reports.clear();
+        self.next_epoch_ch0_buffer.clear();
+        self.transition_held_input = None;
+        self.transition_pending_orders.clear();
         self.last_error = None;
     }
 
     fn send_pending_hellos(&mut self) {
-        let Some(local_hs) = self.local_handshake.clone() else {
+        let Some(local_hs) = self.build_current_handshake() else {
             return;
         };
         let Some(transport) = self.transport.as_mut() else {
@@ -1411,15 +1572,12 @@ impl LightyearAvianSession {
         let Some(app) = self.app.as_mut() else {
             return;
         };
-        let Some(transport) = self.transport.as_mut() else {
-            return;
-        };
         let outbound = {
             let mut queues = app.world_mut().resource_mut::<MatchboxBridgeQueues>();
             std::mem::take(&mut queues.outbound)
         };
         for (to_player, payload) in outbound {
-            transport.send_link_packet(to_player, payload);
+            self.send_framed_ch0_packet(to_player, payload);
         }
     }
 
@@ -1496,11 +1654,18 @@ impl LightyearAvianSession {
         let deliverable = incoming;
 
         // Apply delivered batches/repairs, answer NACKs, and detect unrecoverable history gaps.
+        // Reject any message whose claimed `from_player` does not match the authenticated WebRTC
+        // transport sender or is not in the current epoch's active roster.
         let mut outbound_wire: Vec<(PlayerId, Sr2LockstepWireMsg)> = Vec::new();
         let mut unrecoverable_err: Option<String> = None;
         let mut newly_accepted_remote: Vec<(PlayerId, u64, TickInput)> = Vec::new();
+        let active_roster = self.local_roster.clone().unwrap_or_default();
         if let Some(ledger) = self.lockstep_ledger.as_mut() {
             for (from_player, msg) in deliverable {
+                if msg.sender_player_id() != from_player || !active_roster.contains(&from_player) {
+                    self.dynamic_stats.unauthorized_ch0_dropped += 1;
+                    continue;
+                }
                 match msg {
                     Sr2LockstepWireMsg::InputBatch { entries, .. } => {
                         for (t, inp) in ledger.ingest_remote_entries(from_player, false, entries) {
@@ -1660,7 +1825,11 @@ impl LightyearAvianSession {
     /// Produces and transmits immutable local [`TickInput`] records up to `target_tick` (inclusive).
     /// Runs independently of Avian simulation stepping so waiting peers never deadlock.
     fn produce_local_lockstep_inputs_up_to(&mut self, target_tick: u64) {
-        let lead_in = u64::from(self.config.input_delay_ticks);
+        let base_tick = self
+            .lockstep_ledger
+            .as_ref()
+            .map_or(0, ContiguousInputLedger::base_tick);
+        let lead_in_end = base_tick.saturating_add(u64::from(self.config.input_delay_ticks));
         let local_id = self.local_player_id;
         let mut produced_any = false;
         let mut newly_recorded_local: Vec<(u64, TickInput)> = Vec::new();
@@ -1674,7 +1843,7 @@ impl LightyearAvianSession {
                 break;
             }
             let next_local_tick = latest + 1;
-            let tick_input = if next_local_tick <= lead_in {
+            let tick_input = if next_local_tick <= lead_in_end {
                 TickInput::empty()
             } else if let Some(app) = self.app.as_mut() {
                 app.world_mut()
@@ -1825,6 +1994,7 @@ impl LightyearAvianSession {
             tick_contacts,
             snapshot,
             extended_snapshot,
+            checkpoint,
         ) = {
             let world = app.world_mut();
             world.resource_mut::<LockstepTickGate>().allow_sim_step = false;
@@ -1842,6 +2012,10 @@ impl LightyearAvianSession {
                 .collect();
             let snap = project_arena_snapshot(world, tick);
             let ext_snap = project_extended_arena_snapshot(world, tick);
+            let cp = self
+                .config
+                .dynamic_membership
+                .then(|| capture_world_checkpoint(world, tick));
             (
                 net_tick,
                 substeps,
@@ -1851,11 +2025,17 @@ impl LightyearAvianSession {
                 tick_contacts,
                 snap,
                 ext_snap,
+                cp,
             )
         };
 
         self.flush_outbound_link_packets();
         self.lockstep_executed_tick = tick;
+
+        if let Some(cp) = checkpoint {
+            self.confirmed_history
+                .record_confirmed(tick, cp, inputs_by_player.clone());
+        }
 
         if let Some(ledger) = self.lockstep_ledger.as_mut() {
             ledger.compact_through(tick);
@@ -1924,6 +2104,7 @@ impl LightyearAvianSession {
             self.lockstep_tick_records_dropped += 1;
         }
         self.lockstep_tick_records.push_back(LockstepTickRecord {
+            epoch: self.epoch,
             gameplay_tick: tick,
             network_tick,
             substep_count,
@@ -1958,6 +2139,38 @@ impl LightyearAvianSession {
         let Some(local_id) = self.local_player_id else {
             return Ok(());
         };
+        // If we discovered an in-progress dynamic room epoch, follow late-join catch-up instead
+        // of initial fixed-roster handshake.
+        if self.config.dynamic_membership && self.late_join_client.is_some() {
+            return self.try_advance_late_join_client();
+        }
+        // Dynamic solo start (e.g., NET-02 peer 1 starting with expected_peers == 1).
+        // Wait a discovery grace window (900ms after LocalAssigned) and ensure 0 peers are
+        // connected so a peer joining an already-running room has time to finish WebRTC ICE+DTLS
+        // and receive Hello(in_progress_epoch) instead of splitting into a solo epoch.
+        if self.config.dynamic_membership
+            && self.config.expected_peers == 1
+            && self.remote_hellos.is_empty()
+        {
+            if self.transport.as_ref().is_some_and(|t| t.peer_count() == 0)
+                && self
+                    .local_assigned_at
+                    .is_some_and(|at| Instant::now().saturating_duration_since(at) >= Duration::from_millis(900))
+            {
+                let started = self.connect_started_at.unwrap_or_else(Instant::now);
+                self.start_solo_dynamic_epoch(
+                    self.epoch,
+                    None,
+                    "initial_start",
+                    Vec::new(),
+                    None,
+                    Vec::new(),
+                    started,
+                );
+            }
+            // Never fall through into multi-peer P2PStart with 0 remote links!
+            return Ok(());
+        }
 
         // Step 1 -> Step 2: once all expected remote Hellos arrived, compute deterministic
         // sorted roster, slots, spawn poses, and initial canonical snapshot hash.
@@ -2063,6 +2276,7 @@ impl LightyearAvianSession {
                 app.insert_resource(AgreedRoster {
                     local_id,
                     poses: local_poses,
+                    checkpoint: None,
                     peer_links: peer_links.clone(),
                 });
                 app.world_mut().flush();
@@ -2098,15 +2312,52 @@ impl LightyearAvianSession {
         // Capture initial tick 0 snapshot (zero gameplay ticks executed yet!).
         if let Some(app) = self.app.as_mut() {
             let snap = project_arena_snapshot(app.world_mut(), 0);
+            let ext_snap = project_extended_arena_snapshot(app.world_mut(), 0);
             let hash = canonical_snapshot_hash_hex(&snap);
+            let ext_hash = canonical_extended_snapshot_hash_hex(&ext_snap);
+            if self.config.dynamic_membership {
+                let cp0 = capture_world_checkpoint(app.world_mut(), 0);
+                self.confirmed_history.clear_with_base(cp0);
+            }
             self.cached_snapshot = Some(snap);
             self.cached_state_hash = Some(hash);
+            self.cached_extended_state_hash = Some(ext_hash);
         }
         self.cached_progress = Some(Progress {
             epoch: self.epoch,
             calculated: 0,
             confirmed: None,
         });
+        if self.config.dynamic_membership {
+            let roster = self.local_roster.clone().unwrap_or_default();
+            let host = self.host_player_id();
+            let wait_ms = self
+                .connect_started_at
+                .map_or(0, |s| now.saturating_duration_since(s).as_millis() as u64);
+            self.push_epoch_transition(EpochTransitionRecord {
+                from_epoch: 0,
+                to_epoch: self.epoch,
+                reason: "initial_start".to_string(),
+                activation_tick: 0,
+                previous_roster: Vec::new(),
+                new_roster: roster,
+                previous_host: None,
+                new_host: host,
+                added_players: Vec::new(),
+                removed_players: Vec::new(),
+                base_state_hash: self.cached_state_hash.clone().unwrap_or_default(),
+                base_extended_state_hash: self
+                    .cached_extended_state_hash
+                    .clone()
+                    .unwrap_or_default(),
+                catchup_snapshot_tick: None,
+                catchup_replayed_ticks: 0,
+                wait_ms,
+                recovery_ms: 0,
+                wall_ms: 0,
+            });
+            self.announce_active_room_to_outsiders();
+        }
 
         // Pre-produce explicit empty lead-in inputs for ticks 1..=input_delay_ticks so peers
         // can begin Lockstep execution immediately once remote lead-in ticks arrive.
@@ -2172,13 +2423,16 @@ impl LightyearAvianSession {
             app.update();
 
             let origin_tick = app.world().resource::<LocalTimeline>().tick();
-            app.insert_resource(SessionOriginTick(origin_tick));
+            app.insert_resource(SessionOriginTick {
+                raw_origin: origin_tick,
+                base_gameplay_tick: 0,
+            });
             app.world_mut()
                 .resource_mut::<PredictionManager>()
                 .input_rollback_floor = Some(origin_tick);
             {
                 let mut journal = app.world_mut().resource_mut::<SessionInputJournal>();
-                journal.reset_for_session(self.epoch, origin_tick, roster);
+                journal.reset_for_session(self.epoch, origin_tick, 0, roster);
                 #[cfg(any(test, feature = "test-hooks"))]
                 {
                     journal.corrupt_velocity_hook = corrupt_hook;
@@ -2189,6 +2443,10 @@ impl LightyearAvianSession {
             let ext_snap = project_extended_arena_snapshot(app.world_mut(), 0);
             let hash = canonical_snapshot_hash_hex(&snap);
             let ext_hash = canonical_extended_snapshot_hash_hex(&ext_snap);
+            if self.config.dynamic_membership {
+                let cp0 = capture_world_checkpoint(app.world_mut(), 0);
+                self.confirmed_history.clear_with_base(cp0);
+            }
             self.cached_snapshot = Some(snap);
             self.cached_state_hash = Some(hash);
             self.cached_extended_state_hash = Some(ext_hash);
@@ -2200,6 +2458,36 @@ impl LightyearAvianSession {
             calculated: 0,
             confirmed: None,
         });
+        if self.config.dynamic_membership {
+            let roster = self.local_roster.clone().unwrap_or_default();
+            let host = self.host_player_id();
+            let wait_ms = self
+                .connect_started_at
+                .map_or(0, |s| now.saturating_duration_since(s).as_millis() as u64);
+            self.push_epoch_transition(EpochTransitionRecord {
+                from_epoch: 0,
+                to_epoch: self.epoch,
+                reason: "initial_start".to_string(),
+                activation_tick: 0,
+                previous_roster: Vec::new(),
+                new_roster: roster,
+                previous_host: None,
+                new_host: host,
+                added_players: Vec::new(),
+                removed_players: Vec::new(),
+                base_state_hash: self.cached_state_hash.clone().unwrap_or_default(),
+                base_extended_state_hash: self
+                    .cached_extended_state_hash
+                    .clone()
+                    .unwrap_or_default(),
+                catchup_snapshot_tick: None,
+                catchup_replayed_ticks: 0,
+                wait_ms,
+                recovery_ms: 0,
+                wall_ms: 0,
+            });
+            self.announce_active_room_to_outsiders();
+        }
 
         // Pre-produce explicit empty lead-in inputs for ticks 1..=input_delay_ticks.
         if self.config.input_delay_ticks > 0 {
@@ -2480,10 +2768,15 @@ impl LightyearAvianSession {
 
         self.staged_effects_by_tick
             .insert(step.gameplay_tick, step.effects);
+        if let Some(cp) = step.checkpoint {
+            self.staged_checkpoints_by_tick
+                .insert(step.gameplay_tick, (cp, step.inputs_by_player.clone()));
+        }
         self.cached_snapshot = Some(step.snapshot.clone());
         self.cached_state_hash = Some(step.state_hash.clone());
         self.cached_extended_state_hash = Some(step.extended_state_hash.clone());
         self.push_tick_record(LockstepTickRecord {
+            epoch: self.epoch,
             gameplay_tick: step.gameplay_tick,
             network_tick: step.network_tick,
             substep_count: step.substep_count,
@@ -2533,8 +2826,8 @@ impl LightyearAvianSession {
 
         let (replayed_steps, completed_rollbacks, post_contact_ticks, validation_res) = {
             let app = self.app.as_mut().expect("headless app initialized");
-            let origin = app.world().resource::<SessionOriginTick>().0;
-            let mismatch_raw = Tick(origin.0.wrapping_add(mismatch_tick as u32));
+            let origin = *app.world().resource::<SessionOriginTick>();
+            let mismatch_raw = origin.gameplay_to_raw(mismatch_tick);
             {
                 let world = app.world_mut();
                 {
@@ -2612,10 +2905,15 @@ impl LightyearAvianSession {
             new_effects_in_range.extend(step.effects.iter().cloned());
             self.staged_effects_by_tick
                 .insert(step.gameplay_tick, step.effects);
+            if let Some(cp) = step.checkpoint {
+                self.staged_checkpoints_by_tick
+                    .insert(step.gameplay_tick, (cp, step.inputs_by_player.clone()));
+            }
             self.cached_snapshot = Some(step.snapshot.clone());
             self.cached_state_hash = Some(step.state_hash.clone());
             self.cached_extended_state_hash = Some(step.extended_state_hash.clone());
             self.push_tick_record(LockstepTickRecord {
+                epoch: self.epoch,
                 gameplay_tick: step.gameplay_tick,
                 network_tick: step.network_tick,
                 substep_count: step.substep_count,
@@ -2725,6 +3023,9 @@ impl LightyearAvianSession {
 
         if next_confirmed_u64 > prev_confirmed {
             for t in (prev_confirmed + 1)..=next_confirmed_u64 {
+                if let Some((cp, inputs)) = self.staged_checkpoints_by_tick.remove(&t) {
+                    self.confirmed_history.record_confirmed(t, cp, inputs);
+                }
                 if let Some(calc_at) = self.tick_first_calculated_at.remove(&t) {
                     let lat_ms = now.saturating_duration_since(calc_at).as_millis() as u64;
                     self.confirm_latency_samples += 1;
@@ -2823,8 +3124,8 @@ impl GameSession for LightyearAvianSession {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             mode: self.config.sync_mode,
-            late_join: false,
-            host_migration: false,
+            late_join: self.config.dynamic_membership,
+            host_migration: self.config.dynamic_membership,
         }
     }
 
@@ -2854,6 +3155,25 @@ impl GameSession for LightyearAvianSession {
     }
 
     fn leave(&mut self) {
+        if self.config.dynamic_membership
+            && self.state == SessionState::Ready
+            && let Some(local_id) = self.local_player_id
+            && let Some(t) = self.transport.as_mut()
+        {
+            let msg = ControlMessage::Leaving {
+                epoch: self.epoch,
+                player_id: local_id,
+            };
+            for peer_id in t.connected_peer_ids() {
+                t.send_control_to_peer(peer_id, &msg);
+            }
+            let _ = t.poll();
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                std::thread::sleep(Duration::from_millis(20));
+                let _ = t.poll();
+            }
+        }
         self.reset_internal_state();
         self.room_id.clear();
         self.state = SessionState::Idle;
@@ -2890,6 +3210,7 @@ impl GameSession for LightyearAvianSession {
                 MatchboxTransportEvent::LocalAssigned { player_id, .. } => {
                     let effective_local = self.config.player_id_override.unwrap_or(player_id);
                     self.local_player_id = Some(effective_local);
+                    self.local_assigned_at = Some(Instant::now());
                     self.local_handshake = Some(
                         self.config.build_handshake(&self.room_id, effective_local),
                     );
@@ -2909,7 +3230,9 @@ impl GameSession for LightyearAvianSession {
                             )),
                         });
                     }
-                    if self.state == SessionState::Connecting && self.ch1_handshake_complete {
+                    if self.config.dynamic_membership {
+                        self.handle_active_peer_departure(player_id, false)?;
+                    } else if self.state == SessionState::Connecting && self.ch1_handshake_complete {
                         return Err(self.fail_with(SessionError::Connection(format!(
                             "peer {player_id} disconnected during P2P start barrier"
                         ))));
@@ -2919,27 +3242,31 @@ impl GameSession for LightyearAvianSession {
                     from_peer,
                     from_player,
                     message,
-                } => match message {
+                } => match *message {
                     ControlMessage::Hello(remote_hs) => {
-                        let negotiated_remote_id = remote_hs.player_id;
-                        if let Some(t) = self.transport.as_mut() {
-                            t.bind_peer_player_id(from_peer, negotiated_remote_id);
-                        }
-                        self.send_pending_hellos();
-                        if let Some(local_hs) = &self.local_handshake
-                            && let Err(reason) = local_hs.check_compatible(&remote_hs)
-                        {
+                        if self.config.dynamic_membership {
+                            self.handle_dynamic_hello(from_peer, remote_hs)?;
+                        } else {
+                            let negotiated_remote_id = remote_hs.player_id;
                             if let Some(t) = self.transport.as_mut() {
-                                t.send_control_to_peer(
-                                    from_peer,
-                                    &ControlMessage::Reject {
-                                        reason: reason.clone(),
-                                    },
-                                );
+                                t.bind_peer_player_id(from_peer, negotiated_remote_id);
                             }
-                            return Err(self.fail_with(SessionError::Rejected(reason)));
+                            self.send_pending_hellos();
+                            if let Some(local_hs) = &self.local_handshake
+                                && let Err(reason) = local_hs.check_compatible(&remote_hs)
+                            {
+                                if let Some(t) = self.transport.as_mut() {
+                                    t.send_control_to_peer(
+                                        from_peer,
+                                        &ControlMessage::Reject {
+                                            reason: reason.clone(),
+                                        },
+                                    );
+                                }
+                                return Err(self.fail_with(SessionError::Rejected(reason)));
+                            }
+                            self.remote_hellos.insert(negotiated_remote_id, remote_hs);
                         }
-                        self.remote_hellos.insert(negotiated_remote_id, remote_hs);
                     }
                     ControlMessage::RosterConfirm {
                         roster,
@@ -2950,6 +3277,9 @@ impl GameSession for LightyearAvianSession {
                     }
                     ControlMessage::Reject { reason } => {
                         return Err(self.fail_with(SessionError::Rejected(reason)));
+                    }
+                    other => {
+                        self.handle_dynamic_control_message(from_peer, from_player, other)?;
                     }
                 },
                 MatchboxTransportEvent::ControlDecodeError {
@@ -2975,14 +3305,7 @@ impl GameSession for LightyearAvianSession {
                     payload,
                     ..
                 } => {
-                    if let Some(app) = self.app.as_mut() {
-                        let mut queues = app.world_mut().resource_mut::<MatchboxBridgeQueues>();
-                        let q = queues.inbound.entry(from_player).or_default();
-                        if q.len() >= MAX_INBOUND_LINK_QUEUE_PER_PEER {
-                            q.pop_front();
-                        }
-                        q.push_back(payload);
-                    }
+                    self.ingest_transport_ch0_packet(from_player, payload);
                 }
                 MatchboxTransportEvent::SignalingStatusChanged { .. } => {
                     // Tracked inside MatchboxP2PTransport diagnostics; established DataChannels stay active.
@@ -3011,8 +3334,15 @@ impl GameSession for LightyearAvianSession {
         }
 
         if self.state == SessionState::Connecting {
+            if self.pending_epoch_activation.is_some() {
+                self.poll_pending_epoch_activation()?;
+                return Ok(());
+            }
             self.send_pending_hellos();
             self.try_advance_ch1_handshake()?;
+            if self.state == SessionState::Ready {
+                return Ok(());
+            }
 
             let now = Instant::now();
             if self.p2p_start_triggered {
@@ -3053,19 +3383,32 @@ impl GameSession for LightyearAvianSession {
                 && now.saturating_duration_since(started) >= self.config.handshake_timeout
             {
                 let msg = format!(
-                    "timed out after {:?} waiting for ch1 handshake / P2PStart (peers={}, ch1_complete={}, p2p_triggered={})",
+                    "timed out after {:?} waiting for ch1 handshake / P2PStart (peers={}, ch1_complete={}, p2p_triggered={}, late_join={})",
                     self.config.handshake_timeout,
                     self.transport.as_ref().map_or(0, |t| t.peer_count()),
                     self.ch1_handshake_complete,
-                    self.p2p_start_triggered
+                    self.p2p_start_triggered,
+                    self.late_join_client.is_some()
                 );
                 return Err(self.fail_with(SessionError::Connection(msg)));
             }
         } else if self.state == SessionState::Ready {
+            if self.pending_epoch_activation.is_some() {
+                self.poll_pending_epoch_activation()?;
+                return Ok(());
+            }
+            if self.active_recovery.is_some() {
+                self.check_dynamic_transition_timeouts()?;
+                return Ok(());
+            }
             // Both strict Lockstep and Rollback pump network I/O, NACK/repairs, and (in Rollback)
             // stock Lightyear rollbacks in PreUpdate without advancing forward gameplay ticks.
             self.pump_lockstep_network()?;
             self.refresh_ready_state()?;
+            if self.active_proposal.is_some() {
+                self.try_progress_active_proposal()?;
+                self.check_dynamic_transition_timeouts()?;
+            }
         }
 
         Ok(())
@@ -3074,6 +3417,18 @@ impl GameSession for LightyearAvianSession {
     fn submit(&mut self, command: Command) -> Result<(), SessionError> {
         if self.state != SessionState::Ready {
             return Err(SessionError::NotReady);
+        }
+        if self.pending_epoch_activation.is_some() || self.active_recovery.is_some() {
+            match command {
+                Command::Input(mv) => {
+                    self.transition_held_input = Some(mv.clamped());
+                }
+                Command::MoveOrder { id, target } => {
+                    self.transition_pending_orders
+                        .push_back(TickOrder::move_primary(id, target));
+                }
+            }
+            return Ok(());
         }
         let app = self.app.as_mut().ok_or(SessionError::NotReady)?;
         let mut inbox = app.world_mut().resource_mut::<LocalCommandInbox>();
@@ -3094,6 +3449,15 @@ impl GameSession for LightyearAvianSession {
         if self.state != SessionState::Ready {
             return Err(SessionError::NotReady);
         }
+        if self.pending_epoch_activation.is_some() {
+            self.poll_pending_epoch_activation()?;
+            return Ok(());
+        }
+        if self.active_recovery.is_some() {
+            self.check_dynamic_transition_timeouts()?;
+            return Ok(());
+        }
+        let activation_cap = self.active_proposal.as_ref().map(|p| p.activation_tick);
         let fixed_dt = self.fixed_tick_duration();
         self.lockstep_accumulator += elapsed;
         if let Some(active) = self.lockstep_active_pause.as_mut() {
@@ -3107,6 +3471,10 @@ impl GameSession for LightyearAvianSession {
         if self.is_lockstep() {
             while self.lockstep_accumulator >= fixed_dt {
                 let next_tick = self.lockstep_executed_tick + 1;
+                if activation_cap.is_some_and(|cap| next_tick > cap) {
+                    self.lockstep_accumulator = Duration::ZERO;
+                    break;
+                }
                 let produce_up_to = next_tick + u64::from(self.config.input_delay_ticks);
                 self.produce_local_lockstep_inputs_up_to(produce_up_to);
 
@@ -3142,6 +3510,9 @@ impl GameSession for LightyearAvianSession {
             }
 
             self.refresh_ready_state()?;
+            if self.active_proposal.is_some() {
+                self.try_progress_active_proposal()?;
+            }
             return Ok(());
         }
 
@@ -3149,6 +3520,10 @@ impl GameSession for LightyearAvianSession {
         // pausing simulation (with network/NACKs alive) if the prediction window is exceeded.
         while self.lockstep_accumulator >= fixed_dt {
             let next_tick = self.lockstep_executed_tick + 1;
+            if activation_cap.is_some_and(|cap| next_tick > cap) {
+                self.lockstep_accumulator = Duration::ZERO;
+                break;
+            }
             let produce_up_to = next_tick + u64::from(self.config.input_delay_ticks);
             self.produce_local_lockstep_inputs_up_to(produce_up_to);
 
@@ -3185,6 +3560,9 @@ impl GameSession for LightyearAvianSession {
         }
 
         self.refresh_ready_state()?;
+        if self.active_proposal.is_some() {
+            self.try_progress_active_proposal()?;
+        }
         Ok(())
     }
 
@@ -4770,10 +5148,11 @@ mod tests {
                 effects: Vec::new(),
                 inputs_by_player: inputs,
                 snapshot: dummy_snap.clone(),
+                checkpoint: None,
             }
         };
         let mut journal = SessionInputJournal::default();
-        journal.reset_for_session(1, Tick(20), vec![1001, 1002]);
+        journal.reset_for_session(1, Tick(20), 0, vec![1001, 1002]);
         for t in 10..=12u64 {
             journal.actual_inputs.get_mut(&1001).unwrap().insert(t, TickInput::empty());
             journal.actual_inputs.get_mut(&1002).unwrap().insert(t, TickInput::empty());

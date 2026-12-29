@@ -5397,6 +5397,7 @@ mod tests {
                             hash_tag: &str,
                             contacts: u64,
                             x_offset: f32| LockstepTickRecord {
+                epoch: 1,
                 gameplay_tick: t,
                 network_tick: 20 + t as u32,
                 substep_count: 6,

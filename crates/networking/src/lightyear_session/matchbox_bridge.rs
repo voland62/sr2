@@ -49,7 +49,7 @@ pub enum MatchboxTransportEvent {
     ControlReceived {
         from_peer: PeerId,
         from_player: PlayerId,
-        message: ControlMessage,
+        message: Box<ControlMessage>,
     },
     ControlDecodeError {
         from_peer: PeerId,
@@ -88,6 +88,7 @@ pub struct MatchboxP2PTransport {
     connected_peers: BTreeMap<PeerId, PlayerId>,
     player_to_peer: BTreeMap<PlayerId, PeerId>,
     disconnected_peers: BTreeSet<PeerId>,
+    stale_disconnected_packets_dropped: u64,
     traffic: DualChannelTraffic,
 }
 
@@ -158,6 +159,7 @@ impl MatchboxP2PTransport {
             connected_peers: BTreeMap::new(),
             player_to_peer: BTreeMap::new(),
             disconnected_peers: BTreeSet::new(),
+            stale_disconnected_packets_dropped: 0,
             traffic: DualChannelTraffic::default(),
         }
     }
@@ -214,12 +216,17 @@ impl MatchboxP2PTransport {
                             });
                         }
                         PeerState::Disconnected => {
-                            self.connected_peers.remove(&peer_id);
-                            self.player_to_peer.remove(&player_id);
+                            let mapped_player = self
+                                .connected_peers
+                                .remove(&peer_id)
+                                .unwrap_or(player_id);
+                            if self.player_to_peer.get(&mapped_player) == Some(&peer_id) {
+                                self.player_to_peer.remove(&mapped_player);
+                            }
                             self.disconnected_peers.insert(peer_id);
                             events.push(MatchboxTransportEvent::PeerDisconnected {
                                 peer_id,
-                                player_id,
+                                player_id: mapped_player,
                             });
                         }
                     }
@@ -247,6 +254,7 @@ impl MatchboxP2PTransport {
         let control_packets = self.socket.channel_mut(CHANNEL_CONTROL).receive();
         for (from_peer, packet) in control_packets {
             if self.disconnected_peers.contains(&from_peer) {
+                self.stale_disconnected_packets_dropped += 1;
                 continue;
             }
             let from_player = self
@@ -260,7 +268,7 @@ impl MatchboxP2PTransport {
                 Ok(message) => events.push(MatchboxTransportEvent::ControlReceived {
                     from_peer,
                     from_player,
-                    message,
+                    message: Box::new(message),
                 }),
                 Err(err) => events.push(MatchboxTransportEvent::ControlDecodeError {
                     from_peer,
@@ -274,6 +282,7 @@ impl MatchboxP2PTransport {
         let link_packets = self.socket.channel_mut(CHANNEL_LIGHTYEAR_LINK).receive();
         for (from_peer, payload) in link_packets {
             if self.disconnected_peers.contains(&from_peer) {
+                self.stale_disconnected_packets_dropped += 1;
                 continue;
             }
             let from_player = self
@@ -388,6 +397,14 @@ impl MatchboxP2PTransport {
 
     pub fn signaling_error(&self) -> Option<&str> {
         self.signaling_error.as_deref()
+    }
+
+    pub fn peer_for_player(&self, player_id: PlayerId) -> Option<PeerId> {
+        self.player_to_peer.get(&player_id).copied()
+    }
+
+    pub fn stale_disconnected_packets_dropped(&self) -> u64 {
+        self.stale_disconnected_packets_dropped
     }
 
     pub fn traffic(&self) -> DualChannelTraffic {

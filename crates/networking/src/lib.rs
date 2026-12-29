@@ -13,13 +13,15 @@ pub mod signaling;
 
 #[cfg(feature = "net-lightyear")]
 pub use lightyear_session::{
-    AppliedOrderSummary, ContiguousInputLedger, ControlHandshake, ControlMessage,
-    DEFAULT_CONFIRMED_EFFECT_CAP, DEFAULT_LEDGER_HISTORY_WINDOW, DEFAULT_PAUSE_RECORD_CAP,
-    DEFAULT_ROLLBACK_CORRECTION_CAP, DEFAULT_TICK_RECORD_RING_CAP, DualChannelTraffic,
+    AppliedOrderSummary, ConfirmedWorldHistory, ContiguousInputLedger, ControlHandshake,
+    ControlMessage, DEFAULT_CONFIRMED_EFFECT_CAP, DEFAULT_EPOCH_TRANSITION_CAP,
+    DEFAULT_LEDGER_HISTORY_WINDOW, DEFAULT_PAUSE_RECORD_CAP, DEFAULT_ROLLBACK_CORRECTION_CAP,
+    DEFAULT_TICK_RECORD_RING_CAP, DualChannelTraffic, DynamicRoomStats, EpochTransitionRecord,
     GameEffectKind, GameEffectRecord, LOCKSTEP_INPUT_REDUNDANCY, LedgerStats,
     LightyearAvianSession, LightyearSessionConfig, LightyearSessionDiagnostics,
     LockstepPauseRecord, LockstepTickRecord, MatchboxP2PTransport, RollbackCorrectionRecord,
-    SR2_LIGHTYEAR_PROTOCOL_VERSION,
+    SR2_LIGHTYEAR_PROTOCOL_VERSION, elect_room_coordinator, replay_checkpoint_tail,
+    unwrap_ch0_epoch_packet, wrap_ch0_epoch_packet,
 };
 #[cfg(all(feature = "net-lightyear", any(test, feature = "test-hooks")))]
 pub use lightyear_session::{

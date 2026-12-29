@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use sr2_protocol::{ArenaSnapshot, OneShotOrderKind, PlayerId, TickInput, TickInputSlot};
+use sr2_protocol::{ArenaSnapshot, OneShotOrderKind, PlayerId, TickInput, TickInputSlot, TickOrder};
 
 /// Sliding redundancy window carried in each `InputBatch` (matching Lightyear's `InputChannel` default).
 pub const LOCKSTEP_INPUT_REDUNDANCY: usize = 10;
@@ -70,6 +70,15 @@ pub enum Sr2LockstepWireMsg {
 }
 
 impl Sr2LockstepWireMsg {
+    pub fn sender_player_id(&self) -> PlayerId {
+        match self {
+            Self::InputBatch { from_player, .. }
+            | Self::InputNack { from_player, .. }
+            | Self::InputRepair { from_player, .. }
+            | Self::InputRepairUnavailable { from_player, .. } => *from_player,
+        }
+    }
+
     pub fn kind_label(&self) -> &'static str {
         match self {
             Self::InputBatch { .. } => "input_batch",
@@ -200,6 +209,8 @@ pub struct RollbackCorrectionRecord {
 /// Complete post-step observation recorded for every executed Lockstep or Rollback tick.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LockstepTickRecord {
+    #[serde(default)]
+    pub epoch: u64,
     pub gameplay_tick: u64,
     pub network_tick: u32,
     pub substep_count: u32,
@@ -230,6 +241,7 @@ pub struct ContiguousInputLedger {
     roster: Vec<PlayerId>,
     redundancy: usize,
     history_window: usize,
+    base_tick: u64,
     latest_local_tick: u64,
     local_retained_from_tick: u64,
     local_inputs: BTreeMap<u64, TickInput>,
@@ -247,24 +259,38 @@ impl ContiguousInputLedger {
 
     pub fn with_history_window(
         local_id: PlayerId,
+        roster: Vec<PlayerId>,
+        redundancy: usize,
+        history_window: usize,
+    ) -> Self {
+        Self::with_base_tick(local_id, roster, redundancy, history_window, 0)
+    }
+
+    /// Initializes a ledger starting from an already-confirmed `base_tick` (used when
+    /// activating a new dynamic epoch `E+1` at `activation_tick` so ticks continue contiguously
+    /// `base_tick + 1, base_tick + 2, ...` without resetting to 0).
+    pub fn with_base_tick(
+        local_id: PlayerId,
         mut roster: Vec<PlayerId>,
         redundancy: usize,
         history_window: usize,
+        base_tick: u64,
     ) -> Self {
         roster.sort_unstable();
         roster.dedup();
         let redundancy = redundancy.max(1);
         let history_window = history_window.max(redundancy);
+        let first_tick = base_tick.saturating_add(1);
         let mut remote_inputs = BTreeMap::new();
         let mut remote_retained_from_tick = BTreeMap::new();
         let mut highest_seen_remote = BTreeMap::new();
         let mut contiguous_frontier = BTreeMap::new();
         for &id in &roster {
-            contiguous_frontier.insert(id, 0);
+            contiguous_frontier.insert(id, base_tick);
             if id != local_id {
                 remote_inputs.insert(id, BTreeMap::new());
-                remote_retained_from_tick.insert(id, 1);
-                highest_seen_remote.insert(id, 0);
+                remote_retained_from_tick.insert(id, first_tick);
+                highest_seen_remote.insert(id, base_tick);
             }
         }
         Self {
@@ -272,8 +298,9 @@ impl ContiguousInputLedger {
             roster,
             redundancy,
             history_window,
-            latest_local_tick: 0,
-            local_retained_from_tick: 1,
+            base_tick,
+            latest_local_tick: base_tick,
+            local_retained_from_tick: first_tick,
             local_inputs: BTreeMap::new(),
             remote_retained_from_tick,
             remote_inputs,
@@ -281,6 +308,21 @@ impl ContiguousInputLedger {
             contiguous_frontier,
             stats: LedgerStats::default(),
         }
+    }
+
+    pub fn base_tick(&self) -> u64 {
+        self.base_tick
+    }
+
+    /// Returns any locally recorded one-shot orders scheduled strictly after `confirmed_tick`
+    /// so an epoch transition caused by a crash/migration never loses unconfirmed local orders.
+    pub fn unconfirmed_local_orders_after(&self, confirmed_tick: u64) -> Vec<TickOrder> {
+        let mut out = Vec::new();
+        for (&t, inp) in self.local_inputs.range((confirmed_tick.saturating_add(1))..) {
+            let _ = t;
+            out.extend(inp.orders.iter().cloned());
+        }
+        out
     }
 
     pub fn local_id(&self) -> PlayerId {
@@ -374,13 +416,13 @@ impl ContiguousInputLedger {
     /// Builds a redundant `InputBatch` covering up to `self.redundancy` latest local ticks.
     pub fn build_local_batch(&mut self) -> Option<Sr2LockstepWireMsg> {
         let end_tick = self.latest_local_tick();
-        if end_tick == 0 {
+        if end_tick <= self.base_tick {
             return None;
         }
         let start_tick = end_tick
             .saturating_sub(self.redundancy as u64 - 1)
             .max(self.local_retained_from_tick)
-            .max(1);
+            .max(self.base_tick.saturating_add(1));
         let mut entries = Vec::with_capacity(self.redundancy);
         for t in start_tick..=end_tick {
             if let Some(inp) = self.local_inputs.get(&t) {

@@ -239,8 +239,8 @@ fn copy_action_states_to_arena_inputs(
         return;
     }
     if let Some(origin) = origin_tick {
-        let raw = local_timeline.tick().0;
-        step_tick.0 = u64::from(raw.wrapping_sub(origin.0.0));
+        let raw = local_timeline.tick();
+        step_tick.0 = origin.raw_to_gameplay(raw);
     }
     for (action_state, mut unit_input) in &mut units {
         *unit_input = action_state.0.to_arena_unit_input();
