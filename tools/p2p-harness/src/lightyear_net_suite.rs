@@ -68,6 +68,8 @@ struct DynPeerLiveStatus {
     host_player_id: Option<PlayerId>,
     is_host: bool,
     peer_count: usize,
+    #[serde(default)]
+    connected_peers: Vec<PlayerId>,
     roster: Vec<PlayerId>,
     calculated_tick: Option<u64>,
     confirmed_tick: Option<u64>,
@@ -135,6 +137,8 @@ pub struct DynPeerFinalReport {
     pub host_player_id: Option<PlayerId>,
     pub is_host: bool,
     pub peer_count: usize,
+    #[serde(default)]
+    pub connected_peers: Vec<PlayerId>,
     pub final_roster: Vec<PlayerId>,
     pub final_players: Vec<DynPeerPlayerView>,
     pub calculated_tick: Option<u64>,
@@ -461,13 +465,25 @@ pub fn run_lightyear_dyn_peer(args: &[String]) -> ExitCode {
                     err_text = Some(format!("{err:?}"));
                 }
                 all_events.extend(session.drain_events().into_iter().map(RecordedGameEvent::from));
-                all_epochs.extend(session.drain_epoch_transitions());
-                for rec in session.drain_lockstep_tick_records() {
-                    streamed_ticks += 1;
-                    if let Some(w) = ticks_writer.as_mut()
-                        && let Ok(line) = serde_json::to_string(&rec)
-                    {
-                        let _ = writeln!(w, "{line}");
+                let new_epochs = session.drain_epoch_transitions();
+                if !new_epochs.is_empty() {
+                    all_epochs.extend(new_epochs);
+                    if let Ok(json) = serde_json::to_string_pretty(&all_epochs) {
+                        let _ = fs::write(&epochs_path, json);
+                    }
+                }
+                let drained_ticks = session.drain_lockstep_tick_records();
+                if !drained_ticks.is_empty() {
+                    for rec in drained_ticks {
+                        streamed_ticks += 1;
+                        if let Some(w) = ticks_writer.as_mut()
+                            && let Ok(line) = serde_json::to_string(&rec)
+                        {
+                            let _ = writeln!(w, "{line}");
+                        }
+                    }
+                    if let Some(w) = ticks_writer.as_mut() {
+                        let _ = w.flush();
                     }
                 }
             } else {
@@ -509,6 +525,7 @@ pub fn run_lightyear_dyn_peer(args: &[String]) -> ExitCode {
                 host_player_id: diag.host_player_id,
                 is_host: diag.is_host,
                 peer_count: diag.peer_count,
+                connected_peers: diag.connected_peers,
                 roster: diag.roster,
                 calculated_tick: prog.map(|p| p.calculated),
                 confirmed_tick: prog.and_then(|p| p.confirmed),
@@ -577,6 +594,7 @@ pub fn run_lightyear_dyn_peer(args: &[String]) -> ExitCode {
         host_player_id: diag.host_player_id,
         is_host: diag.is_host,
         peer_count: diag.peer_count,
+        connected_peers: diag.connected_peers,
         final_roster: diag.roster,
         final_players,
         calculated_tick: prog.map(|p| p.calculated),
@@ -818,10 +836,17 @@ impl DynNetCluster {
     }
 
     fn sigkill_peer(&mut self, name: &str) -> Result<(), String> {
+        let out_dir = self.out_dir.clone();
         let p = self
             .peers
             .get_mut(name)
             .ok_or_else(|| format!("unknown peer '{name}'"))?;
+        let _ = p.poll_latest();
+        if let Some(latest) = &p.latest
+            && let Ok(json) = serde_json::to_string_pretty(latest)
+        {
+            let _ = fs::write(out_dir.join(format!("peer-{name}-prekill.json")), json);
+        }
         p.sigkill();
         Ok(())
     }
@@ -1070,6 +1095,8 @@ pub struct IndependentGroupVerdict {
     pub final_epoch_common_start: u64,
     pub final_epoch_common_end: u64,
     pub checked_confirmed_ticks: u64,
+    pub checked_intermediate_ticks: u64,
+    pub verified_common_epochs: Vec<u64>,
     pub bidirectional_links: usize,
     pub max_wait_ms: u64,
     pub max_recovery_ms: u64,
@@ -1078,10 +1105,14 @@ pub struct IndependentGroupVerdict {
 /// Independent pure verifier inspecting raw per-peer JSON/JSONL journals with zero reliance
 /// on parent harness state:
 /// - Verifies distinct real OS PIDs & PlayerIds, agreed final roster, single host = min(roster),
-///   distinct colors, full-mesh bidirectional WebRTC links (`N*(N-1)/2`) and ch0/ch1 traffic.
-/// - Reduces each peer's tick stream to final post-replay versions and verifies EVERY contiguous
-///   confirmed tick in the final epoch across ALL surviving peers for bit-exact `state_hash` AND
-///   `extended_state_hash`, zero gaps, and `lockstep_tick_records_dropped == 0`.
+///   distinct colors, real mutual full-mesh bidirectional WebRTC links (by actual neighbor IDs,
+///   rejecting one-way links) and ch0/ch1 traffic.
+/// - Rejects any `epoch == 0` tick or transition substitution and verifies unbroken epoch sequence
+///   (no skipped intermediate epochs) on every peer.
+/// - Across ALL common epochs `1..=final_epoch` (including intermediate epochs), verifies agreed
+///   epoch boundaries (`activation_tick`), `new_roster`, `new_host == min(new_roster)`, base
+///   state/extended hashes, zero tick gaps, and bit-exact final post-replay `state_hash`,
+///   `extended_state_hash`, `inputs_by_player`, and `applied_orders` on every common confirmed tick.
 /// - Verifies exact-once `OrderApplied` for expected orders and non-zero catch-up replay for
 ///   declared late joiners.
 pub fn verify_room_journals(
@@ -1103,6 +1134,8 @@ pub fn verify_room_journals(
             final_epoch_common_start: 0,
             final_epoch_common_end: 0,
             checked_confirmed_ticks: 0,
+            checked_intermediate_ticks: 0,
+            verified_common_epochs: Vec::new(),
             bidirectional_links: 0,
             max_wait_ms: 0,
             max_recovery_ms: 0,
@@ -1114,7 +1147,8 @@ pub fn verify_room_journals(
     let mut agreed_roster: Option<Vec<PlayerId>> = None;
     let mut agreed_host: Option<PlayerId> = None;
     let mut agreed_final_epoch: Option<u64> = None;
-    let mut min_peer_count = usize::MAX;
+    let mut neighbors_by_player: BTreeMap<PlayerId, BTreeSet<PlayerId>> = BTreeMap::new();
+    let mut name_by_player: BTreeMap<PlayerId, String> = BTreeMap::new();
     let mut max_wait_ms = 0u64;
     let mut max_recovery_ms = 0u64;
 
@@ -1133,6 +1167,9 @@ pub fn verify_room_journals(
             if !player_ids.insert(pid) {
                 failures.push(format!("duplicate PlayerId {pid} on peer '{}'", r.name));
             }
+            let neighbor_set: BTreeSet<PlayerId> = r.connected_peers.iter().copied().collect();
+            neighbors_by_player.insert(pid, neighbor_set);
+            name_by_player.insert(pid, r.name.clone());
         } else {
             failures.push(format!("peer '{}' missing local_player_id", r.name));
         }
@@ -1196,7 +1233,6 @@ pub fn verify_room_journals(
             agreed_host = r.host_player_id;
         }
 
-        min_peer_count = min_peer_count.min(r.peer_count);
         if spec.expected_peer_count >= 2 && (r.ch0_rx_packets == 0 || r.ch1_rx_messages == 0) {
             failures.push(format!(
                 "peer '{}' missing real WebRTC ch0/ch1 rx traffic (ch0_rx={}, ch1_rx={})",
@@ -1206,7 +1242,9 @@ pub fn verify_room_journals(
 
         if spec.require_distinct_colors {
             let colors: BTreeSet<u8> = r.final_players.iter().map(|p| p.color_index).collect();
-            let expected_colors = spec.expected_peer_count.min(sr2_protocol::PLAYER_COLOR_PALETTE.len());
+            let expected_colors = spec
+                .expected_peer_count
+                .min(sr2_protocol::PLAYER_COLOR_PALETTE.len());
             if colors.len() < expected_colors {
                 failures.push(format!(
                     "peer '{}' observed only {} distinct colors (expected >= {expected_colors})",
@@ -1221,6 +1259,20 @@ pub fn verify_room_journals(
         {
             failures.push(format!(
                 "late joiner '{}' reported catchup_replayed_ticks == 0 (no proven tail replay)",
+                r.name
+            ));
+        }
+
+        // Reject any epoch == 0 substitution in ticks or transitions.
+        if j.ticks.iter().any(|rec| rec.epoch == 0) {
+            failures.push(format!(
+                "peer '{}' emitted invalid epoch=0 tick record (substitution forbidden)",
+                r.name
+            ));
+        }
+        if j.epochs.iter().any(|tr| tr.to_epoch == 0) {
+            failures.push(format!(
+                "peer '{}' emitted invalid to_epoch=0 transition record",
                 r.name
             ));
         }
@@ -1246,126 +1298,500 @@ pub fn verify_room_journals(
         }
     }
 
+    // Count REAL mutual bidirectional links between distinct surviving PlayerIds!
+    let roster_ids: Vec<PlayerId> = player_ids.iter().copied().collect();
+    let mut bidirectional_links = 0usize;
+    let mut one_way_links = Vec::new();
+    for i in 0..roster_ids.len() {
+        for k in (i + 1)..roster_ids.len() {
+            let u = roster_ids[i];
+            let v = roster_ids[k];
+            let u_sees_v = neighbors_by_player
+                .get(&u)
+                .is_some_and(|s| s.contains(&v));
+            let v_sees_u = neighbors_by_player
+                .get(&v)
+                .is_some_and(|s| s.contains(&u));
+            if u_sees_v && v_sees_u {
+                bidirectional_links += 1;
+            } else if u_sees_v != v_sees_u {
+                let nu = name_by_player.get(&u).map(String::as_str).unwrap_or("?");
+                let nv = name_by_player.get(&v).map(String::as_str).unwrap_or("?");
+                one_way_links.push(format!("{nu}({u})<->{nv}({v})[{u_sees_v}/{v_sees_u}]"));
+            }
+        }
+    }
     let n = spec.expected_peer_count;
-    let bidirectional_links = if min_peer_count == usize::MAX {
-        0
-    } else {
-        (n * min_peer_count) / 2
-    };
     let required_links = (n * n.saturating_sub(1)) / 2;
-    if spec.require_full_mesh_links && bidirectional_links < required_links {
+    if spec.require_full_mesh_links && (!one_way_links.is_empty() || bidirectional_links < required_links) {
         failures.push(format!(
-            "incomplete full-mesh links: observed={bidirectional_links} required={required_links} (min peer_count={min_peer_count})"
+            "incomplete full-mesh mutual links: observed={bidirectional_links} required={required_links} one_way={one_way_links:?}"
         ));
     }
 
-    // Verify exact final-epoch contiguous confirmed tick parity across ALL peers!
     let final_epoch = agreed_final_epoch.unwrap_or(1);
-    let mut final_by_peer: Vec<(String, BTreeMap<u64, LockstepTickRecord>)> = Vec::new();
-    let mut activation_tick_in_final_epoch: Option<u64> = None;
-    let mut min_confirmed_end: Option<u64> = None;
+
+    // Index every peer's epoch transitions and latest post-replay tick record by (epoch, tick).
+    type PeerTickMap<'a> = BTreeMap<u64, &'a LockstepTickRecord>;
+    type PeerEpochEntry<'a> = (&'a str, Option<PlayerId>, PeerTickMap<'a>);
+    let mut transitions_by_epoch: BTreeMap<u64, Vec<(&str, &EpochTransitionRecord)>> =
+        BTreeMap::new();
+    let mut ticks_by_epoch_peer: BTreeMap<u64, Vec<PeerEpochEntry<'_>>> = BTreeMap::new();
 
     for j in journals {
-        let act_tick = j
-            .epochs
-            .iter()
-            .rev()
-            .find(|e| e.to_epoch == final_epoch)
-            .map(|e| e.activation_tick)
-            .unwrap_or(0);
-        if let Some(prev) = activation_tick_in_final_epoch {
-            if prev != act_tick {
+        for tr in &j.epochs {
+            if tr.to_epoch >= 1 {
+                transitions_by_epoch
+                    .entry(tr.to_epoch)
+                    .or_default()
+                    .push((&j.report.name, tr));
+            }
+        }
+        let mut by_ep: BTreeMap<u64, BTreeMap<u64, &LockstepTickRecord>> = BTreeMap::new();
+        for rec in &j.ticks {
+            if rec.epoch >= 1 {
+                by_ep
+                    .entry(rec.epoch)
+                    .or_default()
+                    .insert(rec.gameplay_tick, rec);
+            }
+        }
+        for (ep, map) in by_ep {
+            ticks_by_epoch_peer
+                .entry(ep)
+                .or_default()
+                .push((&j.report.name, j.report.local_player_id, map));
+        }
+    }
+
+    // Verify unbroken epoch transition sequence on every peer (no skipped intermediate epochs),
+    // permitting an absence ONLY when the peer was provably outside that epoch's roster and
+    // subsequently entered a later epoch with a `"rejoin"` transition (e.g. NET-09).
+    for j in journals {
+        let r = &j.report;
+        let recorded_epochs: BTreeSet<u64> = j.epochs.iter().map(|tr| tr.to_epoch).collect();
+        if let Some(&first_ep) = recorded_epochs.first() {
+            if !recorded_epochs.contains(&r.final_epoch) {
                 failures.push(format!(
-                    "final epoch {final_epoch} activation_tick mismatch: {prev} vs '{}'={act_tick}",
-                    j.report.name
+                    "peer '{}' missing transition record for final_epoch={}",
+                    r.name, r.final_epoch
                 ));
+            }
+            for ep in first_ep..=r.final_epoch {
+                if !recorded_epochs.contains(&ep) {
+                    let absent_and_rejoined = r.local_player_id.is_some_and(|pid| {
+                        let not_in_ep_roster = transitions_by_epoch.get(&ep).is_some_and(|trs| {
+                            !trs.is_empty() && trs.iter().all(|(_, tr)| !tr.new_roster.contains(&pid))
+                        });
+                        let has_later_rejoin = j
+                            .epochs
+                            .iter()
+                            .any(|tr| tr.to_epoch > ep && tr.reason == "rejoin");
+                        not_in_ep_roster && has_later_rejoin
+                    });
+                    if !absent_and_rejoined {
+                        failures.push(format!(
+                            "peer '{}' skipped intermediate epoch {ep} between {first_ep} and {}",
+                            r.name, r.final_epoch
+                        ));
+                    }
+                }
             }
         } else {
-            activation_tick_in_final_epoch = Some(act_tick);
+            failures.push(format!(
+                "peer '{}' has empty epoch transition journal",
+                r.name
+            ));
         }
-
-        let conf = j.report.confirmed_tick.unwrap_or(0);
-        min_confirmed_end = Some(min_confirmed_end.map_or(conf, |m| m.min(conf)));
-
-        let mut latest_per_tick = BTreeMap::new();
-        for rec in &j.ticks {
-            if rec.epoch == final_epoch || rec.epoch == 0 {
-                latest_per_tick.insert(rec.gameplay_tick, rec.clone());
-            }
-        }
-        final_by_peer.push((j.report.name.clone(), latest_per_tick));
     }
 
-    let start_tick = activation_tick_in_final_epoch.unwrap_or(0) + 1;
-    let end_tick = min_confirmed_end.unwrap_or(0);
-    let span = if end_tick >= start_tick {
-        end_tick - start_tick + 1
-    } else {
-        0
-    };
-    if span < spec.expected_min_confirmed_ticks_in_final_epoch {
-        failures.push(format!(
-            "insufficient confirmed ticks in final epoch {final_epoch}: [{start_tick}..={end_tick}] (count={span} < required={})",
-            spec.expected_min_confirmed_ticks_in_final_epoch
-        ));
-    }
+    // Verify ALL epochs 1..=final_epoch: boundaries, roster, host, base hashes, and common ticks!
+    let mut verified_common_epochs = Vec::new();
+    let mut checked_intermediate_ticks = 0u64;
+    let mut final_epoch_common_start = 0u64;
+    let mut final_epoch_common_end = 0u64;
+    let mut checked_final_ticks = 0u64;
 
-    let mut checked = 0u64;
-    if span > 0 && !final_by_peer.is_empty() {
-        for t in start_tick..=end_tick {
-            let (ref_name, ref_map) = &final_by_peer[0];
-            let Some(ref_rec) = ref_map.get(&t) else {
+    for ep in 1..=final_epoch {
+        // 1. Verify epoch transition metadata agreement across all peers that entered epoch `ep`.
+        let mut agreed_act_tick: Option<u64> = None;
+        if let Some(trs) = transitions_by_epoch.get(&ep) {
+            let (ref_name, ref_tr) = trs[0];
+            if ref_tr.base_state_hash.is_empty() || ref_tr.base_extended_state_hash.is_empty() {
                 failures.push(format!(
-                    "gap in final epoch {final_epoch} tick records on '{ref_name}' at tick {t}"
+                    "epoch {ep} transition on '{ref_name}' has empty base state/extended hash"
                 ));
-                continue;
-            };
-            if ref_rec.state_hash.is_empty() || ref_rec.extended_state_hash.is_empty() {
-                failures.push(format!(
-                    "empty state/extended hash on '{ref_name}' at tick {t}"
-                ));
-                continue;
             }
-            for (peer_name, map) in &final_by_peer[1..] {
-                let Some(rec) = map.get(&t) else {
+            let expected_h = elect_room_coordinator(&ref_tr.new_roster);
+            if ref_tr.new_host != expected_h {
+                failures.push(format!(
+                    "epoch {ep} transition on '{ref_name}' new_host={:?} != min(roster)={expected_h:?}",
+                    ref_tr.new_host
+                ));
+            }
+            agreed_act_tick = Some(ref_tr.activation_tick);
+
+            for &(peer_name, tr) in &trs[1..] {
+                if tr.activation_tick != ref_tr.activation_tick {
                     failures.push(format!(
-                        "gap in final epoch {final_epoch} tick records on '{peer_name}' at tick {t}"
+                        "epoch {ep} activation_tick mismatch: '{ref_name}'={} vs '{peer_name}'={}",
+                        ref_tr.activation_tick, tr.activation_tick
                     ));
-                    continue;
-                };
-                if rec.state_hash != ref_rec.state_hash
-                    || rec.extended_state_hash != ref_rec.extended_state_hash
-                {
-                    if first_diff.is_none() {
-                        first_diff = Some(NetFirstDiff {
-                            gameplay_tick: t,
-                            peer_a: ref_name.clone(),
-                            peer_b: peer_name.clone(),
-                            state_hash_a: ref_rec.state_hash.clone(),
-                            state_hash_b: rec.state_hash.clone(),
-                            extended_hash_a: ref_rec.extended_state_hash.clone(),
-                            extended_hash_b: rec.extended_state_hash.clone(),
-                        });
-                    }
+                }
+                if tr.new_roster != ref_tr.new_roster {
                     failures.push(format!(
-                        "confirmed tick {t} hash divergence between '{ref_name}' and '{peer_name}' in epoch {final_epoch}"
+                        "epoch {ep} roster mismatch: '{ref_name}'={:?} vs '{peer_name}'={:?}",
+                        ref_tr.new_roster, tr.new_roster
+                    ));
+                }
+                if tr.new_host != ref_tr.new_host {
+                    failures.push(format!(
+                        "epoch {ep} host mismatch: '{ref_name}'={:?} vs '{peer_name}'={:?}",
+                        ref_tr.new_host, tr.new_host
+                    ));
+                }
+                if tr.base_state_hash != ref_tr.base_state_hash
+                    || tr.base_extended_state_hash != ref_tr.base_extended_state_hash
+                {
+                    failures.push(format!(
+                        "epoch {ep} base hash mismatch between '{ref_name}' and '{peer_name}'"
                     ));
                 }
             }
-            checked += 1;
+        } else if ep == final_epoch {
+            failures.push(format!(
+                "missing epoch transition records for final epoch {final_epoch}"
+            ));
+        }
+
+        // Next epoch's activation tick bounds confirmed ticks in intermediate epoch `ep`.
+        let next_ep_act = transitions_by_epoch
+            .get(&(ep + 1))
+            .and_then(|v| v.first().map(|(_, tr)| tr.activation_tick));
+
+        // 2. Verify all common confirmed ticks in epoch `ep` across every participating peer!
+        let peer_maps = ticks_by_epoch_peer.get(&ep);
+        let start_tick = agreed_act_tick.unwrap_or(0) + 1;
+
+        if ep == final_epoch {
+            let min_confirmed_end = journals
+                .iter()
+                .map(|j| j.report.confirmed_tick.unwrap_or(0))
+                .min()
+                .unwrap_or(0);
+            final_epoch_common_start = start_tick;
+            final_epoch_common_end = min_confirmed_end;
+            let span = if min_confirmed_end >= start_tick {
+                min_confirmed_end - start_tick + 1
+            } else {
+                0
+            };
+            if span < spec.expected_min_confirmed_ticks_in_final_epoch {
+                failures.push(format!(
+                    "insufficient confirmed ticks in final epoch {final_epoch}: [{start_tick}..={min_confirmed_end}] (count={span} < required={})",
+                    spec.expected_min_confirmed_ticks_in_final_epoch
+                ));
+            }
+            if span > 0 {
+                let mut per_peer_final: Vec<(&str, BTreeMap<u64, &LockstepTickRecord>)> =
+                    Vec::with_capacity(journals.len());
+                for j in journals {
+                    let mut m = BTreeMap::new();
+                    for rec in &j.ticks {
+                        if rec.epoch == final_epoch {
+                            m.insert(rec.gameplay_tick, rec);
+                        }
+                    }
+                    per_peer_final.push((&j.report.name, m));
+                }
+                checked_final_ticks = compare_epoch_ticks(
+                    final_epoch,
+                    start_tick,
+                    min_confirmed_end,
+                    &per_peer_final,
+                    &mut failures,
+                    &mut first_diff,
+                );
+                if checked_final_ticks > 0 {
+                    verified_common_epochs.push(final_epoch);
+                }
+            }
+        } else if let Some(maps) = peer_maps
+            && maps.len() >= 2
+        {
+            // Intermediate common epoch shared by >=2 surviving peers!
+            let removed_at_next: BTreeSet<PlayerId> = transitions_by_epoch
+                .get(&(ep + 1))
+                .and_then(|v| v.first())
+                .map(|(_, tr)| tr.removed_players.iter().copied().collect())
+                .unwrap_or_default();
+
+            let common_end = if let Some(next_act) = next_ep_act {
+                next_act
+            } else {
+                maps.iter()
+                    .filter_map(|(_, _, m)| {
+                        m.values()
+                            .filter(|r| r.confirmed_tick.is_some_and(|c| c >= r.gameplay_tick))
+                            .map(|r| r.gameplay_tick)
+                            .max()
+                    })
+                    .min()
+                    .unwrap_or(0)
+            };
+
+            let continuous_maps: Vec<(&str, BTreeMap<u64, &LockstepTickRecord>)> = maps
+                .iter()
+                .filter(|(_, pid, _)| !pid.is_some_and(|id| removed_at_next.contains(&id)))
+                .map(|(n, _, m)| (*n, m.clone()))
+                .collect();
+            let departed_maps: Vec<(&str, BTreeMap<u64, &LockstepTickRecord>)> = maps
+                .iter()
+                .filter(|(_, pid, _)| pid.is_some_and(|id| removed_at_next.contains(&id)))
+                .map(|(n, _, m)| (*n, m.clone()))
+                .collect();
+
+            if common_end >= start_tick && continuous_maps.len() >= 2 {
+                let cnt = compare_epoch_ticks(
+                    ep,
+                    start_tick,
+                    common_end,
+                    &continuous_maps,
+                    &mut failures,
+                    &mut first_diff,
+                );
+                checked_intermediate_ticks += cnt;
+                if cnt > 0 {
+                    verified_common_epochs.push(ep);
+                }
+            }
+            // For a peer that gracefully left at the end of epoch `ep` (and later rejoined),
+            // verify zero internal gaps over its own confirmed span and bit-exact parity with
+            // continuous peers on every tick it ran before leaving.
+            if let Some(ref_cont) = continuous_maps.first() {
+                for (dep_name, dep_map) in &departed_maps {
+                    let dep_end = dep_map
+                        .keys()
+                        .copied()
+                        .max()
+                        .unwrap_or(0)
+                        .min(common_end);
+                    if dep_end >= start_tick {
+                        let pair = vec![(ref_cont.0, ref_cont.1.clone()), (*dep_name, dep_map.clone())];
+                        let _ = compare_epoch_ticks(
+                            ep,
+                            start_tick,
+                            dep_end,
+                            &pair,
+                            &mut failures,
+                            &mut first_diff,
+                        );
+                    }
+                }
+            }
         }
     }
 
     IndependentGroupVerdict {
         failures,
         first_diff,
-        final_epoch_common_start: start_tick,
-        final_epoch_common_end: end_tick,
-        checked_confirmed_ticks: checked,
+        final_epoch_common_start,
+        final_epoch_common_end,
+        checked_confirmed_ticks: checked_final_ticks,
+        checked_intermediate_ticks,
+        verified_common_epochs,
         bidirectional_links,
         max_wait_ms,
         max_recovery_ms,
     }
+}
+
+/// Compares final post-replay confirmed ticks `[start_tick..=end_tick]` of `epoch` across all
+/// participating peers for zero gaps, non-empty bit-exact `state_hash` & `extended_state_hash`,
+/// exact `inputs_by_player`, and exact `applied_orders`.
+fn compare_epoch_ticks(
+    epoch: u64,
+    start_tick: u64,
+    end_tick: u64,
+    peer_maps: &[(&str, BTreeMap<u64, &LockstepTickRecord>)],
+    failures: &mut Vec<String>,
+    first_diff: &mut Option<NetFirstDiff>,
+) -> u64 {
+    if peer_maps.is_empty() || end_tick < start_tick {
+        return 0;
+    }
+    let mut checked = 0u64;
+    for t in start_tick..=end_tick {
+        let (ref_name, ref_map) = &peer_maps[0];
+        let Some(ref_rec) = ref_map.get(&t) else {
+            failures.push(format!(
+                "gap in epoch {epoch} tick records on '{ref_name}' at tick {t}"
+            ));
+            continue;
+        };
+        if ref_rec.state_hash.is_empty() || ref_rec.extended_state_hash.is_empty() {
+            failures.push(format!(
+                "empty state/extended hash on '{ref_name}' at epoch {epoch} tick {t}"
+            ));
+            continue;
+        }
+        for (peer_name, map) in &peer_maps[1..] {
+            let Some(rec) = map.get(&t) else {
+                failures.push(format!(
+                    "gap in epoch {epoch} tick records on '{peer_name}' at tick {t}"
+                ));
+                continue;
+            };
+            if rec.state_hash != ref_rec.state_hash
+                || rec.extended_state_hash != ref_rec.extended_state_hash
+            {
+                if first_diff.is_none() {
+                    *first_diff = Some(NetFirstDiff {
+                        gameplay_tick: t,
+                        peer_a: (*ref_name).to_string(),
+                        peer_b: (*peer_name).to_string(),
+                        state_hash_a: ref_rec.state_hash.clone(),
+                        state_hash_b: rec.state_hash.clone(),
+                        extended_hash_a: ref_rec.extended_state_hash.clone(),
+                        extended_hash_b: rec.extended_state_hash.clone(),
+                    });
+                }
+                failures.push(format!(
+                    "confirmed tick {t} hash divergence between '{ref_name}' and '{peer_name}' in epoch {epoch}"
+                ));
+            }
+            if rec.inputs_by_player != ref_rec.inputs_by_player {
+                failures.push(format!(
+                    "confirmed tick {t} inputs_by_player mismatch between '{ref_name}' and '{peer_name}' in epoch {epoch}"
+                ));
+            }
+            if rec.applied_orders != ref_rec.applied_orders {
+                failures.push(format!(
+                    "confirmed tick {t} applied_orders mismatch between '{ref_name}' and '{peer_name}' in epoch {epoch}"
+                ));
+            }
+        }
+        checked += 1;
+    }
+    checked
+}
+
+/// Loads flushed pre-SIGKILL JSONL ticks & transition records of a killed peer and independently
+/// verifies all of its confirmed ticks against the surviving peers' journals in the same epochs!
+fn verify_prekill_peer_against_survivors(
+    out_dir: &Path,
+    killed_name: &str,
+    survivors: &[&LoadedPeerJournal],
+    verdict: &mut IndependentGroupVerdict,
+) -> u64 {
+    let prekill_path = out_dir.join(format!("peer-{killed_name}-prekill.json"));
+    let Ok(prekill_raw) = fs::read_to_string(&prekill_path) else {
+        verdict.failures.push(format!(
+            "missing pre-SIGKILL summary file {}",
+            prekill_path.display()
+        ));
+        return 0;
+    };
+    let Ok(prekill_status) = serde_json::from_str::<DynPeerLiveStatus>(&prekill_raw) else {
+        verdict.failures.push(format!(
+            "failed to parse pre-SIGKILL summary {}",
+            prekill_path.display()
+        ));
+        return 0;
+    };
+    let prekill_confirmed = prekill_status.confirmed_tick.unwrap_or(0);
+    if prekill_confirmed == 0 {
+        verdict.failures.push(format!(
+            "killed peer '{killed_name}' had confirmed_tick=0 before SIGKILL"
+        ));
+        return 0;
+    }
+
+    let ticks_path = out_dir.join(format!("peer-{killed_name}-ticks.jsonl"));
+    let Ok(raw) = fs::read_to_string(&ticks_path) else {
+        verdict.failures.push(format!(
+            "missing pre-SIGKILL tick journal {}",
+            ticks_path.display()
+        ));
+        return 0;
+    };
+    // Reduce to the latest post-replay version of every (epoch, gameplay_tick) that was
+    // confirmed by the peer prior to SIGKILL (`gameplay_tick <= prekill_confirmed`).
+    // Note: in Rollback mode, a tick confirmed without misprediction has `rec.confirmed_tick == Some(t-1)`
+    // at emit time and becomes confirmed on the next poll without re-emitting a replay record.
+    let mut killed_by_epoch: BTreeMap<u64, BTreeMap<u64, LockstepTickRecord>> = BTreeMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(rec) = serde_json::from_str::<LockstepTickRecord>(trimmed) {
+            if rec.epoch == 0 {
+                verdict.failures.push(format!(
+                    "killed peer '{killed_name}' emitted invalid epoch=0 tick {}",
+                    rec.gameplay_tick
+                ));
+                continue;
+            }
+            if rec.gameplay_tick <= prekill_confirmed
+                || rec.confirmed_tick.is_some_and(|c| c >= rec.gameplay_tick)
+            {
+                killed_by_epoch
+                    .entry(rec.epoch)
+                    .or_default()
+                    .insert(rec.gameplay_tick, rec);
+            }
+        }
+    }
+    let mut total_checked = 0u64;
+    for (ep, killed_map) in &killed_by_epoch {
+        for surv in survivors {
+            let mut surv_map: BTreeMap<u64, &LockstepTickRecord> = BTreeMap::new();
+            for rec in &surv.ticks {
+                if rec.epoch == *ep {
+                    surv_map.insert(rec.gameplay_tick, rec);
+                }
+            }
+            for (&t, krec) in killed_map {
+                let Some(srec) = surv_map.get(&t) else {
+                    continue;
+                };
+                if krec.state_hash != srec.state_hash
+                    || krec.extended_state_hash != srec.extended_state_hash
+                {
+                    if verdict.first_diff.is_none() {
+                        verdict.first_diff = Some(NetFirstDiff {
+                            gameplay_tick: t,
+                            peer_a: killed_name.to_string(),
+                            peer_b: surv.report.name.clone(),
+                            state_hash_a: krec.state_hash.clone(),
+                            state_hash_b: srec.state_hash.clone(),
+                            extended_hash_a: krec.extended_state_hash.clone(),
+                            extended_hash_b: srec.extended_state_hash.clone(),
+                        });
+                    }
+                    verdict.failures.push(format!(
+                        "pre-SIGKILL tick {t} hash mismatch between killed '{killed_name}' and survivor '{}' in epoch {ep}",
+                        surv.report.name
+                    ));
+                }
+                if krec.inputs_by_player != srec.inputs_by_player {
+                    verdict.failures.push(format!(
+                        "pre-SIGKILL tick {t} inputs_by_player mismatch between killed '{killed_name}' and survivor '{}' in epoch {ep}",
+                        surv.report.name
+                    ));
+                }
+                if krec.applied_orders != srec.applied_orders {
+                    verdict.failures.push(format!(
+                        "pre-SIGKILL tick {t} applied_orders mismatch between killed '{killed_name}' and survivor '{}' in epoch {ep}",
+                        surv.report.name
+                    ));
+                }
+                total_checked += 1;
+            }
+        }
+    }
+    total_checked
 }
 
 fn finalize_outcome(
@@ -1619,38 +2045,85 @@ fn run_net_04(opts: &LightyearSuiteOptions, scen_dir: &Path) -> NetScenarioOutco
                 world_relative: true,
             },
         )?;
+        c.send("A", &DynPeerCommand::MoveOrder { id: 401, target: [4.0, 4.0] })?;
         c.wait_confirmed_ticks(&["A", "B"], 10, Duration::from_secs(10))?;
         let a_tick_before_c = c
             .status("A")
             .and_then(|s| s.calculated_tick)
             .unwrap_or(0);
 
-        // Late-join C while A & B keep moving!
+        // Phase 2: Late-join C while A & B keep moving without pausing!
         c.spawn_peer("C", &room, 2, opts.seed, Some(1003), 18_000)?;
         c.wait_ready_mesh(&["A", "B", "C"], 2, Duration::from_secs(20))?;
-        let c_act = c
+        let c_act_e2 = c
             .status("C")
             .and_then(|s| s.confirmed_tick)
             .unwrap_or(0);
         c.send("C", &DynPeerCommand::MoveOrder { id: 403, target: [-4.0, -4.0] })?;
-        c.wait_confirmed_ticks(&["A", "B", "C"], c_act + 12, Duration::from_secs(12))?;
+        c.wait_confirmed_ticks(&["A", "B", "C"], c_act_e2 + 12, Duration::from_secs(12))?;
+
+        // Phase 3: End-to-end host crash (SIGKILL host A) -> 2-of-3 migration to B (1002) ->
+        // B+C keep moving and execute new order 404 exact-once in epoch 3!
+        let kill_at = Instant::now();
+        c.sigkill_peer("A")?;
+        let (roster_e3, host_e3) =
+            c.wait_ready_mesh(&["B", "C"], 3, Duration::from_secs(20))?;
+        let mig_ms = kill_at.elapsed().as_millis() as u64;
+        c.send(
+            "B",
+            &DynPeerCommand::Input {
+                forward: 1,
+                strafe: 0,
+                turn: 0,
+                world_relative: true,
+            },
+        )?;
+        c.send(
+            "C",
+            &DynPeerCommand::Input {
+                forward: 0,
+                strafe: -1,
+                turn: 0,
+                world_relative: true,
+            },
+        )?;
+        let e3_base = c.status("B").and_then(|s| s.confirmed_tick).unwrap_or(0);
+        c.send("B", &DynPeerCommand::MoveOrder { id: 404, target: [5.0, -3.0] })?;
+        c.wait_confirmed_ticks(&["B", "C"], e3_base + 12, Duration::from_secs(12))?;
         c.shutdown_all();
 
-        let ja = load_peer_journal(scen_dir, "A")?;
         let jb = load_peer_journal(scen_dir, "B")?;
         let jc = load_peer_journal(scen_dir, "C")?;
         let mut v = verify_room_journals(
-            &[&ja, &jb, &jc],
+            &[&jb, &jc],
             &IndependentGroupCheckSpec {
-                expected_peer_count: 3,
-                expected_min_epoch: 2,
+                expected_peer_count: 2,
+                expected_min_epoch: 3,
                 expected_min_confirmed_ticks_in_final_epoch: 10,
                 require_distinct_colors: true,
                 require_full_mesh_links: true,
-                expected_exact_once_order_ids: vec![403],
+                expected_exact_once_order_ids: vec![403, 404],
                 late_joiner_names: vec!["C".into()],
             },
         );
+        // Independently verify killed host A's pre-SIGKILL ticks against B & C across epochs 1 & 2!
+        let prekill_checked = verify_prekill_peer_against_survivors(scen_dir, "A", &[&jb, &jc], &mut v);
+        if prekill_checked == 0 {
+            v.failures.push("zero pre-SIGKILL confirmed ticks verified for killed host A".to_string());
+        }
+        if roster_e3 != vec![1002, 1003] || host_e3 != 1002 {
+            v.failures.push(format!(
+                "expected post-SIGKILL epoch 3 roster=[1002, 1003] host=1002, got roster={roster_e3:?} host={host_e3}"
+            ));
+        }
+        let b_o401 = jb
+            .events
+            .iter()
+            .filter(|e| matches!(e, RecordedGameEvent::OrderApplied { id: 401, .. }))
+            .count();
+        if b_o401 != 1 {
+            v.failures.push(format!("peer 'B' applied pre-join order 401 {b_o401} times (expected 1)"));
+        }
         let c_join_tr = jc.epochs.iter().find(|e| e.to_epoch == 2);
         if let Some(tr) = c_join_tr {
             if tr.activation_tick <= a_tick_before_c {
@@ -1663,11 +2136,11 @@ fn run_net_04(opts: &LightyearSuiteOptions, scen_dir: &Path) -> NetScenarioOutco
             v.failures.push("missing epoch 2 transition record on C".to_string());
         }
         let summary = format!(
-            "late-join C during motion: replayed={} act_tick={} (> {a_tick_before_c}) confirmed_eq={} wait={}ms",
+            "A+B->late-join C(replayed={},act={}>{a_tick_before_c})->SIGKILL A(mig={mig_ms}ms,host={host_e3})->B+C eq={} inter={} prekill={prekill_checked}",
             jc.report.dynamic_stats.catchup_replayed_ticks,
             c_join_tr.map_or(0, |t| t.activation_tick),
             v.checked_confirmed_ticks,
-            v.max_wait_ms
+            v.checked_intermediate_ticks,
         );
         Ok((
             summary,
@@ -1676,7 +2149,11 @@ fn run_net_04(opts: &LightyearSuiteOptions, scen_dir: &Path) -> NetScenarioOutco
             serde_json::json!({
                 "catchup_replayed_ticks": jc.report.dynamic_stats.catchup_replayed_ticks,
                 "a_tick_before_c": a_tick_before_c,
-                "checked_ticks": v.checked_confirmed_ticks,
+                "host_migration_ms": mig_ms,
+                "checked_ticks_final_epoch": v.checked_confirmed_ticks,
+                "checked_ticks_intermediate_epochs": v.checked_intermediate_ticks,
+                "verified_common_epochs": v.verified_common_epochs,
+                "prekill_checked_ticks": prekill_checked,
                 "max_wait_ms": v.max_wait_ms,
             }),
         ))
@@ -1698,21 +2175,73 @@ fn run_net_05(opts: &LightyearSuiteOptions, scen_dir: &Path) -> NetScenarioOutco
             .and_then(|s| s.players.iter().find(|p| p.id == 1001))
             .map(|p| p.position)
             .unwrap_or([0.0, 0.6, 0.0]);
-        let far_target = [
-            if a_init[0] >= 0.0 { -21.0 } else { 21.0 },
-            if a_init[2] >= 0.0 { -21.0 } else { 21.0 },
+        // Pick an unobstructed reachable goal ~8.5m away inside arena bounds so A is mid-transit
+        // when C joins AND completes navigation to the exact same target in epoch 2!
+        let dx = if a_init[0] >= 0.0 { -8.5_f32 } else { 8.5_f32 };
+        let dz = if a_init[2] >= 0.0 { -2.5_f32 } else { 2.5_f32 };
+        let goal = [
+            (a_init[0] + dx).clamp(-15.0, 15.0),
+            (a_init[2] + dz).clamp(-15.0, 15.0),
         ];
-        c.send("A", &DynPeerCommand::MoveOrder { id: 501, target: far_target })?;
-        c.wait_confirmed_ticks(&["A", "B"], 8, Duration::from_secs(10))?;
+        let dist_xz = |pos: [f32; 3], target: [f32; 2]| -> f32 {
+            let ex = pos[0] - target[0];
+            let ez = pos[2] - target[1];
+            (ex * ex + ez * ez).sqrt()
+        };
+
+        c.send("A", &DynPeerCommand::MoveOrder { id: 501, target: goal })?;
+        c.wait_confirmed_ticks(&["A", "B"], 6, Duration::from_secs(10))?;
 
         c.spawn_peer("C", &room, 2, opts.seed, Some(1003), 18_000)?;
         c.wait_ready_mesh(&["A", "B", "C"], 2, Duration::from_secs(20))?;
-        let c_saw_active_target = c
+
+        let c_a_at_join = c
             .status("C")
             .and_then(|s| s.players.iter().find(|p| p.id == 1001))
-            .is_some_and(|p| p.move_target.is_some());
-        let act = c.status("C").and_then(|s| s.confirmed_tick).unwrap_or(0);
-        c.wait_confirmed_ticks(&["A", "B", "C"], act + 12, Duration::from_secs(12))?;
+            .cloned();
+        let c_saw_exact_target = c_a_at_join.as_ref().and_then(|p| p.move_target).is_some_and(|t| {
+            (t[0] - goal[0]).abs() <= 1e-3 && (t[1] - goal[1]).abs() <= 1e-3
+        });
+        let dist_at_join = c_a_at_join
+            .as_ref()
+            .map(|p| dist_xz(p.position, goal))
+            .unwrap_or(999.0);
+
+        // Wait until A actually continues executing MoveOrder(501) and reaches the original goal
+        // (`move_target == None` and `dist <= 0.65m`) on ALL THREE peers A, B, and C!
+        c.wait_until(
+            Duration::from_secs(16),
+            "A reaches original RTS MoveOrder(501) goal on A, B, C",
+            |cl| {
+                for &n in &["A", "B", "C"] {
+                    let st = cl
+                        .status(n)
+                        .ok_or_else(|| format!("missing status from '{n}'"))?;
+                    if let Some(err) = &st.error {
+                        return Err(format!("peer '{n}' error: {err}"));
+                    }
+                    let pa = st
+                        .players
+                        .iter()
+                        .find(|p| p.id == 1001)
+                        .ok_or_else(|| format!("peer '{n}' missing player 1001"))?;
+                    let d = dist_xz(pa.position, goal);
+                    if pa.move_target.is_some() || d > 0.65 {
+                        return Err(format!(
+                            "peer '{n}' A not yet arrived: dist={d:.2}m target={:?}",
+                            pa.move_target
+                        ));
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        let reached_tick = ["A", "B", "C"]
+            .iter()
+            .filter_map(|&n| c.status(n).and_then(|s| s.confirmed_tick))
+            .max()
+            .unwrap_or(0);
+        c.wait_confirmed_ticks(&["A", "B", "C"], reached_tick + 6, Duration::from_secs(10))?;
         c.shutdown_all();
 
         let ja = load_peer_journal(scen_dir, "A")?;
@@ -1730,8 +2259,29 @@ fn run_net_05(opts: &LightyearSuiteOptions, scen_dir: &Path) -> NetScenarioOutco
                 late_joiner_names: vec!["C".into()],
             },
         );
-        if !c_saw_active_target {
-            v.failures.push("late joiner C did not observe A's active RTS move_target upon joining".to_string());
+        if !c_saw_exact_target {
+            v.failures.push(format!(
+                "late joiner C did not observe A's exact original RTS target {goal:?} upon joining (saw {:?})",
+                c_a_at_join.and_then(|p| p.move_target)
+            ));
+        }
+        let mut final_dists = Vec::new();
+        for j in [&ja, &jb, &jc] {
+            let pa = j.report.final_players.iter().find(|p| p.id == 1001);
+            let d = pa.map(|p| dist_xz(p.position, goal)).unwrap_or(999.0);
+            final_dists.push(d);
+            if d > 0.65 || pa.is_none_or(|p| p.move_target.is_some()) {
+                v.failures.push(format!(
+                    "peer '{}' did not complete original MoveOrder(501) to {goal:?}: dist={d:.3}m target={:?}",
+                    j.report.name,
+                    pa.and_then(|p| p.move_target)
+                ));
+            }
+        }
+        if dist_at_join <= 1.0 {
+            v.failures.push(format!(
+                "A was already at goal when C joined (dist_at_join={dist_at_join:.2}m) — late-join did not occur mid-order"
+            ));
         }
         // Order 501 applied exact-once on A & B (before join), and 0 duplicate events on C.
         for j in [&ja, &jb] {
@@ -1754,17 +2304,24 @@ fn run_net_05(opts: &LightyearSuiteOptions, scen_dir: &Path) -> NetScenarioOutco
         }
 
         let summary = format!(
-            "late-join C during RTS MoveOrder(501): active_target_seen={c_saw_active_target} replayed={} confirmed_eq={}",
-            jc.report.dynamic_stats.catchup_replayed_ticks, v.checked_confirmed_ticks
+            "late-join C during RTS MoveOrder(501): target_match={c_saw_exact_target} dist={dist_at_join:.2}m->{:.2}m replayed={} confirmed_eq={} inter={}",
+            final_dists.first().copied().unwrap_or(999.0),
+            jc.report.dynamic_stats.catchup_replayed_ticks,
+            v.checked_confirmed_ticks,
+            v.checked_intermediate_ticks,
         );
         Ok((
             summary,
             v.failures,
             v.first_diff,
             serde_json::json!({
-                "active_target_seen": c_saw_active_target,
+                "goal": goal,
+                "c_saw_exact_target": c_saw_exact_target,
+                "dist_at_join_m": dist_at_join,
+                "final_dists_m": final_dists,
                 "catchup_replayed_ticks": jc.report.dynamic_stats.catchup_replayed_ticks,
                 "checked_ticks": v.checked_confirmed_ticks,
+                "checked_intermediate_ticks": v.checked_intermediate_ticks,
             }),
         ))
     })();
@@ -1877,6 +2434,10 @@ fn run_net_07(opts: &LightyearSuiteOptions, scen_dir: &Path) -> NetScenarioOutco
         if host2 != 1001 {
             v.failures.push(format!("host changed unexpectedly on non-host crash: {host2}"));
         }
+        let prekill_checked = verify_prekill_peer_against_survivors(scen_dir, "D", &refs, &mut v);
+        if prekill_checked == 0 {
+            v.failures.push("zero pre-SIGKILL confirmed ticks verified for killed peer D".to_string());
+        }
         let summary = format!(
             "SIGKILL non-host D detected+recovered in {detect_ms}ms, survivors=3 host={host2} confirmed_eq={}",
             v.checked_confirmed_ticks
@@ -1937,6 +2498,13 @@ fn run_net_08(opts: &LightyearSuiteOptions, scen_dir: &Path) -> NetScenarioOutco
         );
         if roster2.contains(&old_host) || new_host == old_host {
             v.failures.push(format!("host migration failed: old={old_host} new={new_host} roster={roster2:?}"));
+        }
+        let prekill_checked =
+            verify_prekill_peer_against_survivors(scen_dir, host_name, &refs, &mut v);
+        if prekill_checked == 0 {
+            v.failures.push(format!(
+                "zero pre-SIGKILL confirmed ticks verified for killed host {host_name}"
+            ));
         }
         let summary = format!(
             "SIGKILL host {host_name}({old_host}) -> successor {new_host} in {mig_ms}ms, links={}/10 confirmed_eq={}",
@@ -2127,6 +2695,7 @@ fn run_net_11(opts: &LightyearSuiteOptions, scen_dir: &Path) -> NetScenarioOutco
         c.wait_confirmed_ticks(&alive, 8, Duration::from_secs(12))?;
 
         let mut host_chain = vec![cur_host];
+        let mut killed_hosts: Vec<&str> = Vec::new();
         let mut mig_times_ms = Vec::new();
         let mut expected_orders = Vec::new();
 
@@ -2134,6 +2703,7 @@ fn run_net_11(opts: &LightyearSuiteOptions, scen_dir: &Path) -> NetScenarioOutco
             let host_name = find_host_name(&c, &alive)?;
             let kill_at = Instant::now();
             c.sigkill_peer(host_name)?;
+            killed_hosts.push(host_name);
             alive.retain(|&n| n != host_name);
             let target_epoch = (step as u64) + 1;
             let (_, next_host) = c.wait_ready_mesh(&alive, target_epoch, Duration::from_secs(24))?;
@@ -2166,7 +2736,7 @@ fn run_net_11(opts: &LightyearSuiteOptions, scen_dir: &Path) -> NetScenarioOutco
             .map(|n| load_peer_journal(scen_dir, n))
             .collect::<Result<_, _>>()?;
         let refs: Vec<&LoadedPeerJournal> = journals.iter().collect();
-        let v = verify_room_journals(
+        let mut v = verify_room_journals(
             &refs,
             &IndependentGroupCheckSpec {
                 expected_peer_count: 3,
@@ -2178,6 +2748,14 @@ fn run_net_11(opts: &LightyearSuiteOptions, scen_dir: &Path) -> NetScenarioOutco
                 late_joiner_names: Vec::new(),
             },
         );
+        for kh in &killed_hosts {
+            let prekill_checked = verify_prekill_peer_against_survivors(scen_dir, kh, &refs, &mut v);
+            if prekill_checked == 0 {
+                v.failures.push(format!(
+                    "zero pre-SIGKILL confirmed ticks verified for killed host {kh}"
+                ));
+            }
+        }
         let summary = format!(
             "3 consecutive host kills 6->5->4->3: hosts={host_chain:?} mig_ms={mig_times_ms:?} confirmed_eq={}",
             v.checked_confirmed_ticks
@@ -2522,6 +3100,13 @@ mod tests {
             ..Default::default()
         };
 
+        let connected_peers: Vec<PlayerId> = roster
+            .iter()
+            .copied()
+            .filter(|&id| id != local_id)
+            .take(peer_count)
+            .collect();
+
         LoadedPeerJournal {
             report: DynPeerFinalReport {
                 name: name.to_string(),
@@ -2534,6 +3119,7 @@ mod tests {
                 host_player_id: elect_room_coordinator(&roster),
                 is_host: elect_room_coordinator(&roster) == Some(local_id),
                 peer_count,
+                connected_peers,
                 final_roster: roster,
                 final_players: players,
                 calculated_tick: Some(max_tick),
@@ -2596,11 +3182,19 @@ mod tests {
         let bad_drop = verify_room_journals(&[&ja_drop, &jb, &jc], &spec);
         assert!(bad_drop.failures.iter().any(|f| f.contains("dropped")));
 
-        // 4. Incomplete mesh links must fail.
-        let mut jb_links = jb.clone();
-        jb_links.report.peer_count = 1;
-        let bad_links = verify_room_journals(&[&ja, &jb_links, &jc], &spec);
-        assert!(bad_links.failures.iter().any(|f| f.contains("full-mesh")));
+        // 4. One-way asymmetric link (A sees B & C, B sees only A -> missing B<->C mutual link!) must fail!
+        let mut jb_one_way = jb.clone();
+        jb_one_way.report.connected_peers = vec![1001]; // B does NOT see C, while C still sees B!
+        let bad_one_way = verify_room_journals(&[&ja, &jb_one_way, &jc], &spec);
+        assert!(
+            bad_one_way
+                .failures
+                .iter()
+                .any(|f| f.contains("full-mesh") && f.contains("one_way")),
+            "expected one-way link failure, got {:?}",
+            bad_one_way.failures
+        );
+        assert_eq!(bad_one_way.bidirectional_links, 2);
 
         // 5. Duplicate OrderApplied across epoch must fail.
         let mut ja_dup = ja.clone();
@@ -2618,5 +3212,161 @@ mod tests {
         jc_no_cu.report.dynamic_stats.catchup_replayed_ticks = 0;
         let bad_cu = verify_room_journals(&[&ja, &jb, &jc_no_cu], &spec);
         assert!(bad_cu.failures.iter().any(|f| f.contains("catchup_replayed_ticks")));
+
+        // 7. epoch=0 tick substitution must fail!
+        let mut jb_ep0 = jb.clone();
+        jb_ep0.ticks[0].epoch = 0;
+        let bad_ep0 = verify_room_journals(&[&ja, &jb_ep0, &jc], &spec);
+        assert!(bad_ep0.failures.iter().any(|f| f.contains("epoch=0")));
+
+        // 8. Missing intermediate epoch (peer jumps from epoch 1 to epoch 3, skipping epoch 2) must fail!
+        let mut ja_3 = make_journal("A", 101, 1001, roster.clone(), 3, 2, 21..=30, "ok", "ok", 0, 0, &[501]);
+        let mut jb_3 = make_journal("B", 102, 1002, roster.clone(), 3, 2, 21..=30, "ok", "ok", 0, 0, &[501]);
+        let mut jc_3 = make_journal("C", 103, 1003, roster.clone(), 3, 2, 21..=30, "ok", "ok", 0, 4, &[501]);
+        let make_ep_tr = |ep: u64, act: u64| EpochTransitionRecord {
+            from_epoch: ep - 1,
+            to_epoch: ep,
+            reason: "step".to_string(),
+            activation_tick: act,
+            previous_roster: roster.clone(),
+            new_roster: roster.clone(),
+            previous_host: Some(1001),
+            new_host: Some(1001),
+            added_players: Vec::new(),
+            removed_players: Vec::new(),
+            base_state_hash: format!("bsh-{ep}"),
+            base_extended_state_hash: format!("beh-{ep}"),
+            catchup_snapshot_tick: None,
+            catchup_replayed_ticks: 0,
+            wait_ms: 20,
+            recovery_ms: 10,
+            wall_ms: ep * 100,
+        };
+        let make_ep_ticks = |ep: u64, range: std::ops::RangeInclusive<u64>, suf: &str| -> Vec<LockstepTickRecord> {
+            range
+                .map(|t| LockstepTickRecord {
+                    epoch: ep,
+                    gameplay_tick: t,
+                    network_tick: t as u32,
+                    substep_count: 6,
+                    sim_unit_steps: t,
+                    sim_physics_steps: t,
+                    confirmed_tick: Some(t),
+                    wall_ms: t * 33,
+                    state_hash: format!("sh-{ep}-{t}-{suf}"),
+                    extended_state_hash: format!("eh-{ep}-{t}-{suf}"),
+                    is_replay: false,
+                    is_provisional: false,
+                    unit_contact_ticks: 0,
+                    applied_orders: Vec::new(),
+                    inputs_by_player: BTreeMap::new(),
+                    snapshot: ArenaSnapshot {
+                        tick: t,
+                        tick_rate_hz: 30,
+                        room_seed: 12345,
+                        arena_half_extent: 20.0,
+                        players: Vec::new(),
+                    },
+                })
+                .collect()
+        };
+        for j in [&mut ja_3, &mut jb_3, &mut jc_3] {
+            j.epochs = vec![make_ep_tr(1, 0), make_ep_tr(2, 10), make_ep_tr(3, 20)];
+            let mut all_ticks = make_ep_ticks(1, 1..=10, "ok");
+            all_ticks.extend(make_ep_ticks(2, 11..=20, "ok"));
+            all_ticks.extend(j.ticks.clone());
+            j.ticks = all_ticks;
+        }
+        let spec3 = IndependentGroupCheckSpec {
+            expected_min_epoch: 3,
+            ..spec.clone()
+        };
+        let ok3 = verify_room_journals(&[&ja_3, &jb_3, &jc_3], &spec3);
+        assert!(ok3.failures.is_empty(), "valid 3-epoch journals failed: {:?}", ok3.failures);
+        assert_eq!(ok3.checked_intermediate_ticks, 20);
+        assert_eq!(ok3.verified_common_epochs, vec![1, 2, 3]);
+
+        // 8a. Skip intermediate epoch 2 on peer B -> must fail!
+        let mut jb_skip = jb_3.clone();
+        jb_skip.epochs.retain(|tr| tr.to_epoch != 2);
+        let bad_skip = verify_room_journals(&[&ja_3, &jb_skip, &jc_3], &spec3);
+        assert!(
+            bad_skip.failures.iter().any(|f| f.contains("skipped intermediate epoch 2")),
+            "expected skipped intermediate epoch failure, got {:?}",
+            bad_skip.failures
+        );
+
+        // 8b. Intermediate epoch 2 inputs_by_player mismatch on tick 15 -> must fail!
+        let mut jc_inter_inp = jc_3.clone();
+        let t15 = jc_inter_inp
+            .ticks
+            .iter_mut()
+            .find(|r| r.epoch == 2 && r.gameplay_tick == 15)
+            .unwrap();
+        t15.inputs_by_player.insert(
+            1001,
+            sr2_protocol::TickInput {
+                held: MoveInput {
+                    forward: 1,
+                    strafe: 0,
+                    turn: 0,
+                    world_relative: true,
+                },
+                orders: Vec::new(),
+            },
+        );
+        let bad_inter_inp = verify_room_journals(&[&ja_3, &jb_3, &jc_inter_inp], &spec3);
+        assert!(
+            bad_inter_inp
+                .failures
+                .iter()
+                .any(|f| f.contains("inputs_by_player") && f.contains("epoch 2")),
+            "expected intermediate inputs_by_player failure, got {:?}",
+            bad_inter_inp.failures
+        );
+
+        // 8c. Intermediate epoch 2 applied_orders mismatch on tick 16 -> must fail!
+        let mut jb_inter_ord = jb_3.clone();
+        let t16 = jb_inter_ord
+            .ticks
+            .iter_mut()
+            .find(|r| r.epoch == 2 && r.gameplay_tick == 16)
+            .unwrap();
+        t16.applied_orders.push(sr2_networking::AppliedOrderSummary {
+            tick: 16,
+            player: 1002,
+            order_id: 999,
+            kind: sr2_protocol::OneShotOrderKind::Cancel,
+        });
+        let bad_inter_ord = verify_room_journals(&[&ja_3, &jb_inter_ord, &jc_3], &spec3);
+        assert!(
+            bad_inter_ord
+                .failures
+                .iter()
+                .any(|f| f.contains("applied_orders") && f.contains("epoch 2")),
+            "expected intermediate applied_orders failure, got {:?}",
+            bad_inter_ord.failures
+        );
+
+        // 8d. Legitimate leave-then-rejoin (C removed in epoch 2, rejoined in epoch 3) MUST pass
+        // while verifying epoch 1 across A/B/C (up to C's exit) and epoch 2 across A/B!
+        let mut ja_rj = ja_3.clone();
+        let mut jb_rj = jb_3.clone();
+        let mut jc_rj = jc_3.clone();
+        for j in [&mut ja_rj, &mut jb_rj] {
+            j.epochs[1].new_roster = vec![1001, 1002];
+            j.epochs[1].removed_players = vec![1003];
+            j.epochs[2].previous_roster = vec![1001, 1002];
+            j.epochs[2].added_players = vec![1003];
+            j.epochs[2].reason = "rejoin".to_string();
+        }
+        jc_rj.epochs = vec![ja_rj.epochs[0].clone(), ja_rj.epochs[2].clone()];
+        jc_rj.ticks.retain(|r| (r.epoch == 1 && r.gameplay_tick <= 9) || r.epoch == 3);
+        let ok_rj = verify_room_journals(&[&ja_rj, &jb_rj, &jc_rj], &spec3);
+        assert!(
+            ok_rj.failures.is_empty(),
+            "legitimate leave-then-rejoin failed: {:?}",
+            ok_rj.failures
+        );
     }
 }
