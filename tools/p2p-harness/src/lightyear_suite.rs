@@ -2125,14 +2125,16 @@ fn run_contract_case(
     let companion_pid = companion.pid();
 
     let test_fault_injector = if id == "SESSION-03" {
-        // Deterministically induce a short prediction gap (ticks 1..=2 confirm first, then
-        // tick 3 waits until local_calc >= 5) so unmodified `Case::confirmation()` observes
-        // `confirmed < calculated` and subsequent monotonic catch-up on real WebRTC.
+        // Deterministically induce a short prediction gap within the actual configured
+        // prediction window (ticks 1..=2 confirm first, then tick 3 waits until
+        // `local_calc >= 2 + min(W, 3)`) so unmodified `Case::confirmation()` observes
+        // `confirmed < calculated` and monotonic catch-up for any W >= 1 without altering W.
+        let lead = u64::from(opts.prediction_window_ticks.clamp(1, 3));
         Some(TransportFaultConfig {
             rules: vec![TransportFaultRule::HoldUntilLocalCalculated {
                 from_tick: 3,
                 to_tick: 3,
-                release_when_local_calc_ge: 5,
+                release_when_local_calc_ge: 2 + lead,
             }],
         })
     } else {
@@ -3303,6 +3305,32 @@ fn run_lockstep_loss_reorder(
     }
 }
 
+/// Validates scenario-specific `--prediction-window` preconditions honestly without
+/// ever silently rewriting a user-requested window (e.g. no hidden `.max(4)`).
+fn validate_rollback_scenario_window(scenario_id: &str, window: u16) -> Result<u16, String> {
+    match scenario_id {
+        "ROLLBACK-01" | "ROLLBACK-01-NEG" => {
+            if window < 3 {
+                Err(format!(
+                    "{scenario_id} requires --prediction-window >= 3 (manifest standard W=4) to predict T..=T+2 ahead of confirmed T-1; got --prediction-window {window}"
+                ))
+            } else {
+                Ok(window)
+            }
+        }
+        "ROLLBACK-WINDOW" | "ROLLBACK-LOSS" => {
+            if window == 0 {
+                Err(format!(
+                    "{scenario_id} requires --prediction-window >= 1; got --prediction-window 0"
+                ))
+            } else {
+                Ok(window)
+            }
+        }
+        _ => Ok(window),
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct RollbackVerificationSummary {
     scenario: String,
@@ -3326,6 +3354,11 @@ struct RollbackVerificationSummary {
     peer_a_max_rollback_duration_us: u64,
     peer_a_max_confirm_latency_ms: u64,
     peer_a_cancelled_speculative_events: u64,
+    inputs_and_orders_all_four_matched: bool,
+    delivery_gated_after_t_plus_2: bool,
+    replay_verified: bool,
+    peer_b_matched_golden_all_ticks: bool,
+    peer_a_matched_golden_before_t: bool,
     final_bit_exact_matches: usize,
     final_extended_hash_matches: usize,
     max_pos_diff_m: f32,
@@ -3334,6 +3367,760 @@ struct RollbackVerificationSummary {
     peer_b_unit_contact_ticks: u64,
     first_diff: Option<FirstDiffArtifact>,
     failures: Vec<String>,
+}
+
+struct Rollback01VerificationInput<'a> {
+    scenario_id: &'a str,
+    seed: u64,
+    tick_rate_hz: u32,
+    input_delay_ticks: u16,
+    prediction_window_ticks: u16,
+    rollback_tick: u64,
+    end_tick: u64,
+    ref_a: &'a LightyearPeerReport,
+    ref_b: &'a LightyearPeerReport,
+    ref_ticks_a: &'a [LockstepTickRecord],
+    ref_ticks_b: &'a [LockstepTickRecord],
+    ref_effects_a: &'a [GameEffectRecord],
+    ref_effects_b: &'a [GameEffectRecord],
+    peer_a: &'a LightyearPeerReport,
+    peer_b: &'a LightyearPeerReport,
+    raw_ticks_a: &'a [LockstepTickRecord],
+    raw_ticks_b: &'a [LockstepTickRecord],
+    delivery_a: &'a [FaultDeliveryEvent],
+    corrections_a: &'a [RollbackCorrectionRecord],
+    effects_a: &'a [GameEffectRecord],
+    effects_b: &'a [GameEffectRecord],
+}
+
+#[derive(Clone, Debug)]
+struct Rollback01Evaluation {
+    normal_passed: bool,
+    lockstep_ref_valid: bool,
+    rollback_peers_completed: bool,
+    delivery_gated_after_t_plus_2: bool,
+    prediction_diverged_and_contact_changed: bool,
+    replay_verified: bool,
+    inputs_and_orders_all_four_matched: bool,
+    peer_b_matched_golden_all_ticks: bool,
+    peer_a_matched_golden_before_t: bool,
+    peer_a_first_diff: Option<FirstDiffArtifact>,
+    non_corruption_failures: Vec<String>,
+    all_failures: Vec<String>,
+    summary: RollbackVerificationSummary,
+    detail: String,
+}
+
+fn normalize_effect_tuples(src: &[GameEffectRecord]) -> Vec<(u64, PlayerId, u32, String)> {
+    src.iter()
+        .map(|e| {
+            (
+                e.tick,
+                e.source,
+                e.seq,
+                serde_json::to_string(&e.effect).unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+/// Pure, independent `ROLLBACK-01` verifier operating strictly on the four processes'
+/// artifact records (Lockstep ref A/B + Rollback A/B).
+fn evaluate_rollback_01(input: &Rollback01VerificationInput<'_>) -> Rollback01Evaluation {
+    let Rollback01VerificationInput {
+        scenario_id,
+        seed,
+        tick_rate_hz,
+        input_delay_ticks,
+        prediction_window_ticks,
+        rollback_tick,
+        end_tick,
+        ref_a,
+        ref_b,
+        ref_ticks_a,
+        ref_ticks_b,
+        ref_effects_a,
+        ref_effects_b,
+        peer_a: a,
+        peer_b: b,
+        raw_ticks_a,
+        raw_ticks_b,
+        delivery_a,
+        corrections_a,
+        effects_a,
+        effects_b,
+    } = *input;
+
+    let mut non_corruption_failures = Vec::new();
+    let mut peer_a_corruption_failures = Vec::new();
+
+    // 1. Validate Lockstep golden reference itself (ref_a vs ref_b across 1..=end_tick).
+    let expected_len = end_tick as usize;
+    let mut ref_failures = Vec::new();
+    if ref_a.pid == ref_b.pid {
+        ref_failures.push("Lockstep reference peers did not run in separate OS processes".to_string());
+    }
+    if ref_a.final_state != "Ready" || ref_b.final_state != "Ready" {
+        ref_failures.push(format!(
+            "Lockstep reference not Ready: a={} b={}",
+            ref_a.final_state, ref_b.final_state
+        ));
+    }
+    if ref_a.error.is_some() || ref_b.error.is_some() {
+        ref_failures.push(format!(
+            "Lockstep reference peer error: a={:?} b={:?}",
+            ref_a.error, ref_b.error
+        ));
+    }
+    if ref_ticks_a.len() != expected_len || ref_ticks_b.len() != expected_len {
+        ref_failures.push(format!(
+            "Lockstep reference incomplete ticks: a={} b={} expected={expected_len}",
+            ref_ticks_a.len(),
+            ref_ticks_b.len()
+        ));
+    }
+    let mut golden_a_by_tick: BTreeMap<u64, &LockstepTickRecord> = BTreeMap::new();
+    let mut golden_b_by_tick: BTreeMap<u64, &LockstepTickRecord> = BTreeMap::new();
+    for (idx, (ra, rb)) in ref_ticks_a.iter().zip(ref_ticks_b.iter()).enumerate() {
+        let expected_t = (idx as u64) + 1;
+        if ra.gameplay_tick != expected_t
+            || rb.gameplay_tick != expected_t
+            || ra.state_hash != rb.state_hash
+            || ra.extended_state_hash != rb.extended_state_hash
+            || ra.extended_state_hash.is_empty()
+            || ra.inputs_by_player != rb.inputs_by_player
+            || ra.applied_orders != rb.applied_orders
+        {
+            ref_failures.push(format!(
+                "Lockstep reference diverged or non-contiguous at expected tick {expected_t} (a={}, b={})",
+                ra.gameplay_tick, rb.gameplay_tick
+            ));
+            break;
+        }
+        golden_a_by_tick.insert(ra.gameplay_tick, ra);
+        golden_b_by_tick.insert(rb.gameplay_tick, rb);
+    }
+    if ref_a.unit_contact_ticks == 0 || ref_a.unit_contact_ticks != ref_b.unit_contact_ticks {
+        ref_failures.push(format!(
+            "Lockstep reference expected real Avian contact > 0, got a={} b={}",
+            ref_a.unit_contact_ticks, ref_b.unit_contact_ticks
+        ));
+    }
+    if normalize_effect_tuples(ref_effects_a) != normalize_effect_tuples(ref_effects_b) {
+        ref_failures.push("Lockstep reference effects diverged between ref_a and ref_b".to_string());
+    }
+    let lockstep_ref_valid = ref_failures.is_empty() && golden_a_by_tick.len() == expected_len;
+    non_corruption_failures.extend(ref_failures);
+
+    // 2. Validate Rollback peers' connectivity, completion, roster, initial hash, traffic, drops.
+    let mut completion_failures = Vec::new();
+    if a.pid == b.pid {
+        completion_failures.push("Rollback peers did not run in separate OS processes".to_string());
+    }
+    if a.final_state != "Ready" || b.final_state != "Ready" {
+        completion_failures.push(format!(
+            "Rollback peers not Ready: a={} b={}",
+            a.final_state, b.final_state
+        ));
+    }
+    if a.error.is_some() || b.error.is_some() {
+        completion_failures.push(format!("Rollback peer error: a={:?} b={:?}", a.error, b.error));
+    }
+    if !a.ch1_handshake_complete || !b.ch1_handshake_complete || !a.p2p_started || !b.p2p_started {
+        completion_failures.push("Rollback ch1/P2PStart incomplete".to_string());
+    }
+    if a.p2p_start_tick.is_none()
+        || a.p2p_start_tick != b.p2p_start_tick
+        || a.p2p_start_tick == Some(0)
+    {
+        completion_failures.push(format!(
+            "Rollback start_tick invalid: a={:?} b={:?}",
+            a.p2p_start_tick, b.p2p_start_tick
+        ));
+    }
+    if a.roster != vec![1001, 1002] || b.roster != vec![1001, 1002] {
+        completion_failures.push(format!("Rollback roster mismatch: a={:?} b={:?}", a.roster, b.roster));
+    }
+    if a.initial_state_hash.is_none()
+        || a.initial_state_hash != b.initial_state_hash
+        || a.initial_state_hash != ref_a.initial_state_hash
+    {
+        completion_failures.push(format!(
+            "initial_state_hash mismatch across Lockstep/Rollback: ref={:?} a={:?} b={:?}",
+            ref_a.initial_state_hash, a.initial_state_hash, b.initial_state_hash
+        ));
+    }
+    if a.ch0_rx_packets == 0
+        || b.ch0_rx_packets == 0
+        || a.ch1_rx_messages < 2
+        || b.ch1_rx_messages < 2
+    {
+        completion_failures.push("Rollback missing real WebRTC ch0/ch1 traffic".to_string());
+    }
+    if a.lockstep_tick_records_dropped != 0
+        || b.lockstep_tick_records_dropped != 0
+        || a.rollback_corrections_dropped != 0
+        || a.confirmed_effects_dropped != 0
+        || b.confirmed_effects_dropped != 0
+        || a.history_overflow_count != 0
+        || b.history_overflow_count != 0
+    {
+        completion_failures.push(format!(
+            "unexpected dropped telemetry or history overflow: a_ticks_drop={} b_ticks_drop={} corr_drop={} eff_drop=({},{}) hist_ovf=({},{})",
+            a.lockstep_tick_records_dropped,
+            b.lockstep_tick_records_dropped,
+            a.rollback_corrections_dropped,
+            a.confirmed_effects_dropped,
+            b.confirmed_effects_dropped,
+            a.history_overflow_count,
+            b.history_overflow_count
+        ));
+    }
+    if a.confirmed_tick.is_none_or(|c| c < end_tick)
+        || b.confirmed_tick.is_none_or(|c| c < end_tick)
+    {
+        completion_failures.push(format!(
+            "incomplete confirmation at end_tick={end_tick}: a={:?} b={:?}",
+            a.confirmed_tick, b.confirmed_tick
+        ));
+    }
+
+    // Build first (initial non-replay) and final (last-written) tick maps per peer.
+    let mut first_a: BTreeMap<u64, &LockstepTickRecord> = BTreeMap::new();
+    let mut final_a: BTreeMap<u64, &LockstepTickRecord> = BTreeMap::new();
+    for rec in raw_ticks_a {
+        first_a.entry(rec.gameplay_tick).or_insert(rec);
+        final_a.insert(rec.gameplay_tick, rec);
+    }
+    let mut final_b: BTreeMap<u64, &LockstepTickRecord> = BTreeMap::new();
+    for rec in raw_ticks_b {
+        final_b.insert(rec.gameplay_tick, rec);
+    }
+    for t in 1..=end_tick {
+        if !final_a.contains_key(&t) || !final_b.contains_key(&t) {
+            completion_failures.push(format!(
+                "missing final tick record at tick {t} (a_present={} b_present={})",
+                final_a.contains_key(&t),
+                final_b.contains_key(&t)
+            ));
+            break;
+        }
+    }
+    let rollback_peers_completed = completion_failures.is_empty();
+    non_corruption_failures.extend(completion_failures);
+
+    // 3. Verify tick T was genuinely held AND delivered/released ONLY AFTER Peer A calculated T+2.
+    let mut delivery_failures = Vec::new();
+    let saw_delayed = delivery_a
+        .iter()
+        .any(|e| e.action == "delayed" && e.ticks.contains(&rollback_tick));
+    let saw_released = delivery_a
+        .iter()
+        .any(|e| e.action == "released" && e.ticks.contains(&rollback_tick));
+    if !saw_delayed || !saw_released {
+        delivery_failures.push(format!(
+            "expected delivery timeline delayed+released for tick {rollback_tick} on Peer A (delayed={saw_delayed}, released={saw_released})"
+        ));
+    }
+    let t_plus_2 = rollback_tick + 2;
+    let t_plus_2_wall_ms = first_a.get(&t_plus_2).map(|r| r.wall_ms);
+    let delivery_events_for_t: Vec<&FaultDeliveryEvent> = delivery_a
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.action.as_str(),
+                "delivered" | "released" | "reordered_released"
+            ) && e.ticks.contains(&rollback_tick)
+        })
+        .collect();
+    if delivery_events_for_t.is_empty() {
+        delivery_failures.push(format!(
+            "no delivered/released event observed for tick {rollback_tick} on Peer A"
+        ));
+    }
+    for ev in &delivery_events_for_t {
+        if ev.local_calc_tick < t_plus_2 {
+            delivery_failures.push(format!(
+                "tick {rollback_tick} was delivered/released prematurely at local_calc={} < T+2={t_plus_2} (action={}, wall_ms={})",
+                ev.local_calc_tick, ev.action, ev.wall_ms
+            ));
+            break;
+        }
+        if let Some(calc_wall_ms) = t_plus_2_wall_ms
+            && ev.wall_ms < calc_wall_ms
+        {
+            delivery_failures.push(format!(
+                "tick {rollback_tick} delivery wall_ms={} precedes Peer A calculation of T+2 wall_ms={calc_wall_ms}",
+                ev.wall_ms
+            ));
+            break;
+        }
+    }
+    let delivery_gated_after_t_plus_2 = delivery_failures.is_empty();
+    non_corruption_failures.extend(delivery_failures);
+
+    // 4. Prove real misprediction on Peer A in T..=T+2, no premature confirmation of T,
+    // and actual contact-outcome change in T..=T+2 vs Lockstep golden reference.
+    let mut prediction_failures = Vec::new();
+    let mut provisional_diverged_ticks = Vec::new();
+    for t in rollback_tick..=t_plus_2 {
+        if let (Some(prov), Some(gold)) = (first_a.get(&t), golden_a_by_tick.get(&t)) {
+            if prov.is_replay {
+                prediction_failures.push(format!(
+                    "first tick record at tick {t} was already marked is_replay=true (missing provisional calculation)"
+                ));
+            }
+            if prov.confirmed_tick.is_some_and(|c| c >= rollback_tick) {
+                prediction_failures.push(format!(
+                    "premature confirmation during prediction at tick {t}: confirmed_tick={:?} >= T={rollback_tick}",
+                    prov.confirmed_tick
+                ));
+            }
+            if !prov.is_provisional {
+                prediction_failures.push(format!(
+                    "expected tick {t} to be initially calculated provisionally on Peer A"
+                ));
+            }
+            if prov.state_hash != gold.state_hash
+                || prov.extended_state_hash != gold.extended_state_hash
+            {
+                provisional_diverged_ticks.push(t);
+            }
+        } else {
+            prediction_failures.push(format!(
+                "missing provisional tick record at tick {t} on Peer A (total raw records={})",
+                raw_ticks_a.len()
+            ));
+        }
+    }
+    if provisional_diverged_ticks.is_empty() {
+        prediction_failures.push(format!(
+            "no prediction divergence observed on Peer A in {rollback_tick}..={t_plus_2}"
+        ));
+    }
+    let provisional_contact_at_t_plus_2 = first_a.get(&t_plus_2).map(|r| r.unit_contact_ticks);
+    let golden_contact_at_t_plus_2 = golden_a_by_tick.get(&t_plus_2).map(|r| r.unit_contact_ticks);
+    if provisional_contact_at_t_plus_2.is_none()
+        || golden_contact_at_t_plus_2.is_none()
+        || provisional_contact_at_t_plus_2 == golden_contact_at_t_plus_2
+    {
+        prediction_failures.push(format!(
+            "contact outcome did not change in T..=T+2 (predicted_contacts@T+2={provisional_contact_at_t_plus_2:?} vs golden_contacts@T+2={golden_contact_at_t_plus_2:?})"
+        ));
+    }
+    let prediction_diverged_and_contact_changed = prediction_failures.is_empty();
+    non_corruption_failures.extend(prediction_failures);
+
+    // 5. Prove real stock Lightyear rollback occurred: matching correction record, continuous
+    // `is_replay == true` records in `raw_ticks_a` AFTER initial non-replay records covering the
+    // full replay range with monotonically increasing real sim/physics counters (detects skipped
+    // replay EVEN IF final hashes happen to match!).
+    let mut replay_failures = Vec::new();
+    let matching_corr = corrections_a.iter().find(|c| {
+        c.restore_tick < rollback_tick
+            && c.replay_from_tick == c.restore_tick.saturating_add(1)
+            && c.replay_from_tick <= rollback_tick
+            && c.replay_to_tick >= t_plus_2
+            && c.replayed_ticks == c.replay_to_tick - c.replay_from_tick + 1
+            && c.replayed_ticks >= 3
+    });
+    if a.rollback_count == 0 || a.total_replayed_ticks < 3 || matching_corr.is_none() {
+        replay_failures.push(format!(
+            "expected real rollback restoring <= T-1 ({}) and replaying T..>=T+2 ({rollback_tick}..={t_plus_2}), got rollback_count={} total_replayed={} corrections={corrections_a:?}",
+            rollback_tick - 1,
+            a.rollback_count,
+            a.total_replayed_ticks
+        ));
+    } else if let Some(corr) = matching_corr {
+        if corr.pre_rollback_state_hash == corr.post_rollback_state_hash {
+            replay_failures.push("rollback pre/post state hash did not change".to_string());
+        }
+        if corr.pre_rollback_contact_ticks == corr.post_rollback_contact_ticks {
+            replay_failures.push(format!(
+                "rollback did not restore Avian collision stats (pre={} post={})",
+                corr.pre_rollback_contact_ticks, corr.post_rollback_contact_ticks
+            ));
+        }
+        if corr.cancelled_speculative_events.is_empty() {
+            replay_failures.push(
+                "expected rollback to cancel at least one false speculative event (Task 1.6.5)"
+                    .to_string(),
+            );
+        }
+
+        // Verify continuous actual `is_replay == true` sequence in `raw_ticks_a` covering
+        // `corr.replay_from_tick..=corr.replay_to_tick` AFTER initial calculation of `replay_to_tick`,
+        // with strictly increasing real `sim_unit_steps` and `sim_physics_steps` (+1 per tick).
+        let expected_range: Vec<u64> = (corr.replay_from_tick..=corr.replay_to_tick).collect();
+        let initial_to_idx = raw_ticks_a
+            .iter()
+            .position(|r| !r.is_replay && r.gameplay_tick == corr.replay_to_tick);
+        let mut found_contiguous_replay = false;
+        if let Some(after_idx) = initial_to_idx {
+            let tail = &raw_ticks_a[(after_idx + 1)..];
+            let range_len = expected_range.len();
+            if tail.len() >= range_len {
+                for start in 0..=(tail.len() - range_len) {
+                    let window = &tail[start..(start + range_len)];
+                    let ticks_ok = window
+                        .iter()
+                        .zip(&expected_range)
+                        .all(|(rec, &exp_t)| rec.is_replay && rec.gameplay_tick == exp_t);
+                    let counters_ok = window.windows(2).all(|pair| {
+                        pair[1].sim_unit_steps == pair[0].sim_unit_steps + 1
+                            && pair[1].sim_physics_steps == pair[0].sim_physics_steps + 1
+                    }) && window[0].sim_unit_steps > raw_ticks_a[after_idx].sim_unit_steps
+                        && window[0].sim_physics_steps > raw_ticks_a[after_idx].sim_physics_steps;
+                    if ticks_ok && counters_ok {
+                        found_contiguous_replay = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !found_contiguous_replay {
+            replay_failures.push(format!(
+                "missing continuous real is_replay sequence with +1 sim/physics steps for {}..={} in peer_a_ticks.jsonl",
+                corr.replay_from_tick, corr.replay_to_tick
+            ));
+        }
+        if a.sim_unit_steps < end_tick + a.total_replayed_ticks
+            || a.sim_physics_steps < end_tick + a.total_replayed_ticks
+        {
+            replay_failures.push(format!(
+                "Peer A real sim/physics step counters ({},{}) are below end_tick({end_tick}) + total_replayed_ticks({})",
+                a.sim_unit_steps, a.sim_physics_steps, a.total_replayed_ticks
+            ));
+        }
+    }
+    let replay_verified = replay_failures.is_empty();
+    non_corruption_failures.extend(replay_failures);
+
+    // 6. Verify final `inputs_by_player` & `applied_orders` across ALL FOUR journals for 1..=END,
+    // plus separate Peer B vs golden integrity and Peer A vs golden/B parity.
+    let mut inputs_orders_failures = Vec::new();
+    let mut peer_b_failures = Vec::new();
+    let mut final_hash_matches = 0usize;
+    let mut final_ext_matches = 0usize;
+    let mut max_pos_diff_m = 0.0f32;
+    let mut peer_a_first_diff: Option<FirstDiffArtifact> = None;
+    let mut peer_a_matched_golden_before_t = true;
+
+    for t in 1..=end_tick {
+        let (Some(ra), Some(rb), Some(rga), Some(rgb)) = (
+            final_a.get(&t),
+            final_b.get(&t),
+            golden_a_by_tick.get(&t),
+            golden_b_by_tick.get(&t),
+        ) else {
+            break;
+        };
+
+        if ra.inputs_by_player != rga.inputs_by_player
+            || rb.inputs_by_player != rga.inputs_by_player
+            || rgb.inputs_by_player != rga.inputs_by_player
+        {
+            inputs_orders_failures.push(format!(
+                "inputs_by_player mismatch across the 4 journals at tick {t}"
+            ));
+            break;
+        }
+        if ra.applied_orders != rga.applied_orders
+            || rb.applied_orders != rga.applied_orders
+            || rgb.applied_orders != rga.applied_orders
+        {
+            inputs_orders_failures.push(format!(
+                "applied_orders mismatch across the 4 journals at tick {t}"
+            ));
+            break;
+        }
+
+        let b_base_eq = rb.state_hash == rga.state_hash;
+        let b_ext_eq = !rb.extended_state_hash.is_empty()
+            && rb.extended_state_hash == rga.extended_state_hash;
+        if (!b_base_eq || !b_ext_eq) && peer_b_failures.is_empty() {
+            peer_b_failures.push(format!(
+                "Peer B diverged from Lockstep golden at tick {t} (b_hash={} g_hash={})",
+                rb.state_hash, rga.state_hash
+            ));
+        }
+
+        let diff_ab = max_snapshot_pos_diff(&ra.snapshot, &rb.snapshot);
+        let diff_ag = max_snapshot_pos_diff(&ra.snapshot, &rga.snapshot);
+        let pos_diff = diff_ab.max(diff_ag);
+        max_pos_diff_m = max_pos_diff_m.max(pos_diff);
+
+        let a_base_eq = ra.state_hash == rga.state_hash && ra.state_hash == rb.state_hash;
+        let a_ext_eq = !ra.extended_state_hash.is_empty()
+            && ra.extended_state_hash == rga.extended_state_hash
+            && ra.extended_state_hash == rb.extended_state_hash;
+
+        if a_base_eq {
+            final_hash_matches += 1;
+        }
+        if a_ext_eq {
+            final_ext_matches += 1;
+        }
+        if !a_base_eq || !a_ext_eq {
+            if t < rollback_tick {
+                peer_a_matched_golden_before_t = false;
+            }
+            if peer_a_first_diff.is_none() {
+                peer_a_first_diff = Some(FirstDiffArtifact {
+                    gameplay_tick: t,
+                    peer_a_hash: format!("{} / ext:{}", ra.state_hash, ra.extended_state_hash),
+                    peer_b_hash: format!(
+                        "b:{} / g:{} / ext_b:{} / ext_g:{}",
+                        rb.state_hash,
+                        rga.state_hash,
+                        rb.extended_state_hash,
+                        rga.extended_state_hash
+                    ),
+                    max_pos_diff_m: pos_diff,
+                    peer_a_inputs: ra.inputs_by_player.clone(),
+                    peer_b_inputs: rga.inputs_by_player.clone(),
+                    peer_a_snapshot: ra.snapshot.clone(),
+                    peer_b_snapshot: rga.snapshot.clone(),
+                });
+            }
+        }
+    }
+
+    let inputs_and_orders_all_four_matched = inputs_orders_failures.is_empty()
+        && lockstep_ref_valid
+        && rollback_peers_completed;
+    non_corruption_failures.extend(inputs_orders_failures);
+
+    if let Some(diff) = &peer_a_first_diff {
+        peer_a_corruption_failures.push(format!(
+            "confirmed state/extended hash divergence at tick {} (max_pos_diff={:.6}m)",
+            diff.gameplay_tick, diff.max_pos_diff_m
+        ));
+    }
+
+    // 7. Exact-once confirmed OrderApplied + Task 1.6.5 confirmed effects & contact parity.
+    let norm_ref = normalize_effect_tuples(ref_effects_a);
+    let norm_a = normalize_effect_tuples(effects_a);
+    let norm_b = normalize_effect_tuples(effects_b);
+    if norm_b != norm_ref {
+        peer_b_failures.push(format!(
+            "Peer B confirmed effects mismatch vs Lockstep golden (ref={} b={})",
+            norm_ref.len(),
+            norm_b.len()
+        ));
+    }
+    if b.unit_contact_ticks != ref_a.unit_contact_ticks {
+        peer_b_failures.push(format!(
+            "Peer B final Avian contact ticks mismatch vs golden: golden={} b={}",
+            ref_a.unit_contact_ticks, b.unit_contact_ticks
+        ));
+    }
+
+    for &(player, order_id) in &[
+        (1001u64, 101u64),
+        (1001, 102),
+        (1001, 103),
+        (1002, 201),
+        (1002, 202),
+        (1002, 203),
+        (1002, 204),
+        (1002, 205),
+    ] {
+        let count_a = effects_a
+            .iter()
+            .filter(|e| {
+                e.source == player
+                    && matches!(e.effect, GameEffectKind::OrderApplied { order_id: id, .. } if id == order_id)
+            })
+            .count();
+        let count_b = effects_b
+            .iter()
+            .filter(|e| {
+                e.source == player
+                    && matches!(e.effect, GameEffectKind::OrderApplied { order_id: id, .. } if id == order_id)
+            })
+            .count();
+        if count_b != 1 {
+            peer_b_failures.push(format!(
+                "Peer B order ({player},{order_id}) confirmed effect count must be 1, got {count_b}"
+            ));
+        }
+        if count_a != 1 {
+            // OrderApplied count MUST still be exact-once even under velocity corruption!
+            non_corruption_failures.push(format!(
+                "Peer A order ({player},{order_id}) confirmed effect count must be 1, got {count_a}"
+            ));
+        }
+    }
+
+    let peer_b_matched_golden_all_ticks =
+        peer_b_failures.is_empty() && lockstep_ref_valid && rollback_peers_completed;
+    non_corruption_failures.extend(peer_b_failures);
+
+    if norm_a != norm_ref {
+        // Under velocity corruption on Peer A, downstream UnitContact effects after T may
+        // legitimately differ while OrderApplied effects remain exact-once.
+        peer_a_corruption_failures.push(format!(
+            "Peer A confirmed effects mismatch vs Lockstep golden (ref={} a={})",
+            norm_ref.len(),
+            norm_a.len()
+        ));
+    }
+    if a.unit_contact_ticks != ref_a.unit_contact_ticks {
+        peer_a_corruption_failures.push(format!(
+            "Peer A final Avian contact ticks mismatch vs golden: golden={} a={}",
+            ref_a.unit_contact_ticks, a.unit_contact_ticks
+        ));
+    }
+
+    let mut all_failures = non_corruption_failures.clone();
+    all_failures.extend(peer_a_corruption_failures);
+    let normal_passed = all_failures.is_empty();
+
+    let summary = RollbackVerificationSummary {
+        scenario: scenario_id.to_string(),
+        passed: normal_passed,
+        seed,
+        tick_rate_hz,
+        input_delay_ticks,
+        prediction_window_ticks,
+        rollback_tick,
+        end_tick,
+        peer_a_pid: a.pid,
+        peer_b_pid: b.pid,
+        p2p_start_tick: a.p2p_start_tick,
+        substep_count: a.substep_count,
+        provisional_diverged_ticks: provisional_diverged_ticks.clone(),
+        provisional_contact_at_t_plus_2,
+        golden_contact_at_t_plus_2,
+        peer_a_rollback_count: a.rollback_count,
+        peer_a_replayed_ticks: a.total_replayed_ticks,
+        peer_a_max_rollback_depth: a.max_rollback_depth,
+        peer_a_max_rollback_duration_us: a.max_rollback_duration_us,
+        peer_a_max_confirm_latency_ms: a.max_confirm_latency_ms,
+        peer_a_cancelled_speculative_events: a.cancelled_speculative_event_count,
+        inputs_and_orders_all_four_matched,
+        delivery_gated_after_t_plus_2,
+        replay_verified,
+        peer_b_matched_golden_all_ticks,
+        peer_a_matched_golden_before_t,
+        final_bit_exact_matches: final_hash_matches,
+        final_extended_hash_matches: final_ext_matches,
+        max_pos_diff_m,
+        golden_unit_contact_ticks: ref_a.unit_contact_ticks,
+        peer_a_unit_contact_ticks: a.unit_contact_ticks,
+        peer_b_unit_contact_ticks: b.unit_contact_ticks,
+        first_diff: peer_a_first_diff.clone(),
+        failures: all_failures.clone(),
+    };
+
+    let detail = format!(
+        "pids=({},{}) T={rollback_tick} W={prediction_window_ticks} prov_div={provisional_diverged_ticks:?} contact@T+2=({provisional_contact_at_t_plus_2:?}->{golden_contact_at_t_plus_2:?}) rollbacks={} replayed={} max_dur={}us max_conf_lat={}ms cancelled_spec={} hash_eq={}/{end_tick} ext_eq={}/{end_tick} contacts=({},{},gold={})",
+        a.pid,
+        b.pid,
+        a.rollback_count,
+        a.total_replayed_ticks,
+        a.max_rollback_duration_us,
+        a.max_confirm_latency_ms,
+        a.cancelled_speculative_event_count,
+        final_hash_matches,
+        final_ext_matches,
+        a.unit_contact_ticks,
+        b.unit_contact_ticks,
+        ref_a.unit_contact_ticks
+    );
+
+    Rollback01Evaluation {
+        normal_passed,
+        lockstep_ref_valid,
+        rollback_peers_completed,
+        delivery_gated_after_t_plus_2,
+        prediction_diverged_and_contact_changed,
+        replay_verified,
+        inputs_and_orders_all_four_matched,
+        peer_b_matched_golden_all_ticks,
+        peer_a_matched_golden_before_t,
+        peer_a_first_diff,
+        non_corruption_failures,
+        all_failures,
+        summary,
+        detail,
+    }
+}
+
+/// Structured negative-control verdict (zero text-matching `contains` heuristics):
+/// Passes ONLY when the unmodified verifier rejected the run strictly because Peer A
+/// diverged at exact tick `T = rollback_tick` after a real verified rollback, while
+/// Lockstep reference, Peer B, all 4 input/order logs, delivery gating, and completion
+/// remained 100% intact. Expected secondary contact/effect diffs on Peer A after `T` are allowed.
+fn evaluate_rollback_01_neg(eval: &Rollback01Evaluation) -> (bool, String) {
+    let target_t = eval.summary.rollback_tick;
+    let first_diff_tick = eval.peer_a_first_diff.as_ref().map(|d| d.gameplay_tick);
+    let mut neg_problems = Vec::new();
+
+    if eval.normal_passed {
+        neg_problems.push(
+            "unmodified verifier unexpectedly PASSED despite velocity corruption".to_string(),
+        );
+    }
+    if !eval.lockstep_ref_valid {
+        neg_problems.push("Lockstep golden reference was not intact".to_string());
+    }
+    if !eval.rollback_peers_completed {
+        neg_problems.push("Rollback run was incomplete or had dropped/missing data".to_string());
+    }
+    if !eval.delivery_gated_after_t_plus_2 {
+        neg_problems.push("delivery gating of tick T until T+2 did not hold".to_string());
+    }
+    if !eval.prediction_diverged_and_contact_changed {
+        neg_problems.push("prediction misprediction/contact change did not occur".to_string());
+    }
+    if !eval.replay_verified {
+        neg_problems.push("real rollback restore & replay did not verify".to_string());
+    }
+    if !eval.inputs_and_orders_all_four_matched {
+        neg_problems.push("inputs_by_player / applied_orders did not match across all 4 journals".to_string());
+    }
+    if !eval.peer_b_matched_golden_all_ticks {
+        neg_problems.push("Peer B did not remain 100% intact against Lockstep golden".to_string());
+    }
+    if !eval.peer_a_matched_golden_before_t {
+        neg_problems.push(format!("Peer A diverged BEFORE target tick T={target_t}"));
+    }
+    if first_diff_tick != Some(target_t) {
+        neg_problems.push(format!(
+            "expected structured first_diff at exact tick T={target_t}, got {first_diff_tick:?}"
+        ));
+    }
+    if !eval.non_corruption_failures.is_empty() {
+        neg_problems.push(format!(
+            "unexpected non-corruption failures: {}",
+            eval.non_corruption_failures.join("; ")
+        ));
+    }
+
+    if neg_problems.is_empty() {
+        let pos_diff = eval
+            .peer_a_first_diff
+            .as_ref()
+            .map_or(0.0, |d| d.max_pos_diff_m);
+        (
+            true,
+            format!(
+                "NEGATIVE CONTROL VERIFIED (structured first_diff=Some({target_t}), max_pos_diff={pos_diff:.6}m, golden&B intact, real rollback verified) | {}",
+                eval.detail
+            ),
+        )
+    } else {
+        (
+            false,
+            format!(
+                "NEGATIVE CONTROL REJECTED: {} | {}",
+                neg_problems.join("; "),
+                eval.detail
+            ),
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3356,6 +4143,23 @@ fn run_rollback_01(
     } else {
         "lightyear-rollback01"
     };
+
+    let prediction_window = match validate_rollback_scenario_window(scen_id, opts.prediction_window_ticks) {
+        Ok(w) => w,
+        Err(detail) => {
+            return LightyearScenarioResult {
+                id: scen_id.to_string(),
+                name: scen_name.to_string(),
+                iteration,
+                passed: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+                sync_mode: "rollback".to_string(),
+                detail,
+                peer_reports: Vec::new(),
+            };
+        }
+    };
+
     let scen_dir = iter_dir.join(if negative_control {
         "rollback01-neg"
     } else {
@@ -3368,7 +4172,6 @@ fn run_rollback_01(
 
     let tick_rate_hz = opts.tick_rate_hz;
     let input_delay_ticks = opts.input_delay_ticks;
-    let prediction_window = opts.prediction_window_ticks.max(4);
     let rollback_tick = 63u64;
     let end_tick = 120u64;
     let duration_ms = ((end_tick * 1000) / u64::from(tick_rate_hz.max(1))) + 12_000;
@@ -3579,7 +4382,7 @@ fn run_rollback_01(
     rb_b_child.write_logs(&rb_dir, "peer_b");
 
     // Step 3: Unmodified independent verifier operating strictly on disk artifacts.
-    let check = (|| -> Result<(String, Option<u64>), String> {
+    let eval_result = (|| -> Result<Rollback01Evaluation, String> {
         ref_wait_a?;
         ref_wait_b?;
         rb_wait_a?;
@@ -3592,6 +4395,10 @@ fn run_rollback_01(
         let ref_effects_a: Vec<GameEffectRecord> = read_json_vec(
             ref_paths_a.effects_json.as_ref().unwrap(),
             "ref_effects_a",
+        )?;
+        let ref_effects_b: Vec<GameEffectRecord> = read_json_vec(
+            ref_paths_b.effects_json.as_ref().unwrap(),
+            "ref_effects_b",
         )?;
 
         let a = read_peer_report(&rb_paths_a.output_json)?;
@@ -3609,441 +4416,64 @@ fn run_rollback_01(
         let effects_b: Vec<GameEffectRecord> =
             read_json_vec(rb_paths_b.effects_json.as_ref().unwrap(), "effects_b")?;
 
-        let mut failures = Vec::new();
-
-        // 3a. Validate Lockstep golden reference itself first (no broken reference!).
-        let expected_len = end_tick as usize;
-        if ref_a.final_state != "Ready" || ref_b.final_state != "Ready" {
-            failures.push(format!(
-                "Lockstep reference failed: a={} b={}",
-                ref_a.final_state, ref_b.final_state
-            ));
-        }
-        if ref_ticks_a.len() != expected_len || ref_ticks_b.len() != expected_len {
-            failures.push(format!(
-                "Lockstep reference incomplete ticks: a={} b={} expected={expected_len}",
-                ref_ticks_a.len(),
-                ref_ticks_b.len()
-            ));
-        }
-        let mut golden_by_tick: BTreeMap<u64, &LockstepTickRecord> = BTreeMap::new();
-        for (ra, rb) in ref_ticks_a.iter().zip(ref_ticks_b.iter()) {
-            if ra.gameplay_tick != rb.gameplay_tick
-                || ra.state_hash != rb.state_hash
-                || ra.extended_state_hash != rb.extended_state_hash
-                || ra.extended_state_hash.is_empty()
-            {
-                failures.push(format!(
-                    "Lockstep reference itself diverged at tick {}",
-                    ra.gameplay_tick
-                ));
-                break;
-            }
-            golden_by_tick.insert(ra.gameplay_tick, ra);
-        }
-        if ref_a.unit_contact_ticks == 0 || ref_a.unit_contact_ticks != ref_b.unit_contact_ticks {
-            failures.push(format!(
-                "Lockstep reference expected real Avian contact > 0, got a={} b={}",
-                ref_a.unit_contact_ticks, ref_b.unit_contact_ticks
-            ));
-        }
-
-        // 3b. Validate Rollback run basic connectivity, roster, initial hash, traffic.
-        if a.pid == b.pid {
-            failures.push("Rollback peers did not run in separate OS processes".to_string());
-        }
-        if a.final_state != "Ready" || b.final_state != "Ready" {
-            failures.push(format!(
-                "Rollback peers not Ready: a={} b={}",
-                a.final_state, b.final_state
-            ));
-        }
-        if a.error.is_some() || b.error.is_some() {
-            failures.push(format!("Rollback peer error: a={:?} b={:?}", a.error, b.error));
-        }
-        if !a.ch1_handshake_complete || !b.ch1_handshake_complete || !a.p2p_started || !b.p2p_started {
-            failures.push("Rollback ch1/P2PStart incomplete".to_string());
-        }
-        if a.p2p_start_tick.is_none() || a.p2p_start_tick != b.p2p_start_tick || a.p2p_start_tick == Some(0) {
-            failures.push(format!(
-                "Rollback start_tick invalid: a={:?} b={:?}",
-                a.p2p_start_tick, b.p2p_start_tick
-            ));
-        }
-        if a.roster != vec![1001, 1002] || b.roster != vec![1001, 1002] {
-            failures.push(format!("Rollback roster mismatch: a={:?} b={:?}", a.roster, b.roster));
-        }
-        if a.initial_state_hash.is_none()
-            || a.initial_state_hash != b.initial_state_hash
-            || a.initial_state_hash != ref_a.initial_state_hash
-        {
-            failures.push(format!(
-                "initial_state_hash mismatch across Lockstep/Rollback: ref={:?} a={:?} b={:?}",
-                ref_a.initial_state_hash, a.initial_state_hash, b.initial_state_hash
-            ));
-        }
-        if a.ch0_rx_packets == 0 || b.ch0_rx_packets == 0 || a.ch1_rx_messages < 2 || b.ch1_rx_messages < 2 {
-            failures.push("Rollback missing real WebRTC ch0/ch1 traffic".to_string());
-        }
-        if a.lockstep_tick_records_dropped != 0
-            || b.lockstep_tick_records_dropped != 0
-            || a.rollback_corrections_dropped != 0
-            || a.confirmed_effects_dropped != 0
-            || b.confirmed_effects_dropped != 0
-            || a.history_overflow_count != 0
-            || b.history_overflow_count != 0
-        {
-            failures.push(format!(
-                "unexpected dropped telemetry or history overflow: a_ticks_drop={} b_ticks_drop={} corr_drop={} eff_drop=({},{}) hist_ovf=({},{})",
-                a.lockstep_tick_records_dropped,
-                b.lockstep_tick_records_dropped,
-                a.rollback_corrections_dropped,
-                a.confirmed_effects_dropped,
-                b.confirmed_effects_dropped,
-                a.history_overflow_count,
-                b.history_overflow_count
-            ));
-        }
-
-        // 3c. Verify delivery injector held B->A tick T until local_calc >= T+2 and then released it.
-        let saw_delayed = delivery_a
-            .iter()
-            .any(|e| e.action == "delayed" && e.ticks.contains(&rollback_tick));
-        let saw_released = delivery_a
-            .iter()
-            .any(|e| e.action == "released" && e.ticks.contains(&rollback_tick));
-        if !saw_delayed || !saw_released {
-            failures.push(format!(
-                "expected delivery timeline delayed+released for tick {rollback_tick} on Peer A (delayed={saw_delayed}, released={saw_released})"
-            ));
-        }
-
-        // 3d. Build first (provisional) and final (post-replay) tick maps per peer.
-        let mut first_a: BTreeMap<u64, &LockstepTickRecord> = BTreeMap::new();
-        let mut final_a: BTreeMap<u64, &LockstepTickRecord> = BTreeMap::new();
-        for rec in &raw_ticks_a {
-            first_a.entry(rec.gameplay_tick).or_insert(rec);
-            final_a.insert(rec.gameplay_tick, rec);
-        }
-        let mut final_b: BTreeMap<u64, &LockstepTickRecord> = BTreeMap::new();
-        for rec in &raw_ticks_b {
-            final_b.insert(rec.gameplay_tick, rec);
-        }
-
-        // 3e. Prove real misprediction on Peer A in T..=T+2, no premature confirmation of T,
-        // and actual contact-outcome change in T..=T+2 vs Lockstep golden reference.
-        let mut provisional_diverged_ticks = Vec::new();
-        for t in rollback_tick..=(rollback_tick + 2) {
-            if let (Some(prov), Some(gold)) = (first_a.get(&t), golden_by_tick.get(&t)) {
-                if prov.confirmed_tick.is_some_and(|c| c >= rollback_tick) {
-                    failures.push(format!(
-                        "premature confirmation during prediction at tick {t}: confirmed_tick={:?} >= T={rollback_tick}",
-                        prov.confirmed_tick
-                    ));
-                }
-                if !prov.is_provisional {
-                    failures.push(format!(
-                        "expected tick {t} to be initially calculated provisionally on Peer A"
-                    ));
-                }
-                if prov.state_hash != gold.state_hash || prov.extended_state_hash != gold.extended_state_hash {
-                    provisional_diverged_ticks.push(t);
-                }
-            } else {
-                failures.push(format!(
-                    "missing provisional tick record at tick {t} on Peer A (total raw records={})",
-                    raw_ticks_a.len()
-                ));
-            }
-        }
-        if provisional_diverged_ticks.is_empty() {
-            failures.push(format!(
-                "no prediction divergence observed on Peer A in {}..={}",
-                rollback_tick,
-                rollback_tick + 2
-            ));
-        }
-
-        let provisional_contact_at_t_plus_2 = first_a
-            .get(&(rollback_tick + 2))
-            .map(|r| r.unit_contact_ticks);
-        let golden_contact_at_t_plus_2 = golden_by_tick
-            .get(&(rollback_tick + 2))
-            .map(|r| r.unit_contact_ticks);
-        if provisional_contact_at_t_plus_2.is_none()
-            || golden_contact_at_t_plus_2.is_none()
-            || provisional_contact_at_t_plus_2 == golden_contact_at_t_plus_2
-        {
-            failures.push(format!(
-                "contact outcome did not change in T..=T+2 (predicted_contacts@T+2={provisional_contact_at_t_plus_2:?} vs golden_contacts@T+2={golden_contact_at_t_plus_2:?})"
-            ));
-        }
-
-        // 3f. Prove real stock Lightyear rollback occurred, restored T-1, replayed T..>=T+2,
-        // and cancelled false speculative contact event(s).
-        let matching_corr = corrections_a.iter().find(|c| {
-            c.restore_tick < rollback_tick
-                && c.replay_from_tick <= rollback_tick
-                && c.replay_to_tick >= rollback_tick + 2
-                && c.replayed_ticks >= 3
-        });
-        if a.rollback_count == 0 || matching_corr.is_none() {
-            failures.push(format!(
-                "expected real rollback restoring <= T-1 ({}) and replaying T..>=T+2 ({}..={}), got rollback_count={} corrections={corrections_a:?}",
-                rollback_tick - 1,
-                rollback_tick,
-                rollback_tick + 2,
-                a.rollback_count
-            ));
-        } else if let Some(corr) = matching_corr {
-            if corr.pre_rollback_state_hash == corr.post_rollback_state_hash {
-                failures.push("rollback pre/post state hash did not change".to_string());
-            }
-            if corr.pre_rollback_contact_ticks == corr.post_rollback_contact_ticks {
-                failures.push(format!(
-                    "rollback did not restore Avian collision stats (pre={} post={})",
-                    corr.pre_rollback_contact_ticks, corr.post_rollback_contact_ticks
-                ));
-            }
-            if corr.cancelled_speculative_events.is_empty() {
-                failures.push(
-                    "expected rollback to cancel at least one false speculative event (Task 1.6.5)"
-                        .to_string(),
-                );
-            }
-        }
-
-        // 3g. Verify every single final confirmed tick 1..=END matches bit-for-bit across
-        // Peer A, Peer B, AND Lockstep golden reference (both ArenaSnapshot hash and Extended hash).
-        if a.confirmed_tick.is_none_or(|c| c < end_tick)
-            || b.confirmed_tick.is_none_or(|c| c < end_tick)
-        {
-            failures.push(format!(
-                "incomplete confirmation at end_tick={end_tick}: a={:?} b={:?}",
-                a.confirmed_tick, b.confirmed_tick
-            ));
-        }
-        let mut final_hash_matches = 0usize;
-        let mut final_ext_matches = 0usize;
-        let mut max_pos_diff_m = 0.0f32;
-        let mut first_diff: Option<FirstDiffArtifact> = None;
-
-        for t in 1..=end_tick {
-            let (Some(ra), Some(rb), Some(rg)) =
-                (final_a.get(&t), final_b.get(&t), golden_by_tick.get(&t))
-            else {
-                failures.push(format!(
-                    "missing final tick record at tick {t} (a_present={} b_present={} golden_present={})",
-                    final_a.contains_key(&t),
-                    final_b.contains_key(&t),
-                    golden_by_tick.contains_key(&t)
-                ));
-                break;
-            };
-            let diff_ab = max_snapshot_pos_diff(&ra.snapshot, &rb.snapshot);
-            let diff_ag = max_snapshot_pos_diff(&ra.snapshot, &rg.snapshot);
-            let pos_diff = diff_ab.max(diff_ag);
-            max_pos_diff_m = max_pos_diff_m.max(pos_diff);
-
-            let base_eq = ra.state_hash == rb.state_hash && ra.state_hash == rg.state_hash;
-            let ext_eq = !ra.extended_state_hash.is_empty()
-                && ra.extended_state_hash == rb.extended_state_hash
-                && ra.extended_state_hash == rg.extended_state_hash;
-            if base_eq {
-                final_hash_matches += 1;
-            }
-            if ext_eq {
-                final_ext_matches += 1;
-            }
-            if (!base_eq || !ext_eq) && first_diff.is_none() {
-                first_diff = Some(FirstDiffArtifact {
-                    gameplay_tick: t,
-                    peer_a_hash: format!("{} / ext:{}", ra.state_hash, ra.extended_state_hash),
-                    peer_b_hash: format!(
-                        "b:{} / g:{} / ext_b:{} / ext_g:{}",
-                        rb.state_hash, rg.state_hash, rb.extended_state_hash, rg.extended_state_hash
-                    ),
-                    max_pos_diff_m: pos_diff,
-                    peer_a_inputs: ra.inputs_by_player.clone(),
-                    peer_b_inputs: rg.inputs_by_player.clone(),
-                    peer_a_snapshot: ra.snapshot.clone(),
-                    peer_b_snapshot: rg.snapshot.clone(),
-                });
-            }
-        }
-
-        if let Some(diff) = &first_diff {
-            failures.push(format!(
-                "confirmed state/extended hash divergence at tick {} (max_pos_diff={:.6}m)",
-                diff.gameplay_tick, diff.max_pos_diff_m
-            ));
-            if let Ok(text) = serde_json::to_string_pretty(diff) {
-                let _ = fs::write(scen_dir.join("first_diff.json"), text);
-            }
-        }
-
-        // 3h. Exact-once confirmed OrderApplied + Task 1.6.5 confirmed effects parity.
-        let normalize_effects = |src: &[GameEffectRecord]| -> Vec<(u64, PlayerId, u32, String)> {
-            src.iter()
-                .map(|e| {
-                    (
-                        e.tick,
-                        e.source,
-                        e.seq,
-                        serde_json::to_string(&e.effect).unwrap_or_default(),
-                    )
-                })
-                .collect()
-        };
-        let norm_ref = normalize_effects(&ref_effects_a);
-        let norm_a = normalize_effects(&effects_a);
-        let norm_b = normalize_effects(&effects_b);
-        if norm_a != norm_ref || norm_b != norm_ref {
-            failures.push(format!(
-                "confirmed effects mismatch vs Lockstep golden (ref={} a={} b={})",
-                norm_ref.len(),
-                norm_a.len(),
-                norm_b.len()
-            ));
-        }
-        for &(player, order_id) in &[
-            (1001u64, 101u64),
-            (1001, 102),
-            (1001, 103),
-            (1002, 201),
-            (1002, 202),
-            (1002, 203),
-            (1002, 204),
-            (1002, 205),
-        ] {
-            let count_a = effects_a
-                .iter()
-                .filter(|e| {
-                    e.source == player
-                        && matches!(e.effect, GameEffectKind::OrderApplied { order_id: id, .. } if id == order_id)
-                })
-                .count();
-            let count_b = effects_b
-                .iter()
-                .filter(|e| {
-                    e.source == player
-                        && matches!(e.effect, GameEffectKind::OrderApplied { order_id: id, .. } if id == order_id)
-                })
-                .count();
-            if count_a != 1 || count_b != 1 {
-                failures.push(format!(
-                    "order ({player},{order_id}) confirmed effect count must be 1 on both peers, got a={count_a} b={count_b}"
-                ));
-            }
-        }
-        if a.unit_contact_ticks != ref_a.unit_contact_ticks
-            || b.unit_contact_ticks != ref_a.unit_contact_ticks
-        {
-            failures.push(format!(
-                "final Avian contact ticks mismatch vs golden: golden={} a={} b={}",
-                ref_a.unit_contact_ticks, a.unit_contact_ticks, b.unit_contact_ticks
-            ));
-        }
-
-        let summary_struct = RollbackVerificationSummary {
-            scenario: scen_id.to_string(),
-            passed: failures.is_empty(),
+        let eval = evaluate_rollback_01(&Rollback01VerificationInput {
+            scenario_id: scen_id,
             seed: opts.seed,
             tick_rate_hz,
             input_delay_ticks,
             prediction_window_ticks: prediction_window,
             rollback_tick,
             end_tick,
-            peer_a_pid: a.pid,
-            peer_b_pid: b.pid,
-            p2p_start_tick: a.p2p_start_tick,
-            substep_count: a.substep_count,
-            provisional_diverged_ticks: provisional_diverged_ticks.clone(),
-            provisional_contact_at_t_plus_2,
-            golden_contact_at_t_plus_2,
-            peer_a_rollback_count: a.rollback_count,
-            peer_a_replayed_ticks: a.total_replayed_ticks,
-            peer_a_max_rollback_depth: a.max_rollback_depth,
-            peer_a_max_rollback_duration_us: a.max_rollback_duration_us,
-            peer_a_max_confirm_latency_ms: a.max_confirm_latency_ms,
-            peer_a_cancelled_speculative_events: a.cancelled_speculative_event_count,
-            final_bit_exact_matches: final_hash_matches,
-            final_extended_hash_matches: final_ext_matches,
-            max_pos_diff_m,
-            golden_unit_contact_ticks: ref_a.unit_contact_ticks,
-            peer_a_unit_contact_ticks: a.unit_contact_ticks,
-            peer_b_unit_contact_ticks: b.unit_contact_ticks,
-            first_diff: first_diff.clone(),
-            failures: failures.clone(),
-        };
-        if let Ok(text) = serde_json::to_string_pretty(&summary_struct) {
+            ref_a: &ref_a,
+            ref_b: &ref_b,
+            ref_ticks_a: &ref_ticks_a,
+            ref_ticks_b: &ref_ticks_b,
+            ref_effects_a: &ref_effects_a,
+            ref_effects_b: &ref_effects_b,
+            peer_a: &a,
+            peer_b: &b,
+            raw_ticks_a: &raw_ticks_a,
+            raw_ticks_b: &raw_ticks_b,
+            delivery_a: &delivery_a,
+            corrections_a: &corrections_a,
+            effects_a: &effects_a,
+            effects_b: &effects_b,
+        });
+
+        if let Some(diff) = &eval.peer_a_first_diff
+            && let Ok(text) = serde_json::to_string_pretty(diff)
+        {
+            let _ = fs::write(scen_dir.join("first_diff.json"), text);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(&eval.summary) {
             let _ = fs::write(scen_dir.join("verification.json"), text);
         }
 
-        let detail = format!(
-            "pids=({},{}) T={rollback_tick} W={prediction_window} prov_div={provisional_diverged_ticks:?} contact@T+2=({provisional_contact_at_t_plus_2:?}->{golden_contact_at_t_plus_2:?}) rollbacks={} replayed={} max_dur={}us max_conf_lat={}ms cancelled_spec={} hash_eq={}/{end_tick} ext_eq={}/{end_tick} contacts=({},{},gold={})",
-            a.pid,
-            b.pid,
-            a.rollback_count,
-            a.total_replayed_ticks,
-            a.max_rollback_duration_us,
-            a.max_confirm_latency_ms,
-            a.cancelled_speculative_event_count,
-            final_hash_matches,
-            final_ext_matches,
-            a.unit_contact_ticks,
-            b.unit_contact_ticks,
-            ref_a.unit_contact_ticks
-        );
-
         peer_reports.push(a);
         peer_reports.push(b);
-
-        let first_diff_tick = first_diff.map(|d| d.gameplay_tick);
-        if failures.is_empty() {
-            Ok((detail, first_diff_tick))
-        } else {
-            Err(format!(
-                "{} | {} (first_diff_tick={:?})",
-                failures.join("; "),
-                detail,
-                first_diff_tick
-            ))
-        }
+        Ok(eval)
     })();
 
-    let (passed, detail) = if negative_control {
-        // For mandatory Negative Control, the UNMODIFIED verifier above MUST FAIL by detecting
-        // state/extended divergence specifically at expected tick T = rollback_tick (NOT crash/timeout)!
-        match check {
-            Ok((s, _)) => (
-                false,
-                format!("NEGATIVE CONTROL FAILED: unmodified verifier unexpectedly passed despite velocity corruption! | {s}"),
-            ),
-            Err(err_msg) => {
-                let expected_marker =
-                    format!("confirmed state/extended hash divergence at tick {rollback_tick}");
-                let detected_at_expected = err_msg.contains(&expected_marker);
-                let had_startup_or_timeout = err_msg.contains("hung and was killed")
-                    || err_msg.contains("exited with")
-                    || err_msg.contains("not Ready");
-                if detected_at_expected && !had_startup_or_timeout {
-                    (
-                        true,
-                        format!("NEGATIVE CONTROL DETECTED EXPECTED DIVERGENCE at tick {rollback_tick}: {err_msg}"),
-                    )
-                } else {
-                    (
-                        false,
-                        format!("NEGATIVE CONTROL FAILED (expected clean divergence detection at tick {rollback_tick}): {err_msg}"),
-                    )
-                }
+    let (passed, detail) = match eval_result {
+        Err(infra_err) => (
+            false,
+            if negative_control {
+                format!("NEGATIVE CONTROL REJECTED (process/artifact error, not divergence): {infra_err}")
+            } else {
+                infra_err
+            },
+        ),
+        Ok(eval) => {
+            if negative_control {
+                evaluate_rollback_01_neg(&eval)
+            } else if eval.normal_passed {
+                (true, eval.detail)
+            } else {
+                (
+                    false,
+                    format!("{} | {}", eval.all_failures.join("; "), eval.detail),
+                )
             }
-        }
-    } else {
-        match check {
-            Ok((s, _)) => (true, s),
-            Err(e) => (false, e),
         }
     };
 
@@ -4067,14 +4497,31 @@ fn run_rollback_window_exceeded(
     iter_dir: &Path,
 ) -> LightyearScenarioResult {
     let started = Instant::now();
+    let prediction_window = match validate_rollback_scenario_window(
+        "ROLLBACK-WINDOW",
+        opts.prediction_window_ticks,
+    ) {
+        Ok(w) => w,
+        Err(detail) => {
+            return LightyearScenarioResult {
+                id: "ROLLBACK-WINDOW".to_string(),
+                name: "lightyear-rollback-window-exceeded".to_string(),
+                iteration,
+                passed: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+                sync_mode: "rollback".to_string(),
+                detail,
+                peer_reports: Vec::new(),
+            };
+        }
+    };
     let scen_dir = iter_dir.join("rollback-window");
     let _ = fs::create_dir_all(&scen_dir);
     let room = format!("ly-rb-win-{}-{iteration}", opts.seed);
     let tick_rate_hz = opts.tick_rate_hz;
-    let prediction_window = opts.prediction_window_ticks.max(4);
-    let end_tick = 42u64;
-    let delay_ms = 500u64;
-    let duration_ms = ((end_tick * 1000) / u64::from(tick_rate_hz.max(1))) + 10_000;
+    let end_tick = (10 + u64::from(prediction_window) + 28).max(42);
+    let delay_ms = (((u64::from(prediction_window) + 6) * 1000) / u64::from(tick_rate_hz.max(1))).max(500);
+    let duration_ms = ((end_tick * 1000) / u64::from(tick_rate_hz.max(1))) + delay_ms + 10_000;
     let wait_budget = Duration::from_millis(duration_ms) + CHILD_WAIT_GRACE;
 
     let fault_cfg = TransportFaultConfig {
@@ -4214,6 +4661,15 @@ fn run_rollback_window_exceeded(
                 "expected prediction_window_exceeded pause with >=3 active polls, got {pauses_a:?}"
             ));
         }
+        if let Some(p) = win_pause
+            && p.paused_at_tick > p.waiting_for_tick.saturating_sub(1) + u64::from(prediction_window)
+        {
+            failures.push(format!(
+                "Peer A paused at tick {} which exceeded confirmed {} + W({prediction_window})",
+                p.paused_at_tick,
+                p.waiting_for_tick.saturating_sub(1)
+            ));
+        }
         if a.rollback_count == 0 {
             failures.push("expected rollback_count >= 1 after delayed tick 10 released".to_string());
         }
@@ -4304,11 +4760,28 @@ fn run_rollback_loss_reorder(
     iter_dir: &Path,
 ) -> LightyearScenarioResult {
     let started = Instant::now();
+    let prediction_window = match validate_rollback_scenario_window(
+        "ROLLBACK-LOSS",
+        opts.prediction_window_ticks,
+    ) {
+        Ok(w) => w,
+        Err(detail) => {
+            return LightyearScenarioResult {
+                id: "ROLLBACK-LOSS".to_string(),
+                name: "lightyear-rollback-burst-reorder-dup".to_string(),
+                iteration,
+                passed: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+                sync_mode: "rollback".to_string(),
+                detail,
+                peer_reports: Vec::new(),
+            };
+        }
+    };
     let scen_dir = iter_dir.join("rollback-loss");
     let _ = fs::create_dir_all(&scen_dir);
     let room = format!("ly-rb-loss-{}-{iteration}", opts.seed);
     let tick_rate_hz = opts.tick_rate_hz;
-    let prediction_window = opts.prediction_window_ticks.max(4);
     let end_tick = (u64::from(tick_rate_hz) * 2).max(52);
     let duration_ms = ((end_tick * 1000) / u64::from(tick_rate_hz.max(1))) + 12_000;
     let wait_budget = Duration::from_millis(duration_ms) + CHILD_WAIT_GRACE;
@@ -4592,6 +5065,12 @@ pub fn run_lightyear_suite(opts: LightyearSuiteOptions) -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
+    if opts.sync_mode == SyncMode::Rollback && opts.prediction_window_ticks == 0 {
+        eprintln!(
+            "Unsupported combination: --provider lightyear --sync rollback requires --prediction-window >= 1 (got 0)"
+        );
+        return ExitCode::FAILURE;
+    }
 
     let (harness_exe, signaling_exe) = match ensure_lightyear_binaries() {
         Ok(b) => b,
@@ -4828,5 +5307,485 @@ pub fn run_lightyear_suite(opts: LightyearSuiteOptions) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sr2_protocol::{ArenaSnapshot, PlayerCubeState, TickInput};
+
+    use super::*;
+
+    struct SyntheticRollback01Fixture {
+        rollback_tick: u64,
+        end_tick: u64,
+        ref_a: LightyearPeerReport,
+        ref_b: LightyearPeerReport,
+        ref_ticks_a: Vec<LockstepTickRecord>,
+        ref_ticks_b: Vec<LockstepTickRecord>,
+        ref_effects_a: Vec<GameEffectRecord>,
+        ref_effects_b: Vec<GameEffectRecord>,
+        peer_a: LightyearPeerReport,
+        peer_b: LightyearPeerReport,
+        raw_ticks_a: Vec<LockstepTickRecord>,
+        raw_ticks_b: Vec<LockstepTickRecord>,
+        delivery_a: Vec<FaultDeliveryEvent>,
+        corrections_a: Vec<RollbackCorrectionRecord>,
+        effects_a: Vec<GameEffectRecord>,
+        effects_b: Vec<GameEffectRecord>,
+    }
+
+    impl SyntheticRollback01Fixture {
+        fn valid() -> Self {
+            let rollback_tick = 5u64;
+            let end_tick = 10u64;
+            let make_snap = |t: u64, x_offset: f32| ArenaSnapshot {
+                tick: t,
+                tick_rate_hz: 30,
+                room_seed: 12345,
+                arena_half_extent: 24.0,
+                players: vec![
+                    PlayerCubeState {
+                        id: 1001,
+                        color_index: 0,
+                        position: [0.0, 0.6, 0.0],
+                        velocity: [0.0, 0.0, 0.0],
+                        yaw: 0.0,
+                        input: MoveInput::default(),
+                        move_target: None,
+                    },
+                    PlayerCubeState {
+                        id: 1002,
+                        color_index: 1,
+                        position: [1.5 + x_offset, 0.6, 0.0],
+                        velocity: [0.0, 0.0, 0.0],
+                        yaw: 0.0,
+                        input: MoveInput::default(),
+                        move_target: None,
+                    },
+                ],
+            };
+            let make_inputs = |t: u64| {
+                let mut m = BTreeMap::new();
+                m.insert(1001, TickInput::empty());
+                let mut b_in = TickInput::empty();
+                if t == rollback_tick {
+                    b_in.orders.push(TickOrder::move_primary(203, [5.0, 0.0]));
+                }
+                m.insert(1002, b_in);
+                m
+            };
+            let make_orders = |t: u64| {
+                if t == rollback_tick {
+                    vec![AppliedOrderSummary {
+                        tick: t,
+                        player: 1002,
+                        order_id: 203,
+                        kind: OneShotOrderKind::Move { target: [5.0, 0.0] },
+                    }]
+                } else {
+                    Vec::new()
+                }
+            };
+            let make_rec = |t: u64,
+                            steps: u64,
+                            confirmed: Option<u64>,
+                            wall_ms: u64,
+                            is_replay: bool,
+                            is_provisional: bool,
+                            hash_tag: &str,
+                            contacts: u64,
+                            x_offset: f32| LockstepTickRecord {
+                gameplay_tick: t,
+                network_tick: 20 + t as u32,
+                substep_count: 6,
+                sim_unit_steps: steps,
+                sim_physics_steps: steps,
+                confirmed_tick: confirmed,
+                wall_ms,
+                state_hash: format!("state-{hash_tag}-{t}"),
+                extended_state_hash: format!("ext-{hash_tag}-{t}"),
+                is_replay,
+                is_provisional,
+                unit_contact_ticks: contacts,
+                applied_orders: make_orders(t),
+                inputs_by_player: make_inputs(t),
+                snapshot: make_snap(t, x_offset),
+            };
+
+            let mut ref_ticks_a = Vec::new();
+            let mut ref_ticks_b = Vec::new();
+            for t in 1..=end_tick {
+                let contacts = if t >= 9 { t - 8 } else { 0 };
+                let rec = make_rec(t, t, Some(t), t * 33, false, false, "gold", contacts, 0.0);
+                ref_ticks_a.push(rec.clone());
+                ref_ticks_b.push(rec);
+            }
+
+            let mut raw_ticks_a = Vec::new();
+            let mut raw_ticks_b = Vec::new();
+            // Ticks 1..=4 normal on A.
+            for t in 1..rollback_tick {
+                raw_ticks_a.push(make_rec(t, t, Some(t), t * 33, false, false, "gold", 0, 0.0));
+            }
+            // Provisional T..=T+2 (5, 6, 7) on A with mispredicted contact at T+2=7.
+            raw_ticks_a.push(make_rec(5, 5, Some(4), 165, false, true, "prov", 0, -0.1));
+            raw_ticks_a.push(make_rec(6, 6, Some(4), 198, false, true, "prov", 0, -0.2));
+            raw_ticks_a.push(make_rec(7, 7, Some(4), 231, false, true, "prov", 1, -0.35));
+            // Real continuous replay of 5, 6, 7 with monotonically increasing sim/physics steps 8, 9, 10!
+            raw_ticks_a.push(make_rec(5, 8, Some(4), 240, true, false, "gold", 0, 0.0));
+            raw_ticks_a.push(make_rec(6, 9, Some(4), 240, true, false, "gold", 0, 0.0));
+            raw_ticks_a.push(make_rec(7, 10, Some(4), 240, true, false, "gold", 0, 0.0));
+            // Remaining ticks 8..=10 on A (steps 11, 12, 13).
+            for t in 8..=end_tick {
+                let contacts = if t >= 9 { t - 8 } else { 0 };
+                raw_ticks_a.push(make_rec(
+                    t,
+                    t + 3,
+                    Some(t),
+                    t * 33 + 10,
+                    false,
+                    false,
+                    "gold",
+                    contacts,
+                    0.0,
+                ));
+            }
+            for t in 1..=end_tick {
+                let contacts = if t >= 9 { t - 8 } else { 0 };
+                raw_ticks_b.push(make_rec(t, t, Some(t), t * 33, false, false, "gold", contacts, 0.0));
+            }
+
+            let all_order_effects: Vec<GameEffectRecord> = [
+                (1001u64, 101u64, 1u64),
+                (1001, 102, 8),
+                (1001, 103, 10),
+                (1002, 201, 1),
+                (1002, 202, 4),
+                (1002, 203, rollback_tick),
+                (1002, 204, 8),
+                (1002, 205, 10),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(seq, (src, oid, t))| GameEffectRecord {
+                epoch: 1,
+                tick: t,
+                source: src,
+                seq: seq as u32,
+                effect: GameEffectKind::OrderApplied {
+                    order_id: oid,
+                    order_kind: OneShotOrderKind::Move { target: [0.0, 0.0] },
+                },
+            })
+            .collect();
+            let mut effects = all_order_effects;
+            for t in 9..=10u64 {
+                effects.push(GameEffectRecord {
+                    epoch: 1,
+                    tick: t,
+                    source: 1001,
+                    seq: 10,
+                    effect: GameEffectKind::UnitContact {
+                        peer_a: 1001,
+                        peer_b: 1002,
+                    },
+                });
+            }
+
+            let make_report = |name: &str,
+                               pid: u32,
+                               local_id: PlayerId,
+                               sim_steps: u64,
+                               rollbacks: u64,
+                               replayed: u64,
+                               cancelled: u64| LightyearPeerReport {
+                name: name.to_string(),
+                pid,
+                script: name.to_string(),
+                room: "test-room".to_string(),
+                final_state: "Ready".to_string(),
+                local_player_id: Some(local_id),
+                local_player_id_str: Some(local_id.to_string()),
+                roster: vec![1001, 1002],
+                roster_str: vec!["1001".to_string(), "1002".to_string()],
+                room_seed: Some(12345),
+                initial_poses: Vec::new(),
+                initial_state_hash: Some("init-hash".to_string()),
+                ch1_handshake_complete: true,
+                p2p_started: true,
+                p2p_start_tick: Some(20),
+                substep_count: 6,
+                sim_unit_steps: sim_steps,
+                sim_physics_steps: sim_steps,
+                calculated_tick: Some(end_tick),
+                confirmed_tick: Some(end_tick),
+                unit_contact_ticks: 2,
+                unit_contact_events: 2,
+                last_contact_tick: Some(10),
+                ch0_tx_packets: 50,
+                ch0_rx_packets: 50,
+                ch1_tx_messages: 2,
+                ch1_rx_messages: 2,
+                local_displacement_m: 2.0,
+                remote_displacement_m: 2.0,
+                order_applied_events: 8,
+                lockstep_pause_count: 0,
+                lockstep_total_pause_ms: 0,
+                lockstep_polls_while_paused: 0,
+                lockstep_tick_count: end_tick as usize,
+                lockstep_tick_records_dropped: 0,
+                lockstep_pauses_dropped: 0,
+                delivery_log_dropped: 0,
+                rollback_count: rollbacks,
+                total_replayed_ticks: replayed,
+                max_rollback_depth: replayed,
+                total_rollback_duration_us: 900,
+                max_rollback_duration_us: 900,
+                confirm_latency_samples: end_tick,
+                max_confirm_latency_ms: 80,
+                sum_confirm_latency_ms: 200,
+                cancelled_speculative_event_count: cancelled,
+                confirmed_effect_count: effects.len() as u64,
+                rollback_corrections_dropped: 0,
+                confirmed_effects_dropped: 0,
+                prediction_window_pause_count: 0,
+                history_overflow_count: 0,
+                ledger_stats: LedgerStats::default(),
+                final_state_hash: Some("state-gold-10".to_string()),
+                extended_final_state_hash: Some("ext-gold-10".to_string()),
+                error: None,
+            };
+
+            let delivery_a = vec![
+                FaultDeliveryEvent {
+                    wall_ms: 170,
+                    local_calc_tick: 5,
+                    from_player: 1002,
+                    action: "delayed".to_string(),
+                    msg_kind: "input_batch".to_string(),
+                    ticks: vec![5],
+                    detail: "held".to_string(),
+                },
+                FaultDeliveryEvent {
+                    wall_ms: 238,
+                    local_calc_tick: 7,
+                    from_player: 1002,
+                    action: "released".to_string(),
+                    msg_kind: "input_batch".to_string(),
+                    ticks: vec![5, 6, 7],
+                    detail: "released at local_calc=7".to_string(),
+                },
+            ];
+            let corrections_a = vec![RollbackCorrectionRecord {
+                rollback_index: 1,
+                wall_ms: 240,
+                restore_tick: 4,
+                replay_from_tick: 5,
+                replay_to_tick: 7,
+                replayed_ticks: 3,
+                duration_us: 900,
+                pre_rollback_state_hash: "state-prov-7".to_string(),
+                post_rollback_state_hash: "state-gold-7".to_string(),
+                pre_rollback_extended_hash: "ext-prov-7".to_string(),
+                post_rollback_extended_hash: "ext-gold-7".to_string(),
+                pre_rollback_contact_ticks: 1,
+                post_rollback_contact_ticks: 0,
+                cancelled_speculative_events: vec![GameEffectRecord {
+                    epoch: 1,
+                    tick: 7,
+                    source: 1001,
+                    seq: 0,
+                    effect: GameEffectKind::UnitContact {
+                        peer_a: 1001,
+                        peer_b: 1002,
+                    },
+                }],
+            }];
+
+            Self {
+                rollback_tick,
+                end_tick,
+                ref_a: make_report("ref-a", 101, 1001, end_tick, 0, 0, 0),
+                ref_b: make_report("ref-b", 102, 1002, end_tick, 0, 0, 0),
+                ref_ticks_a,
+                ref_ticks_b,
+                ref_effects_a: effects.clone(),
+                ref_effects_b: effects.clone(),
+                peer_a: make_report("rb-a", 201, 1001, end_tick + 3, 1, 3, 1),
+                peer_b: make_report("rb-b", 202, 1002, end_tick, 0, 0, 0),
+                raw_ticks_a,
+                raw_ticks_b,
+                delivery_a,
+                corrections_a,
+                effects_a: effects.clone(),
+                effects_b: effects,
+            }
+        }
+
+        fn eval(&self, scenario_id: &str) -> Rollback01Evaluation {
+            evaluate_rollback_01(&Rollback01VerificationInput {
+                scenario_id,
+                seed: 12345,
+                tick_rate_hz: 30,
+                input_delay_ticks: 1,
+                prediction_window_ticks: 4,
+                rollback_tick: self.rollback_tick,
+                end_tick: self.end_tick,
+                ref_a: &self.ref_a,
+                ref_b: &self.ref_b,
+                ref_ticks_a: &self.ref_ticks_a,
+                ref_ticks_b: &self.ref_ticks_b,
+                ref_effects_a: &self.ref_effects_a,
+                ref_effects_b: &self.ref_effects_b,
+                peer_a: &self.peer_a,
+                peer_b: &self.peer_b,
+                raw_ticks_a: &self.raw_ticks_a,
+                raw_ticks_b: &self.raw_ticks_b,
+                delivery_a: &self.delivery_a,
+                corrections_a: &self.corrections_a,
+                effects_a: &self.effects_a,
+                effects_b: &self.effects_b,
+            })
+        }
+    }
+
+    #[test]
+    fn rollback01_verifier_passes_valid_fixture_and_rejects_skipped_replay_with_matching_hashes() {
+        let base = SyntheticRollback01Fixture::valid();
+        let ok = base.eval("ROLLBACK-01");
+        assert!(ok.normal_passed, "valid fixture must pass: {:?}", ok.all_failures);
+        assert!(ok.replay_verified);
+        assert!(ok.delivery_gated_after_t_plus_2);
+        assert!(ok.inputs_and_orders_all_four_matched);
+
+        // Remove `is_replay` flag on tick 6 while keeping EVERY final hash 100% identical to golden:
+        // verifier MUST detect skipped/incomplete replay even when final hashes match!
+        let mut skipped = SyntheticRollback01Fixture::valid();
+        let idx = skipped
+            .raw_ticks_a
+            .iter()
+            .position(|r| r.is_replay && r.gameplay_tick == 6)
+            .unwrap();
+        skipped.raw_ticks_a[idx].is_replay = false;
+        let res = skipped.eval("ROLLBACK-01");
+        assert!(!res.normal_passed, "skipped replay MUST fail even with matching hashes");
+        assert!(!res.replay_verified);
+
+        // Also reject when real `sim_unit_steps` / `sim_physics_steps` do not reflect replayed ticks!
+        let mut fake_steps = SyntheticRollback01Fixture::valid();
+        fake_steps.peer_a.sim_unit_steps = fake_steps.end_tick;
+        fake_steps.peer_a.sim_physics_steps = fake_steps.end_tick;
+        let res_steps = fake_steps.eval("ROLLBACK-01");
+        assert!(!res_steps.normal_passed);
+        assert!(!res_steps.replay_verified);
+    }
+
+    #[test]
+    fn rollback01_verifier_rejects_early_delivery_and_four_journal_input_order_mismatches() {
+        // Early delivery of tick T at local_calc = T+1 (before T+2): MUST FAIL!
+        let mut early = SyntheticRollback01Fixture::valid();
+        early.delivery_a[1].local_calc_tick = early.rollback_tick + 1;
+        let res = early.eval("ROLLBACK-01");
+        assert!(!res.normal_passed, "early delivery before T+2 MUST fail");
+        assert!(!res.delivery_gated_after_t_plus_2);
+
+        // `inputs_by_player` mismatch on Peer B at tick 3: MUST FAIL!
+        let mut bad_inputs = SyntheticRollback01Fixture::valid();
+        bad_inputs.raw_ticks_b[2]
+            .inputs_by_player
+            .get_mut(&1001)
+            .unwrap()
+            .held
+            .forward = 1;
+        let res_in = bad_inputs.eval("ROLLBACK-01");
+        assert!(!res_in.normal_passed);
+        assert!(!res_in.inputs_and_orders_all_four_matched);
+
+        // `applied_orders` mismatch on Lockstep ref_b at tick 5: MUST FAIL!
+        let mut bad_orders = SyntheticRollback01Fixture::valid();
+        bad_orders.ref_ticks_b[4].applied_orders.clear();
+        let res_ord = bad_orders.eval("ROLLBACK-01");
+        assert!(!res_ord.normal_passed);
+        assert!(!res_ord.lockstep_ref_valid);
+    }
+
+    #[test]
+    fn rollback01_neg_verdict_is_structured_and_rejects_broken_runs_wrong_tick_and_corrupt_peer_b() {
+        // Helper: inject genuine Peer A divergence at exact tick `diff_tick` with allowable
+        // secondary contact/effect differences on Peer A.
+        let make_corrupt_a = |diff_tick: u64| {
+            let mut f = SyntheticRollback01Fixture::valid();
+            for r in &mut f.raw_ticks_a {
+                if r.gameplay_tick >= diff_tick
+                    && (r.gameplay_tick < f.rollback_tick
+                        || r.is_replay
+                        || r.gameplay_tick > f.rollback_tick + 2)
+                {
+                    r.state_hash = format!("corrupt-state-{}", r.gameplay_tick);
+                    r.extended_state_hash = format!("corrupt-ext-{}", r.gameplay_tick);
+                    r.snapshot.players[1].position[0] += 0.12;
+                }
+            }
+            // Secondary contact/effect difference on Peer A after corruption (allowed for NEG!).
+            f.peer_a.unit_contact_ticks = 1;
+            f.effects_a.pop();
+            f
+        };
+
+        // 1. Genuine corruption of Peer A at exact tick T=5 -> NEG PASS!
+        let valid_neg = make_corrupt_a(5);
+        let eval_ok = valid_neg.eval("ROLLBACK-01-NEG");
+        let (neg_pass, msg) = evaluate_rollback_01_neg(&eval_ok);
+        assert!(neg_pass, "genuine NEG at exact tick T must pass: {msg}");
+
+        // 2. Clean (uncorrupted) run -> NEG MUST FAIL!
+        let clean = SyntheticRollback01Fixture::valid();
+        let (neg_clean, _) = evaluate_rollback_01_neg(&clean.eval("ROLLBACK-01-NEG"));
+        assert!(!neg_clean, "uncorrupted run must NOT pass NEG");
+
+        // 3. Divergence at WRONG tick (T+1=6 or T-1=4) -> NEG MUST FAIL!
+        let wrong_late = make_corrupt_a(6);
+        let (neg_late, _) = evaluate_rollback_01_neg(&wrong_late.eval("ROLLBACK-01-NEG"));
+        assert!(!neg_late, "divergence at T+1 must NOT pass NEG");
+        let wrong_early = make_corrupt_a(4);
+        let (neg_early, _) = evaluate_rollback_01_neg(&wrong_early.eval("ROLLBACK-01-NEG"));
+        assert!(!neg_early, "divergence at T-1 must NOT pass NEG");
+
+        // 4. Incomplete run / missing data -> NEG MUST FAIL even if first_diff == T!
+        let mut incomplete = make_corrupt_a(5);
+        incomplete.peer_a.confirmed_tick = Some(8);
+        let (neg_inc, _) = evaluate_rollback_01_neg(&incomplete.eval("ROLLBACK-01-NEG"));
+        assert!(!neg_inc, "incomplete run must NOT pass NEG");
+
+        // 5. Broken/skipped rollback -> NEG MUST FAIL even if first_diff == T!
+        let mut no_rb = make_corrupt_a(5);
+        no_rb.peer_a.rollback_count = 0;
+        let (neg_norb, _) = evaluate_rollback_01_neg(&no_rb.eval("ROLLBACK-01-NEG"));
+        assert!(!neg_norb, "broken rollback must NOT pass NEG");
+
+        // 6. Corrupted Peer B -> NEG MUST FAIL even if Peer A also diverged at T!
+        let mut corrupt_b = make_corrupt_a(5);
+        corrupt_b.raw_ticks_b[7].state_hash = "corrupt-b-8".to_string();
+        let (neg_b, _) = evaluate_rollback_01_neg(&corrupt_b.eval("ROLLBACK-01-NEG"));
+        assert!(!neg_b, "corrupted Peer B must NOT pass NEG");
+    }
+
+    #[test]
+    fn validate_scenario_prediction_window_never_silently_overrides() {
+        // ROLLBACK-01 / NEG must explicitly reject W < 3 instead of silently raising to 4!
+        assert!(validate_rollback_scenario_window("ROLLBACK-01", 0).is_err());
+        assert!(validate_rollback_scenario_window("ROLLBACK-01", 2).is_err());
+        assert!(validate_rollback_scenario_window("ROLLBACK-01-NEG", 2).is_err());
+        assert_eq!(validate_rollback_scenario_window("ROLLBACK-01", 3), Ok(3));
+        assert_eq!(validate_rollback_scenario_window("ROLLBACK-01", 4), Ok(4));
+        assert_eq!(validate_rollback_scenario_window("ROLLBACK-01", 8), Ok(8));
+
+        // ROLLBACK-WINDOW / ROLLBACK-LOSS must reject W=0 and preserve W=1, 2, 4, 8 verbatim!
+        assert!(validate_rollback_scenario_window("ROLLBACK-WINDOW", 0).is_err());
+        assert!(validate_rollback_scenario_window("ROLLBACK-LOSS", 0).is_err());
+        assert_eq!(validate_rollback_scenario_window("ROLLBACK-WINDOW", 2), Ok(2));
+        assert_eq!(validate_rollback_scenario_window("ROLLBACK-LOSS", 2), Ok(2));
+        assert_eq!(validate_rollback_scenario_window("ROLLBACK-WINDOW", 8), Ok(8));
     }
 }

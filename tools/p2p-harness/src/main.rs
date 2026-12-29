@@ -402,6 +402,12 @@ fn parse_and_run_suite(args: &[String]) -> ExitCode {
                 );
                 return ExitCode::FAILURE;
             }
+            if sync_mode == SyncMode::Rollback && prediction_window_ticks == 0 {
+                eprintln!(
+                    "Unsupported combination: --provider lightyear --sync rollback requires --prediction-window >= 1 (got 0)"
+                );
+                return ExitCode::FAILURE;
+            }
             if mode_override == Some(ModeChoice::InProcess) {
                 eprintln!(
                     "Unsupported combination: --provider lightyear runs independent OS processes only (use --mode process or omit --mode)"
