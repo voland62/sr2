@@ -294,6 +294,14 @@ impl ConfirmedWorldHistory {
         self.checkpoints.get(&latest)
     }
 
+    pub fn len(&self) -> usize {
+        self.checkpoints.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.checkpoints.is_empty()
+    }
+
     pub fn checkpoint_at(&self, tick: u64) -> Option<&ArenaWorldCheckpoint> {
         self.checkpoints.get(&tick)
     }

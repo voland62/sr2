@@ -377,6 +377,15 @@ impl ContiguousInputLedger {
         true
     }
 
+    pub fn retained_tick_count(&self) -> usize {
+        self.local_inputs.len()
+            + self
+                .remote_inputs
+                .values()
+                .map(BTreeMap::len)
+                .sum::<usize>()
+    }
+
     /// Compacts retained local and remote input maps strictly behind
     /// `safe_confirmed = global_contiguous_confirmed_tick().min(executed_tick)`, retaining
     /// the last `history_window` confirmed ticks for late NACK recovery.

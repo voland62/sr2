@@ -2050,6 +2050,7 @@ impl LightyearAvianSession {
         app.insert_resource(AgreedRoster {
             local_id,
             poses: Vec::new(),
+            extra_poses: Vec::new(),
             checkpoint: Some(base_checkpoint.clone()),
             peer_links: peer_links.clone(),
         });

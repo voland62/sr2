@@ -86,6 +86,16 @@ pub struct LightyearSessionConfig {
     pub lockstep_tick_record_cap: usize,
     /// Bounded live ring capacity for `LockstepPauseRecord` entries.
     pub lockstep_pause_record_cap: usize,
+    /// Stock Lightyear `PredictionHistory` retention horizon in ticks (default `32`, preserving
+    /// baseline Phase 1.6 behavior; benchmarks may set `16` or `32` explicitly).
+    pub state_history_ticks: u16,
+    /// Opt-in per-tick CPU, rollback, and monotonic command latency collection (default `false`
+    /// so normal game sessions incur zero telemetry allocation or pending-command retention).
+    pub enable_perf_metrics: bool,
+    /// Additional deterministic dynamic Avian unit cubes spawned at match start (owned cyclically
+    /// by active players) to separate unit-count load scaling from peer count (Task 1.6.6).
+    /// Defaults to `0` so all existing scenarios and canonical hashes remain unchanged.
+    pub extra_units: usize,
     /// Opt-in, test-only `ch0` delivery fault injector (compiled only under `test` or `test-hooks`).
     #[cfg(any(test, feature = "test-hooks"))]
     pub test_fault_injector: Option<TransportFaultConfig>,
@@ -110,6 +120,9 @@ impl Default for LightyearSessionConfig {
             lockstep_history_window: DEFAULT_LEDGER_HISTORY_WINDOW,
             lockstep_tick_record_cap: DEFAULT_TICK_RECORD_RING_CAP,
             lockstep_pause_record_cap: DEFAULT_PAUSE_RECORD_CAP,
+            state_history_ticks: 32,
+            enable_perf_metrics: false,
+            extra_units: 0,
             #[cfg(any(test, feature = "test-hooks"))]
             test_fault_injector: None,
         }
@@ -203,6 +216,7 @@ impl LightyearSessionConfig {
             in_progress_epoch: None,
             active_roster: Vec::new(),
             host_id: None,
+            extra_units: self.extra_units,
         }
     }
 }
@@ -232,6 +246,9 @@ pub struct ControlHandshake {
     /// Current room coordinator / host (populated when `in_progress_epoch.is_some()`).
     #[serde(default)]
     pub host_id: Option<PlayerId>,
+    /// Extra deterministic controlled Avian unit count (default 0).
+    #[serde(default)]
+    pub extra_units: usize,
 }
 
 impl ControlHandshake {
@@ -290,6 +307,12 @@ impl ControlHandshake {
             diffs.push(format!(
                 "expected_peers local={} remote={}",
                 self.expected_peers, other.expected_peers
+            ));
+        }
+        if self.extra_units != other.extra_units {
+            diffs.push(format!(
+                "extra_units local={} remote={}",
+                self.extra_units, other.extra_units
             ));
         }
         if diffs.is_empty() {

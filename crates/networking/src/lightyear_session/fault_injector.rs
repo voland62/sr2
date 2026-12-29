@@ -65,6 +65,35 @@ pub enum TransportFaultRule {
         at_restore_tick: u64,
         delta_vx_mm_per_sec: i32,
     },
+    /// Seeded application-layer network impairment profile (Task 1.5.8 / 1.6.6) applied to
+    /// EVERY inbound `ch0` message (`InputBatch`, `InputNack`, `InputRepair`) so repairs and
+    /// redundant copies also undergo realistic one-way delay, uniform jitter, and packet loss.
+    NetworkProfile {
+        seed: u64,
+        one_way_delay_ms: u32,
+        jitter_ms: u32,
+        /// Loss probability in hundredths of a percent (`50` = `0.5%`, `200` = `2.0%`, `500` = `5.0%`).
+        loss_percent_x100: u32,
+    },
+}
+
+/// Summary counters of seeded application-layer network impairment applied by [`TransportFaultInjector`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppImpairmentStats {
+    pub packets_seen: u64,
+    pub packets_dropped: u64,
+    pub packets_delayed: u64,
+    pub applied_delays_ms: Vec<u64>,
+}
+
+/// Simple deterministic SplitMix64 PRNG for zero-dependency seeded network profile impairment.
+#[inline]
+fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 /// Configuration for the test-only transport fault injector.
@@ -133,6 +162,8 @@ pub struct TransportFaultInjector {
     delivery_log: VecDeque<FaultDeliveryEvent>,
     delivery_log_cap: usize,
     delivery_log_dropped: u64,
+    profile_rng_state: u64,
+    app_impairment_stats: AppImpairmentStats,
 }
 
 impl TransportFaultInjector {
@@ -141,6 +172,14 @@ impl TransportFaultInjector {
     }
 
     pub fn with_log_cap(config: TransportFaultConfig, origin: Instant, log_cap: usize) -> Self {
+        let initial_seed = config
+            .rules
+            .iter()
+            .find_map(|r| match r {
+                TransportFaultRule::NetworkProfile { seed, .. } => Some(*seed),
+                _ => None,
+            })
+            .unwrap_or(0x5EED_1580);
         Self {
             config,
             origin,
@@ -154,7 +193,13 @@ impl TransportFaultInjector {
             delivery_log: VecDeque::new(),
             delivery_log_cap: log_cap.max(1),
             delivery_log_dropped: 0,
+            profile_rng_state: initial_seed,
+            app_impairment_stats: AppImpairmentStats::default(),
         }
+    }
+
+    pub fn app_impairment_stats(&self) -> &AppImpairmentStats {
+        &self.app_impairment_stats
     }
 
     pub fn config(&self) -> &TransportFaultConfig {
@@ -254,12 +299,82 @@ impl TransportFaultInjector {
         self.local_calc_held = still_calc_held;
 
         // 2. Evaluate newly arrived packets against configured fault rules.
+        let profile_params = self.config.rules.iter().find_map(|r| match r {
+            TransportFaultRule::NetworkProfile {
+                one_way_delay_ms,
+                jitter_ms,
+                loss_percent_x100,
+                ..
+            } => Some((*one_way_delay_ms, *jitter_ms, *loss_percent_x100)),
+            _ => None,
+        });
+
         for (from_player, msg) in incoming {
             let ticks = msg.contained_ticks();
             let is_input_payload = matches!(
                 msg,
                 Sr2LockstepWireMsg::InputBatch { .. } | Sr2LockstepWireMsg::InputRepair { .. }
             );
+
+            // Seeded application-layer network profile (applies to InputBatch, InputNack, and InputRepair).
+            if let Some((base_delay_ms, jitter_ms, loss_x100)) = profile_params {
+                self.app_impairment_stats.packets_seen += 1;
+                if loss_x100 > 0 {
+                    let roll = (splitmix64_next(&mut self.profile_rng_state) % 10_000) as u32;
+                    if roll < loss_x100 {
+                        self.app_impairment_stats.packets_dropped += 1;
+                        self.record(
+                            now,
+                            local_calc_tick,
+                            from_player,
+                            "profile_dropped",
+                            &msg,
+                            ticks.clone(),
+                            format!("app profile drop (loss={:.2}%)", f64::from(loss_x100) / 100.0),
+                        );
+                        continue;
+                    }
+                }
+                let applied_delay_ms = if base_delay_ms > 0 || jitter_ms > 0 {
+                    let span = i64::from(jitter_ms) * 2 + 1;
+                    let jitter_offset = if jitter_ms > 0 {
+                        (splitmix64_next(&mut self.profile_rng_state) % (span as u64)) as i64
+                            - i64::from(jitter_ms)
+                    } else {
+                        0
+                    };
+                    (i64::from(base_delay_ms) + jitter_offset).max(0) as u64
+                } else {
+                    0
+                };
+                if self.app_impairment_stats.applied_delays_ms.len() < 4096 {
+                    self.app_impairment_stats.applied_delays_ms.push(applied_delay_ms);
+                }
+                if applied_delay_ms > 0 {
+                    self.app_impairment_stats.packets_delayed += 1;
+                    let release_at = now + Duration::from_millis(applied_delay_ms);
+                    let reason = format!(
+                        "app profile delay {applied_delay_ms}ms (base={base_delay_ms}ms jitter=+-{jitter_ms}ms)"
+                    );
+                    self.record(
+                        now,
+                        local_calc_tick,
+                        from_player,
+                        "profile_delayed",
+                        &msg,
+                        ticks.clone(),
+                        reason.clone(),
+                    );
+                    self.delayed_queue.push_back(DelayedPacket {
+                        release_at,
+                        from_player,
+                        msg,
+                        ticks,
+                        reason,
+                    });
+                    continue;
+                }
+            }
 
             // Check DropBurstTicks (applies to InputBatch so NACK InputRepair can recover after burst).
             if matches!(msg, Sr2LockstepWireMsg::InputBatch { .. })

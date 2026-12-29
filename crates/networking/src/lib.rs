@@ -13,19 +13,22 @@ pub mod signaling;
 
 #[cfg(feature = "net-lightyear")]
 pub use lightyear_session::{
-    AppliedOrderSummary, ConfirmedWorldHistory, ContiguousInputLedger, ControlHandshake,
-    ControlMessage, DEFAULT_CONFIRMED_EFFECT_CAP, DEFAULT_EPOCH_TRANSITION_CAP,
+    AppliedOrderSummary, ArenaJournalReplayResult, ArenaJournalSpec, ArenaJournalTickDigest,
+    CommandLatencyKind, CommandLatencyRecord, ConfirmedWorldHistory, ContiguousInputLedger,
+    ControlHandshake, ControlMessage, DEFAULT_CONFIRMED_EFFECT_CAP, DEFAULT_EPOCH_TRANSITION_CAP,
     DEFAULT_LEDGER_HISTORY_WINDOW, DEFAULT_PAUSE_RECORD_CAP, DEFAULT_ROLLBACK_CORRECTION_CAP,
     DEFAULT_TICK_RECORD_RING_CAP, DualChannelTraffic, DynamicRoomStats, EpochTransitionRecord,
     GameEffectKind, GameEffectRecord, LOCKSTEP_INPUT_REDUNDANCY, LedgerStats,
     LightyearAvianSession, LightyearSessionConfig, LightyearSessionDiagnostics,
-    LockstepPauseRecord, LockstepTickRecord, MatchboxP2PTransport, RollbackCorrectionRecord,
-    SR2_LIGHTYEAR_PROTOCOL_VERSION, elect_room_coordinator, replay_checkpoint_tail,
-    unwrap_ch0_epoch_packet, wrap_ch0_epoch_packet,
+    LockstepPauseRecord, LockstepTickRecord, MatchboxP2PTransport, MemoryFootprintStats,
+    RollbackCorrectionRecord, RollbackCpuSample, SR2_LIGHTYEAR_PROTOCOL_VERSION,
+    SessionPerfMetrics, TickCpuSample, elect_room_coordinator, replay_arena_journal,
+    replay_checkpoint_tail, unwrap_ch0_epoch_packet, wrap_ch0_epoch_packet,
 };
 #[cfg(all(feature = "net-lightyear", any(test, feature = "test-hooks")))]
 pub use lightyear_session::{
-    DEFAULT_DELIVERY_LOG_CAP, FaultDeliveryEvent, TransportFaultConfig, TransportFaultRule,
+    AppImpairmentStats, DEFAULT_DELIVERY_LOG_CAP, FaultDeliveryEvent, TransportFaultConfig,
+    TransportFaultRule,
 };
 
 pub use matchbox_socket::PeerId;

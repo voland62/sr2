@@ -159,6 +159,10 @@ impl ActionStateSequence for Sr2InputSequence {
 pub struct LocalCommandInbox {
     pub held_input: MoveInput,
     pub pending_orders: VecDeque<TickOrder>,
+    /// Wall-clock submissions in a paired experiment must retain the same target tick
+    /// even when one simulation is stalled. Never used by normal client input.
+    #[cfg(feature = "test-hooks")]
+    pub scheduled: std::collections::BTreeMap<u64, sr2_protocol::session::Command>,
 }
 
 impl LocalCommandInbox {

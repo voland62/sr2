@@ -1,4 +1,8 @@
+#[cfg(any(test, feature = "test-hooks"))]
+use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(any(test, feature = "test-hooks"))]
+use std::time::{Duration, Instant};
 
 use sr2_protocol::{
     ArenaSnapshot, DEFAULT_ROOM_ID, MoveInput, NetConnectionState, NetMessage, PlayerCubeState,
@@ -7,6 +11,91 @@ use sr2_protocol::{
 use sr2_simulation::ArenaSim;
 
 use crate::{NetEvent, NetRoomClient, NetTrafficStats, PeerId};
+
+#[cfg(any(test, feature = "test-hooks"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReferenceAppImpairmentStats {
+    pub packets_seen: u64,
+    pub packets_dropped: u64,
+    pub packets_delayed: u64,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+struct ReferenceAppImpairment {
+    rng_state: u64,
+    one_way_delay_ms: u32,
+    jitter_ms: u32,
+    loss_percent_x100: u32,
+    delayed: VecDeque<(Instant, NetEvent)>,
+    stats: ReferenceAppImpairmentStats,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl ReferenceAppImpairment {
+    fn next_u64(&mut self) -> u64 {
+        self.rng_state = self.rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.rng_state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn filter(&mut self, incoming: Vec<NetEvent>) -> Vec<NetEvent> {
+        let now = Instant::now();
+        let mut out = Vec::with_capacity(incoming.len());
+        let mut still_delayed = VecDeque::new();
+        while let Some((release_at, ev)) = self.delayed.pop_front() {
+            if now >= release_at {
+                out.push(ev);
+            } else {
+                still_delayed.push_back((release_at, ev));
+            }
+        }
+        self.delayed = still_delayed;
+
+        for ev in incoming {
+            let impairable = matches!(
+                &ev,
+                NetEvent::MessageReceived {
+                    message: NetMessage::PlayerInput { .. }
+                        | NetMessage::MoveOrder { .. }
+                        | NetMessage::StateHashCheck { .. },
+                    ..
+                }
+            );
+            if !impairable {
+                out.push(ev);
+                continue;
+            }
+            self.stats.packets_seen += 1;
+            if self.loss_percent_x100 > 0 {
+                let roll = (self.next_u64() % 10_000) as u32;
+                if roll < self.loss_percent_x100 {
+                    self.stats.packets_dropped += 1;
+                    continue;
+                }
+            }
+            let delay_ms = if self.one_way_delay_ms > 0 || self.jitter_ms > 0 {
+                let jitter = if self.jitter_ms > 0 {
+                    let span = i64::from(self.jitter_ms) * 2 + 1;
+                    (self.next_u64() % (span as u64)) as i64 - i64::from(self.jitter_ms)
+                } else {
+                    0
+                };
+                (i64::from(self.one_way_delay_ms) + jitter).max(0) as u64
+            } else {
+                0
+            };
+            if delay_ms > 0 {
+                self.stats.packets_delayed += 1;
+                self.delayed.push_back((now + Duration::from_millis(delay_ms), ev));
+            } else {
+                out.push(ev);
+            }
+        }
+        out
+    }
+}
 
 /// Deterministic local player ID used while running offline in Solo mode.
 pub const SOLO_PLAYER_ID: PlayerId = 0x5010_0001;
@@ -179,6 +268,8 @@ pub struct ArenaNetSession {
     net_heartbeat_timer: f32,
     last_sent_input: MoveInput,
     last_hash_check_tick: u64,
+    #[cfg(any(test, feature = "test-hooks"))]
+    test_impairment: Option<ReferenceAppImpairment>,
 }
 
 impl ArenaNetSession {
@@ -231,6 +322,8 @@ impl ArenaNetSession {
             net_heartbeat_timer: 0.0,
             last_sent_input: MoveInput::default(),
             last_hash_check_tick: 0,
+            #[cfg(any(test, feature = "test-hooks"))]
+            test_impairment: None,
         }
     }
 
@@ -378,6 +471,12 @@ impl ArenaNetSession {
                 return (false, Vec::new());
             };
             net.poll()
+        };
+        #[cfg(any(test, feature = "test-hooks"))]
+        let events = if let Some(imp) = self.test_impairment.as_mut() {
+            imp.filter(events)
+        } else {
+            events
         };
         self.apply_net_events(prev_host, events)
     }
@@ -1125,6 +1224,29 @@ impl ArenaNetSession {
 
     pub fn traffic_stats(&self) -> Option<&NetTrafficStats> {
         self.net.as_ref().map(NetRoomClient::traffic_stats)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_test_network_profile(
+        &mut self,
+        seed: u64,
+        one_way_delay_ms: u32,
+        jitter_ms: u32,
+        loss_percent_x100: u32,
+    ) {
+        self.test_impairment = Some(ReferenceAppImpairment {
+            rng_state: seed,
+            one_way_delay_ms,
+            jitter_ms,
+            loss_percent_x100,
+            delayed: VecDeque::new(),
+            stats: ReferenceAppImpairmentStats::default(),
+        });
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn test_impairment_stats(&self) -> Option<ReferenceAppImpairmentStats> {
+        self.test_impairment.as_ref().map(|i| i.stats.clone())
     }
 
     pub fn host_player_id(&self) -> Option<PlayerId> {
