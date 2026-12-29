@@ -1482,6 +1482,7 @@ impl LightyearAvianSession {
                 }
                 self.lockstep_delivery_log.push_back(FaultDeliveryEvent {
                     wall_ms,
+                    local_calc_tick: self.lockstep_executed_tick,
                     from_player: *from_player,
                     action: "delivered".to_string(),
                     msg_kind: msg.kind_label().to_string(),
@@ -1586,7 +1587,7 @@ impl LightyearAvianSession {
             if let Some(mismatch_tick) = earliest_mismatch {
                 self.trigger_stock_lightyear_rollback(mismatch_tick, now)?;
             }
-            self.advance_rollback_confirmation_and_publish(now);
+            self.advance_rollback_confirmation_and_publish(now)?;
         }
 
         // Periodically issue targeted NACKs if we are paused, predicting ahead of confirmation,
@@ -2223,33 +2224,251 @@ impl LightyearAvianSession {
         self.rollback_corrections.push_back(record);
     }
 
-    fn execute_forward_rollback_tick(&mut self, tick: u64) {
-        let now = Instant::now();
-        let fixed_dt = self.fixed_tick_duration();
-        let app = self.app.as_mut().expect("headless app initialized");
-
+    /// Pure fail-closed verifier for a single forward Rollback tick execution.
+    fn validate_forward_step(
+        expected_tick: u64,
+        roster: &[PlayerId],
+        pre_counters: ArenaSimStepCounters,
+        post_counters: ArenaSimStepCounters,
+        captured: &[CapturedStep],
+        journal: &SessionInputJournal,
+    ) -> Result<(), String> {
+        if captured.len() != 1 {
+            return Err(format!(
+                "forward rollback tick {expected_tick} expected exactly 1 captured step, got {}",
+                captured.len()
+            ));
+        }
+        let step = &captured[0];
+        if step.gameplay_tick != expected_tick {
+            return Err(format!(
+                "forward rollback step tick mismatch: expected {expected_tick}, got {}",
+                step.gameplay_tick
+            ));
+        }
+        if step.is_replay {
+            return Err(format!(
+                "forward rollback tick {expected_tick} unexpectedly observed Rollback resource active"
+            ));
+        }
+        let expected_unit_steps = pre_counters.unit_steps + 1;
+        let expected_physics_steps = pre_counters.physics_steps + 1;
+        if post_counters.unit_steps != expected_unit_steps
+            || post_counters.physics_steps != expected_physics_steps
+            || step.sim_unit_steps != expected_unit_steps
+            || step.sim_physics_steps != expected_physics_steps
         {
-            let world = app.world_mut();
-            world.resource_mut::<LockstepTickGate>().allow_sim_step = true;
-            set_physics_paused(world, false);
-            if let Some(mut vtime) = world.get_resource_mut::<Time<Virtual>>() {
-                vtime.set_relative_speed(1.0);
-                vtime.unpause();
+            return Err(format!(
+                "forward rollback tick {expected_tick} step counter mismatch: pre=({},{}) post=({},{}) step=({},{})",
+                pre_counters.unit_steps,
+                pre_counters.physics_steps,
+                post_counters.unit_steps,
+                post_counters.physics_steps,
+                step.sim_unit_steps,
+                step.sim_physics_steps
+            ));
+        }
+        for &player in roster {
+            let Some(step_inp) = step.inputs_by_player.get(&player) else {
+                return Err(format!(
+                    "forward rollback tick {expected_tick} missing applied input for player {player}"
+                ));
+            };
+            let applied = journal
+                .applied_inputs
+                .get(&player)
+                .and_then(|m| m.get(&expected_tick));
+            if applied != Some(step_inp) {
+                return Err(format!(
+                    "forward rollback tick {expected_tick} applied_inputs mismatch for player {player}"
+                ));
+            }
+            if let Some(actual) = journal
+                .actual_inputs
+                .get(&player)
+                .and_then(|m| m.get(&expected_tick))
+                && actual != step_inp
+            {
+                return Err(format!(
+                    "forward rollback tick {expected_tick} applied input disagrees with known actual input for player {player}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Pure fail-closed verifier for a stock Lightyear rollback restore & replay cycle.
+    ///
+    /// Guarantees:
+    /// - Exactly one completed rollback trace restoring `< mismatch_tick` and replaying contiguously
+    ///   through `executed` (covering `mismatch_tick`).
+    /// - Real ECS unit & Avian physics step counters incremented strictly 1:1 per replayed tick
+    ///   (proving actual physics replay, never a synthetic flag).
+    /// - Every replayed step genuinely observed `Rollback` active (`step.is_replay == true`) and
+    ///   applied every player's actual known inputs (while permitting still-missing future holes to
+    ///   remain provisional for subsequent rollbacks).
+    #[allow(clippy::too_many_arguments)]
+    fn validate_rollback_replay(
+        mismatch_tick: u64,
+        executed_tick: u64,
+        roster: &[PlayerId],
+        pre_counters: ArenaSimStepCounters,
+        post_counters: ArenaSimStepCounters,
+        replayed_steps: &[CapturedStep],
+        completed_rollbacks: &[CompletedRollbackTrace],
+        journal: &SessionInputJournal,
+    ) -> Result<u64, String> {
+        if completed_rollbacks.len() != 1 {
+            return Err(format!(
+                "rollback for mismatch tick {mismatch_tick}..={executed_tick} expected 1 completed rollback trace, got {}",
+                completed_rollbacks.len()
+            ));
+        }
+        let trace = &completed_rollbacks[0];
+        if trace.restore_tick >= mismatch_tick
+            || trace.replay_from_tick != trace.restore_tick.saturating_add(1)
+            || trace.replay_from_tick > mismatch_tick
+            || trace.replay_to_tick != executed_tick
+        {
+            return Err(format!(
+                "rollback trace range invalid for mismatch={mismatch_tick}, executed={executed_tick}: restore={} replay={}..={}",
+                trace.restore_tick, trace.replay_from_tick, trace.replay_to_tick
+            ));
+        }
+
+        let expected_from = trace.replay_from_tick;
+        let expected_count = executed_tick - expected_from + 1;
+        if replayed_steps.len() as u64 != expected_count {
+            return Err(format!(
+                "rollback replay truncated/incomplete for {}..={}: expected {} replayed steps, got {}",
+                expected_from,
+                executed_tick,
+                expected_count,
+                replayed_steps.len()
+            ));
+        }
+
+        let expected_post_units = pre_counters.unit_steps + expected_count;
+        let expected_post_phys = pre_counters.physics_steps + expected_count;
+        if post_counters.unit_steps != expected_post_units
+            || post_counters.physics_steps != expected_post_phys
+        {
+            return Err(format!(
+                "rollback replay real sim/physics step counter mismatch for {}..={}: pre=({},{}) post=({},{}) expected_delta={}",
+                expected_from,
+                executed_tick,
+                pre_counters.unit_steps,
+                pre_counters.physics_steps,
+                post_counters.unit_steps,
+                post_counters.physics_steps,
+                expected_count
+            ));
+        }
+
+        for (idx, step) in replayed_steps.iter().enumerate() {
+            let offset = idx as u64;
+            let expected_tick = expected_from + offset;
+            if step.gameplay_tick != expected_tick {
+                return Err(format!(
+                    "rollback replay non-contiguous tick at index {idx}: expected {expected_tick}, got {}",
+                    step.gameplay_tick
+                ));
+            }
+            if !step.is_replay {
+                return Err(format!(
+                    "rollback replay tick {expected_tick} was not executed inside stock Rollback schedule"
+                ));
+            }
+            let expected_u = pre_counters.unit_steps + offset + 1;
+            let expected_p = pre_counters.physics_steps + offset + 1;
+            if step.sim_unit_steps != expected_u || step.sim_physics_steps != expected_p {
+                return Err(format!(
+                    "rollback replay tick {expected_tick} per-tick counter mismatch: got ({},{}) expected ({},{})",
+                    step.sim_unit_steps, step.sim_physics_steps, expected_u, expected_p
+                ));
+            }
+            for &player in roster {
+                let Some(step_inp) = step.inputs_by_player.get(&player) else {
+                    return Err(format!(
+                        "rollback replay tick {expected_tick} missing applied input for player {player}"
+                    ));
+                };
+                let applied = journal
+                    .applied_inputs
+                    .get(&player)
+                    .and_then(|m| m.get(&expected_tick));
+                if applied != Some(step_inp) {
+                    return Err(format!(
+                        "rollback replay tick {expected_tick} applied_inputs mismatch for player {player}"
+                    ));
+                }
+                if let Some(actual) = journal
+                    .actual_inputs
+                    .get(&player)
+                    .and_then(|m| m.get(&expected_tick))
+                    && actual != step_inp
+                {
+                    return Err(format!(
+                        "rollback replay tick {expected_tick} did not apply actual input for player {player}"
+                    ));
+                }
             }
         }
 
-        // Execute EXACTLY ONE FixedUpdate + Avian FixedPostUpdate + Lightyear UpdateHistory.
-        app.insert_resource(TimeUpdateStrategy::ManualDuration(fixed_dt));
-        app.update();
+        Ok(expected_from)
+    }
 
-        let captured = {
+    fn execute_forward_rollback_tick(&mut self, tick: u64) -> Result<(), SessionError> {
+        let now = Instant::now();
+        let fixed_dt = self.fixed_tick_duration();
+        let pre_counters = self.sim_step_counters();
+        let roster = self.local_roster.clone().unwrap_or_default();
+
+        let (post_counters, captured, validation_res) = {
+            let app = self.app.as_mut().expect("headless app initialized");
+            {
+                let world = app.world_mut();
+                world.resource_mut::<SessionInputJournal>().captured_steps.clear();
+                world.resource_mut::<LockstepTickGate>().allow_sim_step = true;
+                set_physics_paused(world, false);
+                if let Some(mut vtime) = world.get_resource_mut::<Time<Virtual>>() {
+                    vtime.set_relative_speed(1.0);
+                    vtime.unpause();
+                }
+            }
+
+            // Execute EXACTLY ONE FixedUpdate + Avian FixedPostUpdate + Lightyear UpdateHistory.
+            app.insert_resource(TimeUpdateStrategy::ManualDuration(fixed_dt));
+            app.update();
+
             let world = app.world_mut();
             world.resource_mut::<LockstepTickGate>().allow_sim_step = false;
             set_physics_paused(world, true);
-            std::mem::take(&mut world.resource_mut::<SessionInputJournal>().captured_steps)
+            let post = *world.resource::<ArenaSimStepCounters>();
+            let steps = std::mem::take(&mut world.resource_mut::<SessionInputJournal>().captured_steps);
+            let validation = Self::validate_forward_step(
+                tick,
+                &roster,
+                pre_counters,
+                post,
+                &steps,
+                world.resource::<SessionInputJournal>(),
+            );
+            (post, steps, validation)
         };
 
         self.flush_outbound_link_packets();
+
+        if let Err(reason) = validation_res {
+            let _ = post_counters;
+            return Err(self.fail_with(SessionError::Connection(reason)));
+        }
+
+        let step = captured
+            .into_iter()
+            .next()
+            .expect("validated forward step has length 1");
+
         self.lockstep_executed_tick = tick;
         self.tick_first_calculated_at.entry(tick).or_insert(now);
 
@@ -2259,32 +2478,30 @@ impl LightyearAvianSession {
             .unwrap_or(0);
         let confirmed_now = self.cached_progress.and_then(|p| p.confirmed);
 
-        for step in captured {
-            self.staged_effects_by_tick
-                .insert(step.gameplay_tick, step.effects);
-            self.cached_snapshot = Some(step.snapshot.clone());
-            self.cached_state_hash = Some(step.state_hash.clone());
-            self.cached_extended_state_hash = Some(step.extended_state_hash.clone());
-            self.push_tick_record(LockstepTickRecord {
-                gameplay_tick: step.gameplay_tick,
-                network_tick: step.network_tick,
-                substep_count: step.substep_count,
-                sim_unit_steps: step.sim_unit_steps,
-                sim_physics_steps: step.sim_physics_steps,
-                confirmed_tick: confirmed_now,
-                wall_ms,
-                state_hash: step.state_hash,
-                extended_state_hash: step.extended_state_hash,
-                is_replay: step.is_replay,
-                is_provisional: step.is_provisional,
-                unit_contact_ticks: step.unit_contact_ticks,
-                applied_orders: step.applied_orders,
-                inputs_by_player: step.inputs_by_player,
-                snapshot: step.snapshot,
-            });
-        }
+        self.staged_effects_by_tick
+            .insert(step.gameplay_tick, step.effects);
+        self.cached_snapshot = Some(step.snapshot.clone());
+        self.cached_state_hash = Some(step.state_hash.clone());
+        self.cached_extended_state_hash = Some(step.extended_state_hash.clone());
+        self.push_tick_record(LockstepTickRecord {
+            gameplay_tick: step.gameplay_tick,
+            network_tick: step.network_tick,
+            substep_count: step.substep_count,
+            sim_unit_steps: step.sim_unit_steps,
+            sim_physics_steps: step.sim_physics_steps,
+            confirmed_tick: confirmed_now,
+            wall_ms,
+            state_hash: step.state_hash,
+            extended_state_hash: step.extended_state_hash,
+            is_replay: step.is_replay,
+            is_provisional: step.is_provisional,
+            unit_contact_ticks: step.unit_contact_ticks,
+            applied_orders: step.applied_orders,
+            inputs_by_player: step.inputs_by_player,
+            snapshot: step.snapshot,
+        });
 
-        self.advance_rollback_confirmation_and_publish(now);
+        self.advance_rollback_confirmation_and_publish(now)
     }
 
     fn trigger_stock_lightyear_rollback(
@@ -2311,22 +2528,20 @@ impl LightyearAvianSession {
             .as_ref()
             .and_then(|app| app.world().get_resource::<ArenaCollisionStats>())
             .map_or(0, |s| s.unit_contact_ticks);
+        let pre_counters = self.sim_step_counters();
+        let roster = self.local_roster.clone().unwrap_or_default();
 
-        // Drain all speculative effects staged at or after mismatch_tick so we can identify
-        // any false speculative events cancelled by the rollback replay (Task 1.6.5).
-        let prior_speculative: Vec<GameEffectRecord> = self
-            .staged_effects_by_tick
-            .split_off(&mismatch_tick)
-            .into_values()
-            .flatten()
-            .collect();
-
-        let (replayed_steps, completed_rollbacks, post_contact_ticks) = {
+        let (replayed_steps, completed_rollbacks, post_contact_ticks, validation_res) = {
             let app = self.app.as_mut().expect("headless app initialized");
             let origin = app.world().resource::<SessionOriginTick>().0;
             let mismatch_raw = Tick(origin.0.wrapping_add(mismatch_tick as u32));
             {
                 let world = app.world_mut();
+                {
+                    let mut journal = world.resource_mut::<SessionInputJournal>();
+                    journal.captured_steps.clear();
+                    journal.completed_rollbacks.clear();
+                }
                 world.resource_mut::<LockstepTickGate>().allow_sim_step = false;
                 set_physics_paused(world, true);
                 let pm = world.resource::<PredictionManager>();
@@ -2343,14 +2558,48 @@ impl LightyearAvianSession {
             app.update();
 
             let world = app.world_mut();
+            let post_counters = *world.resource::<ArenaSimStepCounters>();
             let contacts = world.resource::<ArenaCollisionStats>().unit_contact_ticks;
-            let mut journal = world.resource_mut::<SessionInputJournal>();
-            let steps = std::mem::take(&mut journal.captured_steps);
-            let traces = std::mem::take(&mut journal.completed_rollbacks);
-            (steps, traces, contacts)
+            let (steps, traces) = {
+                let mut journal = world.resource_mut::<SessionInputJournal>();
+                (
+                    std::mem::take(&mut journal.captured_steps),
+                    std::mem::take(&mut journal.completed_rollbacks),
+                )
+            };
+            let validation = Self::validate_rollback_replay(
+                mismatch_tick,
+                executed,
+                &roster,
+                pre_counters,
+                post_counters,
+                &steps,
+                &traces,
+                world.resource::<SessionInputJournal>(),
+            );
+            (steps, traces, contacts, validation)
         };
 
         self.flush_outbound_link_packets();
+
+        // Fail-closed: if stock Lightyear did not actually restore & replay the complete
+        // contiguous range through `executed` with real ECS/Avian steps and actual inputs,
+        // transition to `SessionState::Failed` BEFORE mutating staged effects or advancing confirmation.
+        let replay_from_tick = match validation_res {
+            Ok(from) => from,
+            Err(reason) => {
+                return Err(self.fail_with(SessionError::Connection(reason)));
+            }
+        };
+
+        // Drain all speculative effects staged at or after `replay_from_tick` so we can identify
+        // any false speculative events cancelled by the verified rollback replay (Task 1.6.5).
+        let prior_speculative: Vec<GameEffectRecord> = self
+            .staged_effects_by_tick
+            .split_off(&replay_from_tick)
+            .into_values()
+            .flatten()
+            .collect();
 
         let wall_ms = self
             .ready_started_at
@@ -2376,7 +2625,8 @@ impl LightyearAvianSession {
                 wall_ms,
                 state_hash: step.state_hash,
                 extended_state_hash: step.extended_state_hash,
-                is_replay: true,
+                // Preserve genuine `step.is_replay` observed inside FixedPostUpdate (never forced).
+                is_replay: step.is_replay,
                 is_provisional: step.is_provisional,
                 unit_contact_ticks: step.unit_contact_ticks,
                 applied_orders: step.applied_orders,
@@ -2433,10 +2683,13 @@ impl LightyearAvianSession {
     }
 
     /// Advances `Progress.confirmed` strictly along the contiguous hole-free frontier
-    /// (ONLY after any rollback replays have completed), measures confirmation latency,
-    /// publishes irreversible Task 1.6.5 effects & `GameEvent::OrderApplied` exact-once,
-    /// and compacts bounded sliding windows behind the confirmed horizon.
-    fn advance_rollback_confirmation_and_publish(&mut self, now: Instant) {
+    /// (ONLY after verifying every newly confirmed tick actually executed with all players'
+    /// final inputs), measures confirmation latency, publishes irreversible Task 1.6.5 effects &
+    /// `GameEvent::OrderApplied` exact-once, and compacts bounded sliding windows.
+    fn advance_rollback_confirmation_and_publish(
+        &mut self,
+        now: Instant,
+    ) -> Result<(), SessionError> {
         let prev_confirmed = self.cached_progress.and_then(|p| p.confirmed).unwrap_or(0);
         let candidate = self
             .lockstep_ledger
@@ -2445,6 +2698,29 @@ impl LightyearAvianSession {
             .map(|c| c.min(self.lockstep_executed_tick))
             .unwrap_or(0);
         let next_confirmed_u64 = prev_confirmed.max(candidate).min(self.lockstep_executed_tick);
+
+        // Fail-closed double lock: before advancing `confirmed` or publishing any irreversible
+        // effect for tick `t`, verify that EVERY player's applied input on tick `t` equals their
+        // actual received input and tick `t` was finalized (not left stale/provisional after a
+        // missed replay).
+        if next_confirmed_u64 > prev_confirmed
+            && let Some(app) = self.app.as_ref()
+        {
+            let journal = app.world().resource::<SessionInputJournal>();
+            let roster = self.local_roster.as_deref().unwrap_or(&[]);
+            for t in (prev_confirmed + 1)..=next_confirmed_u64 {
+                for &player in roster {
+                    let actual = journal.actual_inputs.get(&player).and_then(|m| m.get(&t));
+                    let applied = journal.applied_inputs.get(&player).and_then(|m| m.get(&t));
+                    if actual.is_none() || applied != actual {
+                        return Err(self.fail_with(SessionError::Connection(format!(
+                            "cannot confirm tick {t}: applied input for player {player} does not match actual input (unreplayed mismatch)"
+                        ))));
+                    }
+                }
+            }
+        }
+
         let confirmed = (next_confirmed_u64 > 0).then_some(next_confirmed_u64);
 
         if next_confirmed_u64 > prev_confirmed {
@@ -2493,9 +2769,10 @@ impl LightyearAvianSession {
             calculated: self.lockstep_executed_tick,
             confirmed,
         });
+        Ok(())
     }
 
-    fn refresh_ready_state(&mut self) {
+    fn refresh_ready_state(&mut self) -> Result<(), SessionError> {
         if self.is_lockstep() {
             let confirmed = self
                 .lockstep_ledger
@@ -2508,10 +2785,10 @@ impl LightyearAvianSession {
                 calculated: self.lockstep_executed_tick,
                 confirmed,
             });
-            return;
+            return Ok(());
         }
 
-        self.advance_rollback_confirmation_and_publish(Instant::now());
+        self.advance_rollback_confirmation_and_publish(Instant::now())
     }
 }
 
@@ -2788,7 +3065,7 @@ impl GameSession for LightyearAvianSession {
             // Both strict Lockstep and Rollback pump network I/O, NACK/repairs, and (in Rollback)
             // stock Lightyear rollbacks in PreUpdate without advancing forward gameplay ticks.
             self.pump_lockstep_network()?;
-            self.refresh_ready_state();
+            self.refresh_ready_state()?;
         }
 
         Ok(())
@@ -2864,7 +3141,7 @@ impl GameSession for LightyearAvianSession {
                 }
             }
 
-            self.refresh_ready_state();
+            self.refresh_ready_state()?;
             return Ok(());
         }
 
@@ -2904,10 +3181,10 @@ impl GameSession for LightyearAvianSession {
 
             self.close_lockstep_pause(Instant::now());
             self.lockstep_accumulator -= fixed_dt;
-            self.execute_forward_rollback_tick(next_tick);
+            self.execute_forward_rollback_tick(next_tick)?;
         }
 
-        self.refresh_ready_state();
+        self.refresh_ready_state()?;
         Ok(())
     }
 
@@ -2982,6 +3259,18 @@ mod tests {
             Err(SessionError::Rejected(_))
         ));
         assert_eq!(bad_lockstep.state(), SessionState::Idle);
+
+        // Rollback must reject zero prediction_window_ticks explicitly (no silent override).
+        let mut bad_rollback = LightyearAvianSession::new(LightyearSessionConfig {
+            sync_mode: SyncMode::Rollback,
+            prediction_window_ticks: 0,
+            ..Default::default()
+        });
+        assert!(matches!(
+            bad_rollback.join("bad-rollback-window"),
+            Err(SessionError::Rejected(_))
+        ));
+        assert_eq!(bad_rollback.state(), SessionState::Idle);
     }
 
     /// RED / Negative Control proving WHY Lightyear 0.31's stock zero prediction window
@@ -4306,5 +4595,395 @@ mod tests {
             Some(target_t),
             "velocity corruption after restore at T-1 must produce first divergence at EXACT tick T={target_t}"
         );
+    }
+
+    /// Remark 1 fail-closed proof #1: if stock Lightyear skips replay on a detected mismatch
+    /// (e.g. `RollbackMode::Disabled` or floor blocking restore), `LightyearAvianSession` MUST
+    /// transition to `SessionState::Failed` BEFORE advancing `confirmed` or publishing ANY
+    /// irreversible `GameEvent::OrderApplied` / `GameEffectRecord` for ticks `>= T`.
+    #[test]
+    fn rollback_fail_closed_on_skipped_replay_blocks_confirmation_and_effects() {
+        let addr = spawn_signaling_server("127.0.0.1:0").expect("spawn signaling");
+        let sig_url = format!("ws://{addr}");
+
+        let target_t = 10u64;
+        let base_cfg = LightyearSessionConfig {
+            signaling_url: sig_url,
+            sync_mode: SyncMode::Rollback,
+            tick_rate_hz: 30,
+            expected_peers: 2,
+            input_delay_ticks: 1,
+            prediction_window_ticks: 4,
+            room_seed_override: Some(31337),
+            p2p_start_delay_ticks: 10,
+            handshake_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+
+        let mut cfg_a = base_cfg.clone();
+        cfg_a.player_id_override = Some(1001);
+        cfg_a.test_fault_injector = Some(TransportFaultConfig {
+            rules: vec![TransportFaultRule::HoldUntilLocalCalculated {
+                from_tick: target_t,
+                to_tick: target_t,
+                release_when_local_calc_ge: target_t + 2,
+            }],
+        });
+
+        let mut cfg_b = base_cfg;
+        cfg_b.player_id_override = Some(1002);
+
+        let mut a = LightyearAvianSession::new(cfg_a);
+        let mut b = LightyearAvianSession::new(cfg_b);
+
+        a.join("rollback-skip-failclosed").expect("join a");
+        b.join("rollback-skip-failclosed").expect("join b");
+        drive_pair_until_ready(&mut a, &mut b, Duration::from_secs(10));
+
+        // Sabotage stock Lightyear rollback policy on Peer A ONLY so `run_rollback` skips replay!
+        a.app
+            .as_mut()
+            .unwrap()
+            .world_mut()
+            .resource_mut::<PredictionManager>()
+            .rollback_policy
+            .input = RollbackMode::Disabled;
+
+        let fixed_dt = Duration::from_secs_f64(1.0 / 30.0);
+        let mut sent_b = false;
+        let mut failed_err: Option<SessionError> = None;
+        let mut events_a = Vec::new();
+        let mut effects_a = Vec::new();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while std::time::Instant::now() < deadline && failed_err.is_none() {
+            if let Err(err) = a.poll() {
+                failed_err = Some(err);
+                break;
+            }
+            b.poll().expect("poll b");
+
+            if b.progress().unwrap().calculated >= target_t - 2 && !sent_b {
+                sent_b = true;
+                b.submit(Command::MoveOrder {
+                    id: 901,
+                    target: [6.0, -4.0],
+                })
+                .expect("submit 901");
+            }
+
+            if let Err(err) = a.advance(fixed_dt) {
+                failed_err = Some(err);
+                break;
+            }
+            b.advance(fixed_dt).expect("advance b");
+
+            events_a.extend(a.drain_events());
+            effects_a.extend(a.drain_confirmed_effects());
+            std::thread::sleep(Duration::from_millis(12));
+        }
+
+        // Drain any remaining events/effects after failure — MUST NOT contain tick >= target_t!
+        events_a.extend(a.drain_events());
+        effects_a.extend(a.drain_confirmed_effects());
+
+        let err = failed_err.expect("skipped rollback replay MUST fail closed");
+        assert!(
+            matches!(err, SessionError::Connection(_)),
+            "expected SessionError::Connection, got {err:?}"
+        );
+        assert_eq!(a.state(), SessionState::Failed);
+        assert_eq!(a.progress(), None);
+        assert!(
+            a.last_error()
+                .unwrap_or("")
+                .contains("completed rollback trace"),
+            "unexpected diagnostic error: {:?}",
+            a.last_error()
+        );
+        assert!(
+            !events_a
+                .iter()
+                .any(|e| matches!(e, GameEvent::OrderApplied { id: 901, .. })),
+            "OrderApplied(901) MUST NOT be published when rollback replay failed: {events_a:?}"
+        );
+        assert!(
+            !effects_a.iter().any(|e| e.tick >= target_t),
+            "no confirmed effect for tick >= {target_t} may be published when replay failed: {effects_a:?}"
+        );
+    }
+
+    /// Remark 1 fail-closed proof #2: empty forward step and truncated/counter-mismatched replay
+    /// are rejected fail-closed without advancing `calculated`/`confirmed` or publishing effects.
+    #[test]
+    fn rollback_fail_closed_on_empty_forward_step_and_truncated_replay() {
+        let addr = spawn_signaling_server("127.0.0.1:0").expect("spawn signaling");
+        let sig_url = format!("ws://{addr}");
+
+        let base_cfg = LightyearSessionConfig {
+            signaling_url: sig_url,
+            sync_mode: SyncMode::Rollback,
+            tick_rate_hz: 30,
+            expected_peers: 2,
+            input_delay_ticks: 1,
+            prediction_window_ticks: 4,
+            room_seed_override: Some(41414),
+            p2p_start_delay_ticks: 10,
+            handshake_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+
+        let mut cfg_a = base_cfg.clone();
+        cfg_a.player_id_override = Some(1001);
+        let mut cfg_b = base_cfg;
+        cfg_b.player_id_override = Some(1002);
+
+        let mut a = LightyearAvianSession::new(cfg_a);
+        let mut b = LightyearAvianSession::new(cfg_b);
+
+        a.join("rollback-empty-fwd").expect("join a");
+        b.join("rollback-empty-fwd").expect("join b");
+        drive_pair_until_ready(&mut a, &mut b, Duration::from_secs(10));
+
+        // Advance cleanly to tick 3 first.
+        let fixed_dt = Duration::from_secs_f64(1.0 / 30.0);
+        for _ in 0..3 {
+            a.poll().unwrap();
+            b.poll().unwrap();
+            a.advance(fixed_dt).unwrap();
+            b.advance(fixed_dt).unwrap();
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        let calc_before = a.progress().unwrap().calculated;
+        assert_eq!(calc_before, 3);
+
+        // Unit-test truncated replay & synthetic counter mismatch in `validate_rollback_replay`:
+        let dummy_snap = a.snapshot().unwrap().clone();
+        let make_step = |tick: u64, is_replay: bool, u: u64, p: u64| -> CapturedStep {
+            let mut inputs = BTreeMap::new();
+            inputs.insert(1001, TickInput::empty());
+            inputs.insert(1002, TickInput::empty());
+            CapturedStep {
+                gameplay_tick: tick,
+                network_tick: tick as u32,
+                is_replay,
+                is_provisional: false,
+                substep_count: 6,
+                sim_unit_steps: u,
+                sim_physics_steps: p,
+                state_hash: "h".to_string(),
+                extended_state_hash: "e".to_string(),
+                unit_contact_ticks: 0,
+                applied_orders: Vec::new(),
+                effects: Vec::new(),
+                inputs_by_player: inputs,
+                snapshot: dummy_snap.clone(),
+            }
+        };
+        let mut journal = SessionInputJournal::default();
+        journal.reset_for_session(1, Tick(20), vec![1001, 1002]);
+        for t in 10..=12u64 {
+            journal.actual_inputs.get_mut(&1001).unwrap().insert(t, TickInput::empty());
+            journal.actual_inputs.get_mut(&1002).unwrap().insert(t, TickInput::empty());
+            journal.applied_inputs.get_mut(&1001).unwrap().insert(t, TickInput::empty());
+            journal.applied_inputs.get_mut(&1002).unwrap().insert(t, TickInput::empty());
+        }
+        let trace = CompletedRollbackTrace {
+            restore_tick: 9,
+            replay_from_tick: 10,
+            replay_to_tick: 12,
+            duration_us: 100,
+        };
+        let pre = ArenaSimStepCounters {
+            unit_steps: 20,
+            physics_steps: 20,
+        };
+        // Truncated replay (only 2 of 3 ticks): MUST fail!
+        let trunc_steps = vec![make_step(10, true, 21, 21), make_step(11, true, 22, 22)];
+        let trunc_res = LightyearAvianSession::validate_rollback_replay(
+            10,
+            12,
+            &[1001, 1002],
+            pre,
+            ArenaSimStepCounters {
+                unit_steps: 22,
+                physics_steps: 22,
+            },
+            &trunc_steps,
+            &[CompletedRollbackTrace {
+                restore_tick: 9,
+                replay_from_tick: 10,
+                replay_to_tick: 12,
+                duration_us: 100,
+            }],
+            &journal,
+        );
+        assert!(trunc_res.is_err(), "truncated replay must be rejected");
+
+        // Fake `is_replay: true` without real physics step increment: MUST fail!
+        let full_steps = vec![
+            make_step(10, true, 21, 21),
+            make_step(11, true, 22, 22),
+            make_step(12, true, 23, 23),
+        ];
+        let fake_counter_res = LightyearAvianSession::validate_rollback_replay(
+            10,
+            12,
+            &[1001, 1002],
+            pre,
+            pre, // physics/unit counters did NOT advance!
+            &full_steps,
+            &[trace],
+            &journal,
+        );
+        assert!(
+            fake_counter_res.is_err(),
+            "missing real sim/physics step increment must be rejected even with is_replay=true"
+        );
+
+        // Now sabotage SessionInputJournal on live Peer A so `capture_post_step_observation` captures 0 steps:
+        a.app
+            .as_mut()
+            .unwrap()
+            .world_mut()
+            .resource_mut::<SessionInputJournal>()
+            .enabled = false;
+        let err = a
+            .advance(fixed_dt)
+            .expect_err("empty forward step MUST fail closed");
+        assert!(matches!(err, SessionError::Connection(_)));
+        assert_eq!(a.state(), SessionState::Failed);
+        assert_eq!(
+            a.lockstep_executed_tick, calc_before,
+            "lockstep_executed_tick must NOT advance when forward step fails"
+        );
+        assert_eq!(a.progress(), None);
+        assert!(a.drain_events().is_empty());
+    }
+
+    /// Remark 1 compatibility proof: legitimate repeated rollbacks with remaining holes
+    /// (tick 12 held until calc>=14 AND tick 14 separately held until calc>=16) MUST succeed:
+    /// first rollback replays 12..=14 while 14 is still provisional (`confirmed` stops at 13),
+    /// second rollback replays 14..=16 once 14 arrives (`confirmed` advances to 16), 100% bit-exact!
+    #[test]
+    fn rollback_legitimate_repeated_rollbacks_with_remaining_holes_succeed() {
+        let addr = spawn_signaling_server("127.0.0.1:0").expect("spawn signaling");
+        let sig_url = format!("ws://{addr}");
+
+        let base_cfg = LightyearSessionConfig {
+            signaling_url: sig_url,
+            sync_mode: SyncMode::Rollback,
+            tick_rate_hz: 30,
+            expected_peers: 2,
+            input_delay_ticks: 1,
+            prediction_window_ticks: 6,
+            room_seed_override: Some(52525),
+            p2p_start_delay_ticks: 10,
+            handshake_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+
+        let mut cfg_a = base_cfg.clone();
+        cfg_a.player_id_override = Some(1001);
+        cfg_a.test_fault_injector = Some(TransportFaultConfig {
+            rules: vec![
+                // First hold: tick 12 held until local_calc >= 14.
+                TransportFaultRule::HoldUntilLocalCalculated {
+                    from_tick: 12,
+                    to_tick: 12,
+                    release_when_local_calc_ge: 14,
+                },
+                // Second overlapping hold: tick 15 held until local_calc >= 17.
+                // When tick 12 releases at calc=14, tick 15 is STILL a hole!
+                TransportFaultRule::HoldUntilLocalCalculated {
+                    from_tick: 15,
+                    to_tick: 15,
+                    release_when_local_calc_ge: 17,
+                },
+            ],
+        });
+
+        let mut cfg_b = base_cfg;
+        cfg_b.player_id_override = Some(1002);
+
+        let mut a = LightyearAvianSession::new(cfg_a);
+        let mut b = LightyearAvianSession::new(cfg_b);
+
+        a.join("rollback-repeated-holes").expect("join a");
+        b.join("rollback-repeated-holes").expect("join b");
+        drive_pair_until_ready(&mut a, &mut b, Duration::from_secs(10));
+
+        let fixed_dt = Duration::from_secs_f64(1.0 / 30.0);
+        let end_tick = 26u64;
+        let mut sent_911 = false;
+        let mut sent_912 = false;
+        let mut events_a = Vec::new();
+        let mut events_b = Vec::new();
+        let mut ticks_a = BTreeMap::<u64, LockstepTickRecord>::new();
+        let mut ticks_b = BTreeMap::<u64, LockstepTickRecord>::new();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline
+            && (a.progress().unwrap().confirmed != Some(end_tick)
+                || b.progress().unwrap().confirmed != Some(end_tick))
+        {
+            a.poll().expect("poll a");
+            b.poll().expect("poll b");
+
+            let calc_b = b.progress().unwrap().calculated;
+            if calc_b >= 10 && !sent_911 {
+                sent_911 = true;
+                b.submit(Command::MoveOrder {
+                    id: 911,
+                    target: [5.0, 2.0],
+                })
+                .expect("submit 911");
+            }
+            if calc_b >= 13 && !sent_912 {
+                sent_912 = true;
+                b.submit(Command::MoveOrder {
+                    id: 912,
+                    target: [-4.0, -3.0],
+                })
+                .expect("submit 912");
+            }
+
+            if a.progress().unwrap().calculated < end_tick {
+                a.advance(fixed_dt).expect("advance a");
+            }
+            if b.progress().unwrap().calculated < end_tick {
+                b.advance(fixed_dt).expect("advance b");
+            }
+
+            events_a.extend(a.drain_events());
+            events_b.extend(b.drain_events());
+            for rec in a.drain_lockstep_tick_records() {
+                ticks_a.insert(rec.gameplay_tick, rec);
+            }
+            for rec in b.drain_lockstep_tick_records() {
+                ticks_b.insert(rec.gameplay_tick, rec);
+            }
+            std::thread::sleep(Duration::from_millis(12));
+        }
+
+        assert_eq!(a.state(), SessionState::Ready);
+        assert_eq!(b.state(), SessionState::Ready);
+        assert!(
+            a.diagnostics().rollback_count >= 2,
+            "expected >= 2 legitimate rollbacks across staggered holes, got {}",
+            a.diagnostics().rollback_count
+        );
+        assert_eq!(a.progress().unwrap().confirmed, Some(end_tick));
+        assert_eq!(b.progress().unwrap().confirmed, Some(end_tick));
+        assert_eq!(events_a, events_b);
+        for t in 1..=end_tick {
+            let ra = ticks_a.get(&t).expect("tick a");
+            let rb = ticks_b.get(&t).expect("tick b");
+            assert_eq!(ra.state_hash, rb.state_hash, "state_hash mismatch at tick {t}");
+            assert_eq!(
+                ra.extended_state_hash, rb.extended_state_hash,
+                "extended_state_hash mismatch at tick {t}"
+            );
+        }
     }
 }

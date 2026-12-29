@@ -83,6 +83,8 @@ impl TransportFaultConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FaultDeliveryEvent {
     pub wall_ms: u64,
+    #[serde(default)]
+    pub local_calc_tick: u64,
     pub from_player: PlayerId,
     pub action: String,
     pub msg_kind: String,
@@ -175,9 +177,11 @@ impl TransportFaultInjector {
         now.saturating_duration_since(self.origin).as_millis() as u64
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record(
         &mut self,
         now: Instant,
+        local_calc_tick: u64,
         from_player: PlayerId,
         action: &str,
         msg: &Sr2LockstepWireMsg,
@@ -190,6 +194,7 @@ impl TransportFaultInjector {
         }
         self.delivery_log.push_back(FaultDeliveryEvent {
             wall_ms: self.wall_ms(now),
+            local_calc_tick,
             from_player,
             action: action.to_string(),
             msg_kind: msg.kind_label().to_string(),
@@ -214,6 +219,7 @@ impl TransportFaultInjector {
             if now >= pkt.release_at {
                 self.record(
                     now,
+                    local_calc_tick,
                     pkt.from_player,
                     "released",
                     &pkt.msg,
@@ -233,6 +239,7 @@ impl TransportFaultInjector {
             if local_calc_tick >= pkt.release_when_local_calc_ge {
                 self.record(
                     now,
+                    local_calc_tick,
                     pkt.from_player,
                     "released",
                     &pkt.msg,
@@ -274,6 +281,7 @@ impl TransportFaultInjector {
                             let drop_num = *count;
                             self.record(
                                 now,
+                                local_calc_tick,
                                 from_player,
                                 "dropped",
                                 &msg,
@@ -315,6 +323,7 @@ impl TransportFaultInjector {
                     );
                     self.record(
                         now,
+                        local_calc_tick,
                         from_player,
                         "delayed",
                         &msg,
@@ -352,6 +361,7 @@ impl TransportFaultInjector {
                             );
                             self.record(
                                 now,
+                                local_calc_tick,
                                 from_player,
                                 "delayed",
                                 &msg,
@@ -398,6 +408,7 @@ impl TransportFaultInjector {
                 if let Some((hold_tick, release_after_newer_tick)) = matched_reorder {
                     self.record(
                         now,
+                        local_calc_tick,
                         from_player,
                         "reordered_held",
                         &msg,
@@ -482,6 +493,7 @@ impl TransportFaultInjector {
             };
             self.record(
                 now,
+                local_calc_tick,
                 from_player,
                 "delivered",
                 &msg_to_deliver,
@@ -493,6 +505,7 @@ impl TransportFaultInjector {
             for copy_idx in 1..=extra_dups {
                 self.record(
                     now,
+                    local_calc_tick,
                     from_player,
                     "duplicated",
                     &msg_to_deliver,
@@ -523,6 +536,7 @@ impl TransportFaultInjector {
                         }
                         self.record(
                             now,
+                            local_calc_tick,
                             held.from_player,
                             "reordered_released",
                             &held.msg,

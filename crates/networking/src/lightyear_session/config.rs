@@ -117,6 +117,11 @@ impl LightyearSessionConfig {
                 self.prediction_window_ticks
             )));
         }
+        if self.sync_mode == SyncMode::Rollback && self.prediction_window_ticks == 0 {
+            return Err(SessionError::Rejected(
+                "lightyear rollback mode requires prediction_window_ticks >= 1, got 0".to_string(),
+            ));
+        }
         if self.expected_peers < 2 {
             return Err(SessionError::Rejected(format!(
                 "lightyear P2P session requires expected_peers >= 2, got {}",
