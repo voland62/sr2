@@ -52,6 +52,35 @@ fn line(out: &mut BufWriter<File>, value: &impl serde::Serialize) -> Result<()> 
     Ok(())
 }
 
+/// Serializes an `ArenaSnapshot` while adding exact decimal `id_str` fields on every player
+/// so JS verifiers never lose precision on 64-bit `PlayerId` values above `2^53`.
+fn snapshot_with_exact_ids(snap: &sr2_protocol::ArenaSnapshot) -> Value {
+    let players: Vec<Value> = snap
+        .players
+        .iter()
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "id_str": p.id.to_string(),
+                "color_index": p.color_index,
+                "position": p.position,
+                "velocity": p.velocity,
+                "yaw": p.yaw,
+                "input": p.input,
+                "move_target": p.move_target,
+            })
+        })
+        .collect();
+    json!({
+        "tick": snap.tick,
+        "tick_rate_hz": snap.tick_rate_hz,
+        "room_seed": snap.room_seed,
+        "room_seed_str": snap.room_seed.to_string(),
+        "arena_half_extent": snap.arena_half_extent,
+        "players": players,
+    })
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     let [directory, slot] = args else {
         return Err("expected output directory and slot".into());
@@ -148,14 +177,32 @@ fn run_lightyear_peer(dir: &Path, i: usize, cfg: &Config) -> Result<()> {
     let diag = s.diagnostics();
     let before = diag.traffic;
     let current = s.config();
+    let init_snap = s.snapshot();
+    let arena_half_extent = init_snap.as_ref().map_or(24.0_f32, |v| v.arena_half_extent);
+    let roster_str: Vec<String> = diag.roster.iter().map(u64::to_string).collect();
+    let neighbors_str: Vec<String> = diag.connected_peers.iter().map(u64::to_string).collect();
     let initial = json!({"slot":i,"pid":std::process::id(),"id":diag.local_player_id,
-        "roster":diag.roster,"seed":current.room_seed_override,"peers":current.expected_peers,
+        "id_str":diag.local_player_id.map(|v| v.to_string()),
+        "roster":diag.roster,"roster_str":roster_str,"seed":current.room_seed_override,"peers":current.expected_peers,
         "sync":match current.sync_mode {SyncMode::Rollback=>"rollback",SyncMode::Lockstep=>"lockstep",_=>"invalid"},
         "handshake_ms":init.elapsed().as_millis(),"hz":current.tick_rate_hz,"fps":cfg.fps,
         "window":current.prediction_window_ticks,"delay":current.input_delay_ticks,
-        "history":s.memory_footprint().history_window_ticks,"units":s.snapshot().map(|v|v.players.len()),
+        "history":s.memory_footprint().history_window_ticks,"units":init_snap.as_ref().map(|v|v.players.len()),
         "started":diag.p2p_started,"start":diag.p2p_start_tick,"substeps":diag.substep_count,
-        "hash":diag.initial_state_hash,"poses":s.snapshot(),"neighbors":diag.connected_peers});
+        "physics":{
+            "engine":"avian_3d",
+            "arena_half_extent":arena_half_extent,
+            "cube_half_extent":0.6_f32,
+            "move_speed":9.5_f32,
+            "accel":42.0_f32,
+            "turn_speed":2.6_f32,
+            "auto_align_speed":10.0_f32,
+            "move_target_arrival_radius":0.35_f32,
+            "substeps":diag.substep_count,
+            "dt":1.0_f32 / (current.tick_rate_hz as f32),
+        },
+        "hash":diag.initial_state_hash,"poses":init_snap.map(snapshot_with_exact_ids),
+        "neighbors":diag.connected_peers,"neighbors_str":neighbors_str});
     fs::write(file("ready.json"), serde_json::to_vec(&initial)?)?;
     while !dir.join("start").exists() {
         s.poll().map_err(err)?;
@@ -370,14 +417,19 @@ fn run_reference_peer(dir: &Path, i: usize, cfg: &Config) -> Result<()> {
     let mut roster: Vec<u64> = session.sim().players().keys().copied().collect();
     roster.sort_unstable();
     let neighbors: Vec<u64> = roster.iter().copied().filter(|&id| id != local_id).collect();
+    let roster_str: Vec<String> = roster.iter().map(u64::to_string).collect();
+    let neighbors_str: Vec<String> = neighbors.iter().map(u64::to_string).collect();
     let tx_before = session.traffic_stats().map_or(0u64, |t| t.tx_bytes);
     let rx_before = session.traffic_stats().map_or(0u64, |t| t.rx_bytes);
     let start_sim_tick = session.sim().tick;
+    let init_snap = session.sim().to_snapshot();
     let initial = json!({
         "slot": i,
         "pid": std::process::id(),
         "id": local_id,
+        "id_str": local_id.to_string(),
         "roster": roster,
+        "roster_str": roster_str,
         "seed": cfg.seed,
         "peers": cfg.peers,
         "sync": "state-sync",
@@ -391,9 +443,22 @@ fn run_reference_peer(dir: &Path, i: usize, cfg: &Config) -> Result<()> {
         "started": true,
         "start": start_sim_tick,
         "substeps": 1,
+        "physics": {
+            "engine": "sr2_simulation_reference",
+            "arena_half_extent": session.sim().arena_half_extent,
+            "cube_half_extent": sr2_simulation::arena::PLAYER_CUBE_HALF_EXTENT,
+            "move_speed": sr2_simulation::arena::PLAYER_MOVE_SPEED,
+            "accel": sr2_simulation::arena::PLAYER_ACCEL,
+            "turn_speed": sr2_simulation::arena::PLAYER_TURN_SPEED,
+            "auto_align_speed": sr2_simulation::arena::PLAYER_AUTO_ALIGN_SPEED,
+            "move_target_arrival_radius": sr2_simulation::arena::MOVE_TARGET_ARRIVAL_RADIUS,
+            "substeps": 1,
+            "dt": session.sim().dt,
+        },
         "hash": session.sim().state_hash_hex(),
-        "poses": session.sim().to_snapshot(),
+        "poses": snapshot_with_exact_ids(&init_snap),
         "neighbors": neighbors,
+        "neighbors_str": neighbors_str,
     });
     fs::write(file("ready.json"), serde_json::to_vec(&initial)?)?;
 
@@ -436,13 +501,19 @@ fn run_reference_peer(dir: &Path, i: usize, cfg: &Config) -> Result<()> {
                     session.issue_local_move_order(target[0], target[1]);
                     pending_cmds.push(("rts_order", Some(id), submit_at));
                 }
-                _ => return Err("bad benchmark action".into()),
+                _ => {
+                    failure = Some("bad benchmark action".to_owned());
+                    break;
+                }
             }
             line(
                 &mut timeline,
                 &json!({"submit_us": time_us, "action": next_action, "tick": a.tick}),
             )?;
             next_action += 1;
+        }
+        if failure.is_some() {
+            break;
         }
 
         let frame_now = time_us * cfg.fps as u64 / 1_000_000;
@@ -493,7 +564,7 @@ fn run_reference_peer(dir: &Path, i: usize, cfg: &Config) -> Result<()> {
                     "tick": executed_rel_ticks,
                     "sim_tick": snap.tick,
                     "state_hash": hash,
-                    "snapshot": snap,
+                    "snapshot": snapshot_with_exact_ids(&snap),
                 }),
             )?;
         }
@@ -582,6 +653,9 @@ fn run_reference_peer(dir: &Path, i: usize, cfg: &Config) -> Result<()> {
     }
     fs::write(file("report.tmp"), serde_json::to_vec(&report)?)?;
     fs::rename(file("report.tmp"), file("report.json"))?;
+    if !completed {
+        return Err("incomplete reference measurement".into());
+    }
 
     let wait = Instant::now();
     while !dir.join("finish").exists() && wait.elapsed().as_secs() < 15 {
