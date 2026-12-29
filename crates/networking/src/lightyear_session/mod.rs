@@ -793,6 +793,7 @@ pub struct LightyearSessionDiagnostics {
     pub is_host: bool,
     pub epoch: u64,
     pub peer_count: usize,
+    pub connected_peers: Vec<PlayerId>,
     pub roster: Vec<PlayerId>,
     pub initial_state_hash: Option<String>,
     pub ch1_handshake_complete: bool,
@@ -937,6 +938,9 @@ pub struct LightyearAvianSession {
     outstanding_catchups: BTreeMap<PlayerId, (u64, String, String)>,
     previously_departed_players: BTreeSet<PlayerId>,
     graceful_departures: BTreeSet<PlayerId>,
+    locally_disconnected_players: BTreeSet<PlayerId>,
+    committed_target_epoch: u64,
+    deferred_epoch_commit: Option<dynamic_room::DeferredEpochCommit>,
     buffered_recovery_reports: BTreeMap<u64, BTreeMap<PlayerId, dynamic_room::PeerRecoveryReport>>,
     next_epoch_ch0_buffer: dynamic_room::NextEpochCh0Buffer,
     transition_held_input: Option<MoveInput>,
@@ -1026,6 +1030,9 @@ impl LightyearAvianSession {
             outstanding_catchups: BTreeMap::new(),
             previously_departed_players: BTreeSet::new(),
             graceful_departures: BTreeSet::new(),
+            locally_disconnected_players: BTreeSet::new(),
+            committed_target_epoch: 0,
+            deferred_epoch_commit: None,
             buffered_recovery_reports: BTreeMap::new(),
             next_epoch_ch0_buffer: dynamic_room::NextEpochCh0Buffer::default(),
             transition_held_input: None,
@@ -1257,6 +1264,11 @@ impl LightyearAvianSession {
             is_host: self.is_host(),
             epoch: self.epoch,
             peer_count,
+            connected_peers: self
+                .transport
+                .as_ref()
+                .map(|t| t.connected_player_ids())
+                .unwrap_or_default(),
             roster: self.local_roster.clone().unwrap_or_default(),
             initial_state_hash: self.local_initial_hash.clone(),
             ch1_handshake_complete: self.ch1_handshake_complete,
@@ -1522,6 +1534,9 @@ impl LightyearAvianSession {
         self.outstanding_catchups.clear();
         self.previously_departed_players.clear();
         self.graceful_departures.clear();
+        self.locally_disconnected_players.clear();
+        self.committed_target_epoch = 0;
+        self.deferred_epoch_commit = None;
         self.buffered_recovery_reports.clear();
         self.next_epoch_ch0_buffer.clear();
         self.transition_held_input = None;
@@ -3216,10 +3231,12 @@ impl GameSession for LightyearAvianSession {
                     );
                     self.send_pending_hellos();
                 }
-                MatchboxTransportEvent::PeerConnected { .. } => {
+                MatchboxTransportEvent::PeerConnected { player_id, .. } => {
+                    self.locally_disconnected_players.remove(&player_id);
                     self.send_pending_hellos();
                 }
                 MatchboxTransportEvent::PeerDisconnected { player_id, .. } => {
+                    self.locally_disconnected_players.insert(player_id);
                     if let (Some(app), Some(&link_entity)) =
                         (self.app.as_mut(), self.peer_links.get(&player_id))
                         && let Ok(mut entity_mut) = app.world_mut().get_entity_mut(link_entity)
@@ -3411,6 +3428,13 @@ impl GameSession for LightyearAvianSession {
             if self.pending_epoch_activation.is_some() {
                 self.poll_pending_epoch_activation()?;
                 return Ok(());
+            }
+            if self.deferred_epoch_commit.is_some() {
+                self.try_apply_deferred_epoch_commit()?;
+                if self.pending_epoch_activation.is_some() {
+                    self.poll_pending_epoch_activation()?;
+                    return Ok(());
+                }
             }
             if self.active_recovery.is_some() {
                 self.check_dynamic_transition_timeouts()?;

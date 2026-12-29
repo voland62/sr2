@@ -43,6 +43,109 @@ pub const MAX_RECOVERY_HASHES: usize = 32;
 pub const MAX_NEXT_EPOCH_CH0_BUFFER_PER_PEER: usize = 64;
 /// Default bounded ring capacity for [`EpochTransitionRecord`] telemetry.
 pub const DEFAULT_EPOCH_TRANSITION_CAP: usize = 64;
+/// Maximum grace period to hold an incoming removal `EpochCommit` that arrived slightly before
+/// local WebRTC reported `PeerDisconnected` for `removed_players`. If any removed peer remains
+/// locally connected past this window, the commit is dropped as unauthorized (never evicting a
+/// live host or active peer on hearsay).
+pub const DEFERRED_EPOCH_COMMIT_GRACE: Duration = Duration::from_secs(2);
+
+/// Result of evaluating whether a surviving subset can safely form `epoch + 1` without
+/// risking split-brain across a network partition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecoveryQuorumOutcome {
+    /// Every departed player is locally proven to have exited gracefully (`ControlMessage::Leaving`
+    /// for the current epoch). Any non-empty surviving set (including solo `2 -> 1`) is safe.
+    GracefulOnly,
+    /// At least one departure is ungraceful / unclear link loss, and the surviving group holds a
+    /// strict majority of the non-gracefully-departed roster (`surviving * 2 > effective_base`).
+    StrictMajority {
+        surviving_count: usize,
+        effective_base_count: usize,
+    },
+    /// Cannot safely migrate without risking two independent diverging epochs (e.g. `1+1`,
+    /// `2+2`, or a strict minority). Must fail closed with explicit diagnostics.
+    InsufficientQuorum {
+        surviving_count: usize,
+        effective_base_count: usize,
+        ungraceful_departed: Vec<PlayerId>,
+    },
+}
+
+/// Evaluates split-brain safety for a departure/crash recovery transition from `previous_roster`.
+///
+/// - Proven graceful exits (`graceful_departures`) are excluded from the quorum denominator
+///   because those peers voluntarily left and cannot form a competing epoch.
+/// - If all departed peers exited gracefully, even solo continuation (`2 -> 1`) is permitted.
+/// - If any departed peer disappeared ungracefully (crash or unclear network partition), a strict
+///   majority (`surviving_count * 2 > effective_base_count`) is required so at most one connected
+///   component can ever advance to `epoch + 1`.
+pub fn evaluate_recovery_quorum(
+    previous_roster: &[PlayerId],
+    departed: &BTreeSet<PlayerId>,
+    graceful_departures: &BTreeSet<PlayerId>,
+) -> RecoveryQuorumOutcome {
+    let roster_set: BTreeSet<PlayerId> = previous_roster.iter().copied().collect();
+    let effective_departed: BTreeSet<PlayerId> =
+        departed.intersection(&roster_set).copied().collect();
+    let surviving_count = roster_set.len().saturating_sub(effective_departed.len());
+
+    let ungraceful_departed: Vec<PlayerId> = effective_departed
+        .iter()
+        .copied()
+        .filter(|id| !graceful_departures.contains(id))
+        .collect();
+
+    if surviving_count == 0 {
+        return RecoveryQuorumOutcome::InsufficientQuorum {
+            surviving_count: 0,
+            effective_base_count: roster_set.len(),
+            ungraceful_departed,
+        };
+    }
+
+    if ungraceful_departed.is_empty() {
+        return RecoveryQuorumOutcome::GracefulOnly;
+    }
+
+    let graceful_count = effective_departed
+        .len()
+        .saturating_sub(ungraceful_departed.len());
+    let effective_base_count = roster_set.len().saturating_sub(graceful_count);
+
+    if surviving_count * 2 > effective_base_count {
+        RecoveryQuorumOutcome::StrictMajority {
+            surviving_count,
+            effective_base_count,
+        }
+    } else {
+        RecoveryQuorumOutcome::InsufficientQuorum {
+            surviving_count,
+            effective_base_count,
+            ungraceful_departed,
+        }
+    }
+}
+
+/// Incoming removal `EpochCommit` deferred briefly while waiting for local WebRTC/control
+/// confirmation that every player in `removed_players` actually departed.
+#[derive(Clone, Debug)]
+pub struct DeferredEpochCommit {
+    pub received_at: Instant,
+    pub from_player: PlayerId,
+    pub from_epoch: u64,
+    pub target_epoch: u64,
+    pub coordinator: PlayerId,
+    pub activation_tick: u64,
+    pub next_roster: Vec<PlayerId>,
+    pub next_host_id: PlayerId,
+    pub added_players: Vec<PlayerId>,
+    pub removed_players: Vec<PlayerId>,
+    pub reason: String,
+    pub pre_change_state_hash: String,
+    pub pre_change_extended_state_hash: String,
+    pub base_checkpoint: ArenaWorldCheckpoint,
+    pub catchup_delta_tail: Vec<(u64, BTreeMap<PlayerId, TickInput>)>,
+}
 
 /// Wraps a raw Lightyear `ch0` datagram with `[b'S', b'E', epoch_le_u64]`.
 pub fn wrap_ch0_epoch_packet(epoch: u64, payload: Bytes) -> Bytes {

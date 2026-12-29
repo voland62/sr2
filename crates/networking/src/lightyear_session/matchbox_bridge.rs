@@ -201,6 +201,7 @@ impl MatchboxP2PTransport {
             events.push(MatchboxTransportEvent::LocalAssigned { peer_id, player_id });
         }
 
+        let mut disconnected_this_poll: Vec<(PeerId, PlayerId)> = Vec::new();
         match self.socket.try_update_peers() {
             Ok(changes) => {
                 for (peer_id, state) in changes {
@@ -218,16 +219,10 @@ impl MatchboxP2PTransport {
                         PeerState::Disconnected => {
                             let mapped_player = self
                                 .connected_peers
-                                .remove(&peer_id)
+                                .get(&peer_id)
+                                .copied()
                                 .unwrap_or(player_id);
-                            if self.player_to_peer.get(&mapped_player) == Some(&peer_id) {
-                                self.player_to_peer.remove(&mapped_player);
-                            }
-                            self.disconnected_peers.insert(peer_id);
-                            events.push(MatchboxTransportEvent::PeerDisconnected {
-                                peer_id,
-                                player_id: mapped_player,
-                            });
+                            disconnected_this_poll.push((peer_id, mapped_player));
                         }
                     }
                 }
@@ -249,8 +244,10 @@ impl MatchboxP2PTransport {
             events.push(MatchboxTransportEvent::LocalAssigned { peer_id, player_id });
         }
 
-        // Drain channel 1 (reliable ordered control messages) first so rejections/handshakes
-        // are processed ahead of any channel 0 datagrams.
+        // Drain channel 1 (reliable ordered control messages) BEFORE emitting same-poll
+        // PeerDisconnected so a final `ControlMessage::Leaving` sent right before socket close
+        // is delivered ahead of the disconnect notification (while previously disconnected peers
+        // already in `self.disconnected_peers` still have stale packets dropped).
         let control_packets = self.socket.channel_mut(CHANNEL_CONTROL).receive();
         for (from_peer, packet) in control_packets {
             if self.disconnected_peers.contains(&from_peer) {
@@ -276,6 +273,20 @@ impl MatchboxP2PTransport {
                     error: err.to_string(),
                 }),
             }
+        }
+
+        // Now apply same-poll PeerDisconnected transitions so channel 0 datagrams from departed
+        // peers are filtered out immediately.
+        for (peer_id, mapped_player) in disconnected_this_poll {
+            self.connected_peers.remove(&peer_id);
+            if self.player_to_peer.get(&mapped_player) == Some(&peer_id) {
+                self.player_to_peer.remove(&mapped_player);
+            }
+            self.disconnected_peers.insert(peer_id);
+            events.push(MatchboxTransportEvent::PeerDisconnected {
+                peer_id,
+                player_id: mapped_player,
+            });
         }
 
         // Drain channel 0 (unordered unreliable datagrams for Lightyear Link).
@@ -365,7 +376,13 @@ impl MatchboxP2PTransport {
     }
 
     /// Rebinds a connected transport `PeerId` to its negotiated gameplay `PlayerId` from `ch1` `Hello`.
+    /// Ignores peers that have already disconnected so a same-poll trailing `Hello` can never
+    /// resurrect a dead peer in `connected_peers` / `player_to_peer`.
     pub fn bind_peer_player_id(&mut self, peer_id: PeerId, player_id: PlayerId) {
+        if self.disconnected_peers.contains(&peer_id) || !self.connected_peers.contains_key(&peer_id)
+        {
+            return;
+        }
         if let Some(old_player) = self.connected_peers.insert(peer_id, player_id)
             && old_player != player_id
             && self.player_to_peer.get(&old_player) == Some(&peer_id)
@@ -389,6 +406,13 @@ impl MatchboxP2PTransport {
 
     pub fn peer_count(&self) -> usize {
         self.connected_peers.len()
+    }
+
+    pub fn connected_player_ids(&self) -> Vec<PlayerId> {
+        let mut ids: Vec<PlayerId> = self.connected_peers.values().copied().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     }
 
     pub fn signaling_status(&self) -> SignalingStatus {

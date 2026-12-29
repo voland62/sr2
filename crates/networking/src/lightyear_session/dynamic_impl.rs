@@ -42,8 +42,9 @@ fn from_wire_tail(tail: Vec<WireTickInputsEntry>) -> Vec<(u64, BTreeMap<PlayerId
 }
 use super::dynamic_room::{
     ActiveEpochProposal, ActiveRecoveryTracker, DEFAULT_EPOCH_TRANSITION_CAP,
-    EpochTransitionRecord, LateJoinClientState, MAX_RECOVERY_HASHES, PeerRecoveryReport,
-    PendingEpochActivation, elect_room_coordinator, replay_checkpoint_tail,
+    DEFERRED_EPOCH_COMMIT_GRACE, DeferredEpochCommit, EpochTransitionRecord, LateJoinClientState,
+    MAX_RECOVERY_HASHES, PeerRecoveryReport, PendingEpochActivation, RecoveryQuorumOutcome,
+    elect_room_coordinator, evaluate_recovery_quorum, replay_checkpoint_tail,
     unwrap_ch0_epoch_packet, wrap_ch0_epoch_packet,
 };
 use super::input::LocalCommandInbox;
@@ -75,6 +76,22 @@ impl LightyearAvianSession {
         self.pending_epoch_activation.is_some()
             || self.active_recovery.is_some()
             || self.active_proposal.is_some()
+    }
+
+    /// Returns `true` strictly when this peer has local proof that `player_id` departed the
+    /// current epoch (either a validated `ControlMessage::Leaving` for `self.epoch` or a local
+    /// WebRTC `PeerDisconnected` with the peer no longer connected on transport).
+    fn is_locally_confirmed_departed(&self, player_id: PlayerId) -> bool {
+        if self.graceful_departures.contains(&player_id) {
+            return true;
+        }
+        if !self.locally_disconnected_players.contains(&player_id) {
+            return false;
+        }
+        !self
+            .transport
+            .as_ref()
+            .is_some_and(|t| t.is_player_connected(player_id))
     }
 
     /// Bounded live ring of recorded [`EpochTransitionRecord`] events.
@@ -235,6 +252,7 @@ impl LightyearAvianSession {
         let prior_counters = self.sim_step_counters();
 
         self.epoch = target_epoch;
+        self.committed_target_epoch = self.committed_target_epoch.max(target_epoch);
         let roster = vec![local_id];
         self.local_roster = Some(roster.clone());
         self.ch1_handshake_complete = true;
@@ -243,6 +261,9 @@ impl LightyearAvianSession {
         self.active_proposal = None;
         self.active_recovery = None;
         self.pending_epoch_activation = None;
+        self.deferred_epoch_commit = None;
+        self.graceful_departures.clear();
+        self.locally_disconnected_players.clear();
         self.next_epoch_ch0_buffer.clear();
 
         let mut app = self.build_headless_app(&self.room_id);
@@ -480,14 +501,28 @@ impl LightyearAvianSession {
             if let Some(existing_peer) = t.peer_for_player(remote_id)
                 && existing_peer != from_peer
             {
-                let reason = format!(
-                    "duplicate active player_id {remote_id} on two PeerIds ({existing_peer:?} vs {from_peer:?})"
-                );
-                t.send_control_to_peer(from_peer, &ControlMessage::Reject { reason: reason.clone() });
-                return Ok(());
+                let still_in_active_roster = self
+                    .local_roster
+                    .as_ref()
+                    .is_some_and(|r| r.contains(&remote_id));
+                // Reject live duplicate PlayerId collisions, while allowing an immediate rejoin
+                // from a new PeerId when the old PeerId already gracefully left the active roster.
+                if still_in_active_roster && !self.graceful_departures.contains(&remote_id) {
+                    let reason = format!(
+                        "duplicate active player_id {remote_id} on two PeerIds ({existing_peer:?} vs {from_peer:?})"
+                    );
+                    t.send_control_to_peer(
+                        from_peer,
+                        &ControlMessage::Reject {
+                            reason: reason.clone(),
+                        },
+                    );
+                    return Ok(());
+                }
             }
             t.bind_peer_player_id(from_peer, remote_id);
         }
+        self.locally_disconnected_players.remove(&remote_id);
 
         // Validate session configuration compatibility.
         if let Some(local_hs) = self.build_current_handshake()
@@ -1275,6 +1310,9 @@ impl LightyearAvianSession {
 
         let active_roster = self.local_roster.clone().unwrap_or_default();
         let prop = self.active_proposal.clone().expect("active_proposal set");
+        if self.committed_target_epoch >= prop.target_epoch {
+            return Ok(());
+        }
         if !active_roster.iter().all(|id| prop.ready_acks.contains_key(id)) {
             return Ok(());
         }
@@ -1343,6 +1381,7 @@ impl LightyearAvianSession {
             catchup_delta_tail: to_wire_tail(delta_tail.clone()),
         };
 
+        self.committed_target_epoch = prop.target_epoch;
         if let Some(t) = self.transport.as_mut() {
             for &peer in &prop.next_roster {
                 if peer != local_id {
@@ -1395,6 +1434,17 @@ impl LightyearAvianSession {
             self.dynamic_stats.unauthorized_ch1_dropped += 1;
             return Ok(());
         }
+        if !added_players.is_empty() && !removed_players.is_empty() {
+            self.dynamic_stats.unauthorized_ch1_dropped += 1;
+            return Ok(());
+        }
+        let mut sorted_roster = next_roster.clone();
+        sorted_roster.sort_unstable();
+        sorted_roster.dedup();
+        if sorted_roster != next_roster || next_roster.is_empty() {
+            self.dynamic_stats.unauthorized_ch1_dropped += 1;
+            return Ok(());
+        }
         if let Err(err) = base_checkpoint.verify_integrity() {
             let msg = format!("received corrupted base_checkpoint in EpochCommit: {err}");
             return Err(self.fail_with(SessionError::Rejected(msg)));
@@ -1421,7 +1471,17 @@ impl LightyearAvianSession {
             if coordinator != lj.host_id
                 || from_epoch != lj.known_epoch
                 || target_epoch != from_epoch + 1
+                || !removed_players.is_empty()
+                || !added_players.contains(&local_id)
             {
+                self.dynamic_stats.unauthorized_ch1_dropped += 1;
+                return Ok(());
+            }
+            let mut expected_join_roster = lj.active_roster.clone();
+            expected_join_roster.extend(added_players.iter().copied());
+            expected_join_roster.sort_unstable();
+            expected_join_roster.dedup();
+            if next_roster != expected_join_roster {
                 self.dynamic_stats.unauthorized_ch1_dropped += 1;
                 return Ok(());
             }
@@ -1472,6 +1532,7 @@ impl LightyearAvianSession {
                 )));
             }
 
+            self.committed_target_epoch = target_epoch;
             return self.begin_epoch_activation(
                 from_epoch,
                 target_epoch,
@@ -1492,11 +1553,11 @@ impl LightyearAvianSession {
         if self.state != SessionState::Ready {
             return Ok(());
         }
-        if from_epoch < self.epoch {
+        if from_epoch != self.epoch || target_epoch != self.epoch + 1 {
             self.dynamic_stats.stale_epoch_ch1_dropped += 1;
             return Ok(());
         }
-        if from_epoch != self.epoch || target_epoch != self.epoch + 1 {
+        if self.committed_target_epoch >= target_epoch {
             self.dynamic_stats.stale_epoch_ch1_dropped += 1;
             return Ok(());
         }
@@ -1504,8 +1565,14 @@ impl LightyearAvianSession {
         let current_roster = self.local_roster.clone().unwrap_or_default();
         let is_removal_transition = !removed_players.is_empty();
         if is_removal_transition {
-            // Recovery/migration coordinator MUST be min(surviving_roster) = min(current_roster \ removed).
             let removed_set: BTreeSet<PlayerId> = removed_players.iter().copied().collect();
+            if removed_set.len() != removed_players.len()
+                || removed_set.contains(&local_id)
+                || !removed_set.iter().all(|id| current_roster.contains(id))
+            {
+                self.dynamic_stats.unauthorized_ch1_dropped += 1;
+                return Ok(());
+            }
             let expected_survivors: Vec<PlayerId> = current_roster
                 .iter()
                 .copied()
@@ -1513,19 +1580,194 @@ impl LightyearAvianSession {
                 .collect();
             if elect_room_coordinator(&expected_survivors) != Some(coordinator)
                 || next_roster != expected_survivors
+                || next_host_id != coordinator
             {
                 self.dynamic_stats.unauthorized_ch1_dropped += 1;
                 return Ok(());
             }
-        } else if self.host_player_id() != Some(coordinator) {
-            self.dynamic_stats.unauthorized_ch1_dropped += 1;
-            return Ok(());
+
+            // Require local proof of departure for EVERY removed player (never accept arbitrary
+            // eviction of a live host or peer on another peer's say-so). If the commit raced
+            // slightly ahead of our local WebRTC PeerDisconnected event, defer briefly without
+            // mutating state or publishing events.
+            let all_locally_departed = removed_set
+                .iter()
+                .all(|&id| self.is_locally_confirmed_departed(id));
+            if !all_locally_departed {
+                let replace = self.deferred_epoch_commit.as_ref().is_none_or(|d| {
+                    d.from_epoch == from_epoch
+                        && d.target_epoch == target_epoch
+                        && d.coordinator == coordinator
+                });
+                if replace {
+                    self.deferred_epoch_commit = Some(DeferredEpochCommit {
+                        received_at: Instant::now(),
+                        from_player,
+                        from_epoch,
+                        target_epoch,
+                        coordinator,
+                        activation_tick,
+                        next_roster,
+                        next_host_id,
+                        added_players,
+                        removed_players,
+                        reason,
+                        pre_change_state_hash,
+                        pre_change_extended_state_hash,
+                        base_checkpoint,
+                        catchup_delta_tail,
+                    });
+                } else {
+                    self.dynamic_stats.unauthorized_ch1_dropped += 1;
+                }
+                return Ok(());
+            }
+
+            // Enforce local split-brain quorum protection before accepting any removal commit.
+            if let RecoveryQuorumOutcome::InsufficientQuorum {
+                surviving_count,
+                effective_base_count,
+                ungraceful_departed,
+            } = evaluate_recovery_quorum(&current_roster, &removed_set, &self.graceful_departures)
+            {
+                return Err(self.fail_with(SessionError::Connection(format!(
+                    "refusing removal EpochCommit {from_epoch} -> {target_epoch} without strict majority \
+                     (surviving={surviving_count} of effective_base={effective_base_count}, ungraceful={ungraceful_departed:?})"
+                ))));
+            }
+        } else {
+            if self.host_player_id() != Some(coordinator) || added_players.is_empty() {
+                self.dynamic_stats.unauthorized_ch1_dropped += 1;
+                return Ok(());
+            }
+            let added_set: BTreeSet<PlayerId> = added_players.iter().copied().collect();
+            if added_set.len() != added_players.len()
+                || added_set.iter().any(|id| current_roster.contains(id))
+            {
+                self.dynamic_stats.unauthorized_ch1_dropped += 1;
+                return Ok(());
+            }
+            let mut expected_next = current_roster.clone();
+            expected_next.extend(added_players.iter().copied());
+            expected_next.sort_unstable();
+            expected_next.dedup();
+            if next_roster != expected_next {
+                self.dynamic_stats.unauthorized_ch1_dropped += 1;
+                return Ok(());
+            }
+            // Active members must only accept a late-join commit matching the agreed proposal.
+            let proposal_ok = self.active_proposal.as_ref().is_some_and(|p| {
+                p.from_epoch == from_epoch
+                    && p.target_epoch == target_epoch
+                    && p.coordinator == coordinator
+                    && p.activation_tick == activation_tick
+                    && p.next_roster == next_roster
+                    && p.added_players == added_players
+            });
+            if !proposal_ok {
+                self.dynamic_stats.unauthorized_ch1_dropped += 1;
+                return Ok(());
+            }
         }
 
-        // Ensure we have the exact confirmed state at `activation_tick` — replaying any missing
-        // confirmed recovery tail `local_confirmed+1 ..= activation_tick` if another survivor
-        // confirmed further before a host crash (so confirmed ticks & orders NEVER regress!).
+        self.apply_validated_ready_epoch_commit(
+            from_epoch,
+            target_epoch,
+            activation_tick,
+            next_roster,
+            next_host_id,
+            added_players,
+            removed_players,
+            reason,
+            pre_change_state_hash,
+            pre_change_extended_state_hash,
+            base_checkpoint,
+            catchup_delta_tail,
+        )
+    }
+
+    /// Re-evaluates a briefly deferred removal `EpochCommit` once local departure notifications
+    /// arrive, or drops it as unauthorized if any removed peer stays live past the grace window.
+    pub(super) fn try_apply_deferred_epoch_commit(&mut self) -> Result<(), SessionError> {
+        let Some(deferred) = self.deferred_epoch_commit.clone() else {
+            return Ok(());
+        };
+        if self.state != SessionState::Ready
+            || deferred.from_epoch != self.epoch
+            || deferred.target_epoch != self.epoch + 1
+            || self.committed_target_epoch >= deferred.target_epoch
+        {
+            self.deferred_epoch_commit = None;
+            return Ok(());
+        }
+        let all_locally_departed = deferred
+            .removed_players
+            .iter()
+            .all(|&id| self.is_locally_confirmed_departed(id));
+        if all_locally_departed {
+            self.deferred_epoch_commit = None;
+            return self.on_epoch_commit(
+                deferred.from_player,
+                deferred.from_epoch,
+                deferred.target_epoch,
+                deferred.coordinator,
+                deferred.activation_tick,
+                deferred.next_roster,
+                deferred.next_host_id,
+                deferred.added_players,
+                deferred.removed_players,
+                deferred.reason,
+                deferred.pre_change_state_hash,
+                deferred.pre_change_extended_state_hash,
+                deferred.base_checkpoint,
+                deferred.catchup_delta_tail,
+            );
+        }
+        let grace = self
+            .config
+            .epoch_transition_timeout
+            .min(DEFERRED_EPOCH_COMMIT_GRACE);
+        if Instant::now().saturating_duration_since(deferred.received_at) >= grace {
+            // Removed peer(s) remained locally live past grace -> reject unauthorized eviction!
+            self.deferred_epoch_commit = None;
+            self.dynamic_stats.unauthorized_ch1_dropped += 1;
+        }
+        Ok(())
+    }
+
+    /// Validates pre-change checkpoint, contiguous recovery tail, and deterministic `base_checkpoint`
+    /// completely BEFORE publishing any recovery tail events/ticks or mutating epoch state.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_validated_ready_epoch_commit(
+        &mut self,
+        from_epoch: u64,
+        target_epoch: u64,
+        activation_tick: u64,
+        next_roster: Vec<PlayerId>,
+        next_host_id: PlayerId,
+        added_players: Vec<PlayerId>,
+        removed_players: Vec<PlayerId>,
+        reason: String,
+        pre_change_state_hash: String,
+        pre_change_extended_state_hash: String,
+        base_checkpoint: ArenaWorldCheckpoint,
+        catchup_delta_tail: Vec<(u64, BTreeMap<PlayerId, TickInput>)>,
+    ) -> Result<(), SessionError> {
+        // NEVER roll back an already-confirmed tick!
         let local_confirmed = self.cached_progress.and_then(|p| p.confirmed).unwrap_or(0);
+        if activation_tick < local_confirmed {
+            return Err(self.fail_with(SessionError::Rejected(format!(
+                "EpochCommit activation_tick={activation_tick} would roll back local confirmed tick {local_confirmed}"
+            ))));
+        }
+
+        type PendingTailPublish = (
+            ArenaWorldCheckpoint,
+            Vec<(u64, BTreeMap<PlayerId, TickInput>)>,
+            Vec<sr2_arena_avian::AppliedOrderRecord>,
+        );
+        let mut pending_tail_publish: Option<PendingTailPublish> = None;
+
         let pre_change_cp = if let Some(cp) = self.confirmed_history.checkpoint_at(activation_tick) {
             cp.clone()
         } else if local_confirmed < activation_tick {
@@ -1540,18 +1782,31 @@ impl LightyearAvianSession {
                 .filter(|(t, _)| *t > local_confirmed && *t <= activation_tick)
                 .cloned()
                 .collect();
+            let expected_tail_len = (activation_tick - local_confirmed) as usize;
+            if tail.len() != expected_tail_len {
+                return Err(self.fail_with(SessionError::Rejected(format!(
+                    "incomplete recovery tail in EpochCommit: expected {expected_tail_len} ticks ({}..={activation_tick}), got {}",
+                    local_confirmed + 1,
+                    tail.len()
+                ))));
+            }
             let (replayed_cp, applied_orders) =
                 replay_checkpoint_tail(&local_base, &tail).map_err(|err| {
                     self.fail_with(SessionError::Rejected(format!(
                         "recovery tail replay failed ({local_confirmed}..={activation_tick}): {err}"
                     )))
                 })?;
-            // Publish any confirmed orders from the recovery tail exact-once and emit tick records!
-            self.publish_recovery_tail_orders_and_ticks(&local_base, &tail, applied_orders)?;
+            if replayed_cp.tick != activation_tick {
+                return Err(self.fail_with(SessionError::Rejected(format!(
+                    "recovery tail replay ended at tick {} != activation_tick={activation_tick}",
+                    replayed_cp.tick
+                ))));
+            }
+            pending_tail_publish = Some((local_base, tail, applied_orders));
             replayed_cp
         } else {
             return Err(self.fail_with(SessionError::Connection(format!(
-                "local confirmed {local_confirmed} exceeds EpochCommit activation_tick {activation_tick}"
+                "missing local confirmed checkpoint at activation_tick={activation_tick} (local_confirmed={local_confirmed})"
             ))));
         };
 
@@ -1580,6 +1835,11 @@ impl LightyearAvianSession {
             )));
         }
 
+        // Validation succeeded completely: NOW publish any recovered tail orders/ticks exact-once!
+        if let Some((local_base, tail, applied_orders)) = pending_tail_publish {
+            self.publish_recovery_tail_orders_and_ticks(&local_base, &tail, applied_orders)?;
+        }
+
         let wait_started = self
             .active_recovery
             .as_ref()
@@ -1587,6 +1847,7 @@ impl LightyearAvianSession {
             .or_else(|| self.active_proposal.as_ref().map(|p| p.started_at))
             .unwrap_or_else(Instant::now);
 
+        self.committed_target_epoch = target_epoch;
         self.begin_epoch_activation(
             from_epoch,
             target_epoch,
@@ -1728,10 +1989,14 @@ impl LightyearAvianSession {
 
         let prior_counters = self.sim_step_counters();
         self.epoch = target_epoch;
+        self.committed_target_epoch = self.committed_target_epoch.max(target_epoch);
         self.local_roster = Some(next_roster.clone());
         self.active_proposal = None;
         self.active_recovery = None;
         self.late_join_client = None;
+        self.deferred_epoch_commit = None;
+        self.graceful_departures.clear();
+        self.locally_disconnected_players.clear();
         self.outstanding_catchups.clear();
         self.ch1_handshake_complete = true;
         self.p2p_start_triggered = true;
@@ -2002,11 +2267,17 @@ impl LightyearAvianSession {
         epoch: u64,
         player_id: PlayerId,
     ) -> Result<(), SessionError> {
-        if from_player != player_id {
+        if from_player != player_id
+            || !self
+                .local_roster
+                .as_ref()
+                .is_some_and(|r| r.contains(&player_id))
+        {
             self.dynamic_stats.unauthorized_ch1_dropped += 1;
             return Ok(());
         }
-        if epoch < self.epoch {
+        // Reject BOTH past AND future epoch Leaving messages (never apply future Leaving to current epoch).
+        if epoch != self.epoch {
             self.dynamic_stats.stale_epoch_ch1_dropped += 1;
             return Ok(());
         }
@@ -2087,16 +2358,39 @@ impl LightyearAvianSession {
         tracker.departed_players.insert(departed_id);
         if graceful {
             self.graceful_departures.insert(departed_id);
+        } else {
+            self.locally_disconnected_players.insert(departed_id);
         }
 
-        let departed_vec: Vec<PlayerId> = tracker.departed_players.iter().copied().collect();
+        let departed_set = tracker.departed_players.clone();
+        let departed_vec: Vec<PlayerId> = departed_set.iter().copied().collect();
+        let started_at = tracker.started_at;
         let surviving: Vec<PlayerId> = active_roster
             .iter()
             .copied()
-            .filter(|id| !tracker.departed_players.contains(id))
+            .filter(|id| !departed_set.contains(id))
             .collect();
 
-        // If only WE survive, transition immediately to solo mode at our latest confirmed tick!
+        // Enforce split-brain safety: ungraceful departures require a strict majority of the
+        // non-gracefully-departed roster (preventing 1+1, 2+2, or minority forks). Proven graceful
+        // exits (ControlMessage::Leaving) allow solo continuation (e.g. 2 -> 1).
+        let quorum =
+            evaluate_recovery_quorum(&active_roster, &departed_set, &self.graceful_departures);
+        if let RecoveryQuorumOutcome::InsufficientQuorum {
+            surviving_count,
+            effective_base_count,
+            ungraceful_departed,
+        } = quorum
+        {
+            return Err(self.fail_with(SessionError::Connection(format!(
+                "cannot safely recover epoch {} -> {} without split-brain risk: \
+                 surviving={surviving_count} of effective_base={effective_base_count} \
+                 (ungraceful_departed={ungraceful_departed:?}, graceful={:?})",
+                self.epoch, target_epoch, self.graceful_departures
+            ))));
+        }
+
+        // If only WE survive AND all departures are locally proven graceful, transition to solo mode!
         if surviving.len() == 1 && surviving[0] == local_id {
             let max_conf = self.cached_progress.and_then(|p| p.confirmed).unwrap_or(0);
             let Some(cp) = self.confirmed_history.checkpoint_at(max_conf).cloned() else {
@@ -2105,7 +2399,6 @@ impl LightyearAvianSession {
                 ))));
             };
             let base_cp = apply_roster_changes_to_checkpoint(&cp, target_epoch, &[], &departed_vec);
-            let started_at = tracker.started_at;
             let prev_host = self.host_player_id();
             let reason = self.classify_departure_reason(prev_host, &departed_vec);
             self.preserve_unconfirmed_local_commands(max_conf);
@@ -2119,6 +2412,14 @@ impl LightyearAvianSession {
                 started_at,
             );
             return Ok(());
+        }
+
+        // If a valid removal EpochCommit arrived slightly ahead of this local disconnect, apply it now!
+        if self.deferred_epoch_commit.is_some() {
+            self.try_apply_deferred_epoch_commit()?;
+            if self.pending_epoch_activation.is_some() || self.state != SessionState::Ready {
+                return Ok(());
+            }
         }
 
         self.broadcast_local_recovery_state()?;
@@ -2253,22 +2554,18 @@ impl LightyearAvianSession {
 
         if let Some(tracker) = self.active_recovery.as_mut() {
             tracker.reports.insert(player_id, report);
-            // Only incorporate departed peers we have ALSO seen disconnect or leave, OR that
-            // are already disconnected on our Matchbox transport (avoid unilateral kicks of live peers!).
-            let transport_disconnected: Vec<PlayerId> = departed_players
+            // NEVER substitute remote hearsay for local disconnect truth: only incorporate
+            // departed peers that WE have also locally confirmed departed!
+            let locally_confirmed: Vec<PlayerId> = departed_players
                 .into_iter()
-                .filter(|&pid| {
-                    self.graceful_departures.contains(&pid)
-                        || self
-                            .transport
-                            .as_ref()
-                            .is_some_and(|t| !t.is_player_connected(pid))
-                })
+                .filter(|&pid| self.is_locally_confirmed_departed(pid))
                 .collect();
             let mut grew = false;
-            for pid in transport_disconnected {
-                if tracker.departed_players.insert(pid) {
-                    grew = true;
+            if let Some(tracker) = self.active_recovery.as_mut() {
+                for pid in locally_confirmed {
+                    if tracker.departed_players.insert(pid) {
+                        grew = true;
+                    }
                 }
             }
             if grew {
@@ -2281,17 +2578,12 @@ impl LightyearAvianSession {
                 .entry(self.epoch)
                 .or_default()
                 .insert(player_id, report);
-            // If the reported peer is already disconnected on our transport or left gracefully,
-            // initiate recovery right away!
+            // Only initiate recovery for peers we ALREADY locally confirmed departed.
             let confirmed_gone: Vec<PlayerId> = departed_players
                 .into_iter()
                 .filter(|&pid| {
                     self.local_roster.as_ref().is_some_and(|r| r.contains(&pid))
-                        && (self.graceful_departures.contains(&pid)
-                            || self
-                                .transport
-                                .as_ref()
-                                .is_some_and(|t| !t.is_player_connected(pid)))
+                        && self.is_locally_confirmed_departed(pid)
                 })
                 .collect();
             for pid in confirmed_gone {
@@ -2320,6 +2612,27 @@ impl LightyearAvianSession {
         let Some(tracker) = self.active_recovery.clone() else {
             return Ok(());
         };
+        if self.committed_target_epoch >= tracker.target_epoch {
+            return Ok(());
+        }
+
+        // Re-check strict quorum before electing/committing (never allow 1+1, 2+2, or minority).
+        if let RecoveryQuorumOutcome::InsufficientQuorum {
+            surviving_count,
+            effective_base_count,
+            ungraceful_departed,
+        } = evaluate_recovery_quorum(
+            &active_roster,
+            &tracker.departed_players,
+            &self.graceful_departures,
+        ) {
+            return Err(self.fail_with(SessionError::Connection(format!(
+                "cannot complete recovery epoch {} -> {} without strict majority: \
+                 surviving={surviving_count} of effective_base={effective_base_count} \
+                 (ungraceful_departed={ungraceful_departed:?})",
+                tracker.from_epoch, tracker.target_epoch
+            ))));
+        }
 
         let surviving: Vec<PlayerId> = active_roster
             .iter()
@@ -2335,17 +2648,20 @@ impl LightyearAvianSession {
             return Ok(());
         }
 
-        // Wait until EVERY surviving peer has reported its recovery state agreeing on `departed_players`.
+        // Wait until EVERY surviving peer has reported its recovery state with EXACT agreement on
+        // `departed_players` (never commit on partial/disagreeing departure views!).
         for &peer in &surviving {
             let Some(rep) = tracker.reports.get(&peer) else {
                 return Ok(());
             };
-            if !tracker.departed_players.is_subset(&rep.departed_players) {
+            if rep.departed_players != tracker.departed_players {
                 return Ok(());
             }
         }
 
-        // 1. Validate common confirmed prefix across ALL survivors at T_common = min(max_confirmed_tick)!
+        // 1. Validate common confirmed prefix across ALL survivors at T_common = min(max_confirmed_tick).
+        //    EVERY survivor MUST present BOTH state_hash AND extended_state_hash at T_common, and
+        //    ALL of them MUST match bit-for-bit! Missing hashes fail closed!
         let t_common = surviving
             .iter()
             .filter_map(|id| tracker.reports.get(id).map(|r| r.max_confirmed_tick))
@@ -2357,32 +2673,62 @@ impl LightyearAvianSession {
             .max()
             .unwrap_or(0);
 
+        let local_confirmed = self.cached_progress.and_then(|p| p.confirmed).unwrap_or(0);
+        if t_recover < local_confirmed {
+            return Err(self.fail_with(SessionError::Rejected(format!(
+                "recovery T_recover={t_recover} would roll back local confirmed tick {local_confirmed}"
+            ))));
+        }
+
         let mut expected_common_hashes: Option<(String, String)> = None;
         for &peer in &surviving {
             let rep = &tracker.reports[&peer];
-            if let Some(hashes) = rep.hashes_by_tick.get(&t_common) {
-                if let Some(exp) = &expected_common_hashes {
-                    if exp != hashes {
-                        let reason = format!(
-                            "recovery common-prefix hash mismatch at T_common={t_common} from peer {peer}: expected={exp:?} got={hashes:?}"
-                        );
-                        if let Some(t) = self.transport.as_mut() {
-                            for &p in &surviving {
-                                if p != local_id {
-                                    t.send_control(p, &ControlMessage::Reject { reason: reason.clone() });
-                                }
+            let Some(hashes) = rep.hashes_by_tick.get(&t_common) else {
+                let reason = format!(
+                    "recovery report from peer {peer} is missing hashes at T_common={t_common}"
+                );
+                if let Some(t) = self.transport.as_mut() {
+                    for &p in &surviving {
+                        if p != local_id {
+                            t.send_control(p, &ControlMessage::Reject { reason: reason.clone() });
+                        }
+                    }
+                }
+                return Err(self.fail_with(SessionError::Rejected(reason)));
+            };
+            if hashes.0.is_empty() || hashes.1.is_empty() {
+                let reason = format!(
+                    "recovery report from peer {peer} has empty hash at T_common={t_common}: {hashes:?}"
+                );
+                return Err(self.fail_with(SessionError::Rejected(reason)));
+            }
+            if let Some(exp) = &expected_common_hashes {
+                if exp != hashes {
+                    let reason = format!(
+                        "recovery common-prefix hash mismatch at T_common={t_common} from peer {peer}: expected={exp:?} got={hashes:?}"
+                    );
+                    if let Some(t) = self.transport.as_mut() {
+                        for &p in &surviving {
+                            if p != local_id {
+                                t.send_control(
+                                    p,
+                                    &ControlMessage::Reject {
+                                        reason: reason.clone(),
+                                    },
+                                );
                             }
                         }
-                        return Err(self.fail_with(SessionError::Rejected(reason)));
                     }
-                } else {
-                    expected_common_hashes = Some(hashes.clone());
+                    return Err(self.fail_with(SessionError::Rejected(reason)));
                 }
+            } else {
+                expected_common_hashes = Some(hashes.clone());
             }
         }
+        let expected_common_hashes = expected_common_hashes.expect("surviving is non-empty");
 
-        // 2. Obtain the confirmed checkpoint at T_recover and contiguous delta tail (T_common+1..=T_recover)
-        //    from the survivor that confirmed highest (`T_recover`).
+        // 2. Obtain & strictly validate the donor's confirmed checkpoint at T_recover and
+        //    contiguous verified delta tail `(T_common+1)..=T_recover`!
         let donor = surviving
             .iter()
             .filter_map(|id| tracker.reports.get(id))
@@ -2398,6 +2744,32 @@ impl LightyearAvianSession {
                 "donor checkpoint at T_recover={t_recover} failed integrity check: {err}"
             ))));
         }
+        if donor_cp.tick != t_recover || donor_cp.roster() != active_roster {
+            return Err(self.fail_with(SessionError::Rejected(format!(
+                "donor checkpoint metadata mismatch: tick={} (expected {t_recover}) roster={:?} (expected {active_roster:?})",
+                donor_cp.tick,
+                donor_cp.roster()
+            ))));
+        }
+        if let Some((d_sh, d_eh)) = donor.hashes_by_tick.get(&t_recover) {
+            if d_sh != &donor_cp.state_hash || d_eh != &donor_cp.extended_state_hash {
+                return Err(self.fail_with(SessionError::Rejected(format!(
+                    "donor checkpoint hashes at T_recover={t_recover} disagree with donor report hashes"
+                ))));
+            }
+        } else {
+            return Err(self.fail_with(SessionError::Rejected(format!(
+                "donor report missing hashes at T_recover={t_recover}"
+            ))));
+        }
+        if t_recover == t_common
+            && (donor_cp.state_hash != expected_common_hashes.0
+                || donor_cp.extended_state_hash != expected_common_hashes.1)
+        {
+            return Err(self.fail_with(SessionError::Rejected(format!(
+                "donor checkpoint at T_common=T_recover={t_common} disagrees with agreed common hashes"
+            ))));
+        }
 
         let mut delta_tail = Vec::new();
         for t in (t_common + 1)..=t_recover {
@@ -2409,8 +2781,30 @@ impl LightyearAvianSession {
             delta_tail.push((t, inputs.clone()));
         }
 
-        // If the successor itself trailed `t_recover`, replay & publish our own missing recovery tail first!
-        let local_confirmed = self.cached_progress.and_then(|p| p.confirmed).unwrap_or(0);
+        // Verify deterministic continuity from T_common -> T_recover BEFORE publishing any events!
+        if t_recover > t_common {
+            let Some(common_base) = self.confirmed_history.checkpoint_at(t_common).cloned() else {
+                return Err(self.fail_with(SessionError::Connection(format!(
+                    "successor missing local confirmed checkpoint at T_common={t_common} to verify recovery tail up to {t_recover}"
+                ))));
+            };
+            let (verified_cp, _verified_orders) =
+                replay_checkpoint_tail(&common_base, &delta_tail).map_err(|err| {
+                    self.fail_with(SessionError::Rejected(format!(
+                        "recovery tail verification from T_common={t_common} to T_recover={t_recover} failed: {err}"
+                    )))
+                })?;
+            if verified_cp.tick != t_recover
+                || verified_cp.state_hash != donor_cp.state_hash
+                || verified_cp.extended_state_hash != donor_cp.extended_state_hash
+            {
+                return Err(self.fail_with(SessionError::Rejected(format!(
+                    "recovery tail continuity diverged from donor checkpoint at T_recover={t_recover}"
+                ))));
+            }
+        }
+
+        // If the successor itself trailed `t_recover`, validate & publish our missing tail ticks/orders!
         if local_confirmed < t_recover {
             let Some(local_base) = self.confirmed_history.checkpoint_at(local_confirmed).cloned()
             else {
@@ -2429,7 +2823,8 @@ impl LightyearAvianSession {
                         "successor recovery replay failed: {err}"
                     )))
                 })?;
-            if replayed.state_hash != donor_cp.state_hash
+            if replayed.tick != t_recover
+                || replayed.state_hash != donor_cp.state_hash
                 || replayed.extended_state_hash != donor_cp.extended_state_hash
             {
                 return Err(self.fail_with(SessionError::Rejected(format!(
@@ -2465,6 +2860,7 @@ impl LightyearAvianSession {
             catchup_delta_tail: to_wire_tail(delta_tail),
         };
 
+        self.committed_target_epoch = tracker.target_epoch;
         if let Some(t) = self.transport.as_mut() {
             for &peer in &surviving {
                 if peer != local_id {
@@ -2511,13 +2907,29 @@ impl LightyearAvianSession {
             && now.saturating_duration_since(rec.started_at)
                 >= self.config.epoch_transition_timeout
         {
+            let rep_summary: Vec<(PlayerId, Vec<PlayerId>, u64)> = rec
+                .reports
+                .iter()
+                .map(|(&pid, r)| {
+                    (
+                        pid,
+                        r.departed_players.iter().copied().collect(),
+                        r.max_confirmed_tick,
+                    )
+                })
+                .collect();
             return Err(self.fail_with(SessionError::Connection(format!(
-                "timed out after {:?} waiting for RecoveryState {} -> {} (departed={:?}, reports={})",
+                "timed out after {:?} waiting for RecoveryState {} -> {} (local={:?}, roster={:?}, departed={:?}, reports={rep_summary:?}, committed={}, deferred={}, unauth_ch1={}, stale_ch1={})",
                 self.config.epoch_transition_timeout,
                 rec.from_epoch,
                 rec.target_epoch,
+                self.local_player_id,
+                self.local_roster,
                 rec.departed_players,
-                rec.reports.len()
+                self.committed_target_epoch,
+                self.deferred_epoch_commit.is_some(),
+                self.dynamic_stats.unauthorized_ch1_dropped,
+                self.dynamic_stats.stale_epoch_ch1_dropped,
             ))));
         }
         Ok(())
@@ -3108,5 +3520,445 @@ mod tests {
         assert_eq!(a.state(), SessionState::Ready);
         assert_eq!(b.state(), SessionState::Ready);
     }
-}
 
+    fn make_synthetic_ready_session(
+        local_id: PlayerId,
+        roster: Vec<PlayerId>,
+        confirmed_tick: u64,
+    ) -> (LightyearAvianSession, ArenaWorldCheckpoint, ArenaWorldCheckpoint) {
+        let seed = 0x5150_1630;
+        let mut s = LightyearAvianSession::new(make_dynamic_cfg(
+            "ws://127.0.0.1:1",
+            SyncMode::Rollback,
+            roster.len(),
+            local_id,
+            seed,
+        ));
+        let mut app = s.build_headless_app("synth-room");
+        let poses = compute_spawn_poses(seed, ARENA_HALF_EXTENT, &roster);
+        {
+            let mut cmds = app.world_mut().commands();
+            sr2_arena_avian::spawn_arena_static_geometry(&mut cmds, ARENA_HALF_EXTENT);
+            for p in &poses {
+                cmds.spawn(sr2_arena_avian::player_unit_bundle(p));
+            }
+        }
+        app.world_mut().flush();
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+        app.update();
+
+        let cp0 = capture_world_checkpoint(app.world_mut(), 0);
+        let mut last_cp = cp0.clone();
+        s.confirmed_history.clear_with_base(cp0.clone());
+
+        for t in 1..=confirmed_tick {
+            let mut inputs = BTreeMap::new();
+            for &pid in &roster {
+                inputs.insert(pid, TickInput::empty());
+            }
+            let (next_cp, _) = replay_checkpoint_tail(&last_cp, &[(t, inputs.clone())])
+                .expect("synthetic step");
+            s.confirmed_history
+                .record_confirmed(t, next_cp.clone(), inputs);
+            last_cp = next_cp;
+        }
+
+        s.state = SessionState::Ready;
+        s.epoch = 1;
+        s.local_player_id = Some(local_id);
+        s.local_roster = Some(roster);
+        s.lockstep_executed_tick = confirmed_tick;
+        s.cached_progress = Some(Progress {
+            epoch: 1,
+            calculated: confirmed_tick,
+            confirmed: (confirmed_tick > 0).then_some(confirmed_tick),
+        });
+        s.app = Some(app);
+        (s, cp0, last_cp)
+    }
+
+    #[test]
+    fn quorum_blocks_1_plus_1_2_plus_2_and_minority_while_allowing_2_of_3_and_graceful_2_to_1() {
+        let bset = |ids: &[PlayerId]| -> BTreeSet<PlayerId> { ids.iter().copied().collect() };
+
+        // Pure quorum rule checks
+        assert!(matches!(
+            evaluate_recovery_quorum(&[1001, 1002], &bset(&[1002]), &bset(&[])),
+            RecoveryQuorumOutcome::InsufficientQuorum { surviving_count: 1, effective_base_count: 2, .. }
+        ));
+        assert!(matches!(
+            evaluate_recovery_quorum(&[1001, 1002, 1003, 1004], &bset(&[1003, 1004]), &bset(&[])),
+            RecoveryQuorumOutcome::InsufficientQuorum { surviving_count: 2, effective_base_count: 4, .. }
+        ));
+        assert!(matches!(
+            evaluate_recovery_quorum(&[1001, 1002, 1003], &bset(&[1002, 1003]), &bset(&[])),
+            RecoveryQuorumOutcome::InsufficientQuorum { surviving_count: 1, effective_base_count: 3, .. }
+        ));
+        assert!(matches!(
+            evaluate_recovery_quorum(&[1001, 1002, 1003, 1004, 1005], &bset(&[1003, 1004, 1005]), &bset(&[])),
+            RecoveryQuorumOutcome::InsufficientQuorum { surviving_count: 2, effective_base_count: 5, .. }
+        ));
+        assert_eq!(
+            evaluate_recovery_quorum(&[1001, 1002, 1003], &bset(&[1001]), &bset(&[])),
+            RecoveryQuorumOutcome::StrictMajority { surviving_count: 2, effective_base_count: 3 }
+        );
+        assert_eq!(
+            evaluate_recovery_quorum(&[1001, 1002], &bset(&[1002]), &bset(&[1002])),
+            RecoveryQuorumOutcome::GracefulOnly
+        );
+        // 3 peers: 1 graceful + 1 ungraceful -> remaining 1 vs 2 (1+1 ambiguity) MUST fail closed!
+        assert!(matches!(
+            evaluate_recovery_quorum(&[1001, 1002, 1003], &bset(&[1002, 1003]), &bset(&[1002])),
+            RecoveryQuorumOutcome::InsufficientQuorum { surviving_count: 1, effective_base_count: 2, .. }
+        ));
+        // 4 peers: 1 graceful + 1 ungraceful -> 2 of effective 3 (strict majority) succeeds!
+        assert_eq!(
+            evaluate_recovery_quorum(&[1001, 1002, 1003, 1004], &bset(&[1003, 1004]), &bset(&[1003])),
+            RecoveryQuorumOutcome::StrictMajority { surviving_count: 2, effective_base_count: 3 }
+        );
+
+        // 1. 1+1 unclear disconnect: BOTH peers fail closed without creating independent epoch 2!
+        let (mut s_a, _, _) = make_synthetic_ready_session(1001, vec![1001, 1002], 5);
+        let (mut s_b, _, _) = make_synthetic_ready_session(1002, vec![1001, 1002], 5);
+        assert!(s_a.handle_active_peer_departure(1002, false).is_err());
+        assert!(s_b.handle_active_peer_departure(1001, false).is_err());
+        assert_eq!(s_a.state(), SessionState::Failed);
+        assert_eq!(s_b.state(), SessionState::Failed);
+        assert_eq!(s_a.diagnostics().epoch, 1);
+        assert_eq!(s_b.diagnostics().epoch, 1);
+
+        // 2. 2+2 network partition: BOTH halves fail closed without creating competing epoch 2s!
+        let roster4 = vec![1001, 1002, 1003, 1004];
+        let (mut p1, _, _) = make_synthetic_ready_session(1001, roster4.clone(), 5);
+        let (mut p3, _, _) = make_synthetic_ready_session(1003, roster4.clone(), 5);
+        // Half A loses 1003 (3 of 4 ok so far), then loses 1004 (2 of 4 -> 2+2 split -> fail closed!)
+        assert!(p1.handle_active_peer_departure(1003, false).is_ok());
+        assert_eq!(p1.state(), SessionState::Ready);
+        assert!(p1.handle_active_peer_departure(1004, false).is_err());
+        assert_eq!(p1.state(), SessionState::Failed);
+        assert_eq!(p1.diagnostics().epoch, 1);
+        // Half B loses 1001, then loses 1002 -> fail closed!
+        assert!(p3.handle_active_peer_departure(1001, false).is_ok());
+        assert!(p3.handle_active_peer_departure(1002, false).is_err());
+        assert_eq!(p3.state(), SessionState::Failed);
+        assert_eq!(p3.diagnostics().epoch, 1);
+
+        // 3. Minority (1 of 3) fails closed!
+        let (mut m1, _, _) = make_synthetic_ready_session(1001, vec![1001, 1002, 1003], 5);
+        assert!(m1.handle_active_peer_departure(1002, false).is_ok());
+        assert!(m1.handle_active_peer_departure(1003, false).is_err());
+        assert_eq!(m1.state(), SessionState::Failed);
+        assert_eq!(m1.diagnostics().epoch, 1);
+
+        // 4. Proven graceful 2 -> 1 solo continuation succeeds cleanly!
+        let (mut g1, _, _) = make_synthetic_ready_session(1001, vec![1001, 1002], 5);
+        let fake_peer = PeerId(uuid::Uuid::new_v4());
+        g1.handle_dynamic_control_message(
+            fake_peer,
+            1002,
+            ControlMessage::Leaving {
+                epoch: 1,
+                player_id: 1002,
+            },
+        )
+        .expect("graceful 2->1 must succeed");
+        assert_eq!(g1.state(), SessionState::Ready);
+        assert_eq!(g1.diagnostics().epoch, 2);
+        assert_eq!(g1.diagnostics().roster, vec![1001]);
+
+        // 5. Live WebRTC 2-of-3 ungraceful crash migration succeeds!
+        let addr = spawn_signaling_server("127.0.0.1:0").expect("spawn signaling");
+        let sig_url = format!("ws://{addr}");
+        let room = "dyn-2-of-3-crash";
+        let seed = 0x20F3_1630;
+        let mut a = LightyearAvianSession::new(make_dynamic_cfg(&sig_url, SyncMode::Rollback, 3, 1001, seed));
+        let mut b = LightyearAvianSession::new(make_dynamic_cfg(&sig_url, SyncMode::Rollback, 3, 1002, seed));
+        let mut c = LightyearAvianSession::new(make_dynamic_cfg(&sig_url, SyncMode::Rollback, 3, 1003, seed));
+        a.join(room).unwrap();
+        b.join(room).unwrap();
+        c.join(room).unwrap();
+        let fixed_dt = Duration::from_secs_f64(1.0 / 30.0);
+        let deadline = StdInstant::now() + Duration::from_secs(12);
+        while StdInstant::now() < deadline
+            && !(a.state() == SessionState::Ready
+                && b.state() == SessionState::Ready
+                && c.state() == SessionState::Ready)
+        {
+            a.poll().unwrap();
+            b.poll().unwrap();
+            c.poll().unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(a.state(), SessionState::Ready);
+        assert_eq!(b.state(), SessionState::Ready);
+        assert_eq!(c.state(), SessionState::Ready);
+        for _ in 0..8 {
+            a.poll().unwrap();
+            b.poll().unwrap();
+            c.poll().unwrap();
+            a.advance(fixed_dt).unwrap();
+            b.advance(fixed_dt).unwrap();
+            c.advance(fixed_dt).unwrap();
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        // Abrupt crash of host A (drop without leave() / no ControlMessage::Leaving!)
+        drop(a);
+        let mig_deadline = StdInstant::now() + Duration::from_secs(12);
+        while StdInstant::now() < mig_deadline
+            && !(b.diagnostics().epoch == 2 && c.diagnostics().epoch == 2)
+        {
+            b.poll().unwrap();
+            c.poll().unwrap();
+            if b.state() == SessionState::Ready {
+                let _ = b.advance(fixed_dt);
+            }
+            if c.state() == SessionState::Ready {
+                let _ = c.advance(fixed_dt);
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(b.state(), SessionState::Ready);
+        assert_eq!(c.state(), SessionState::Ready);
+        assert_eq!(b.diagnostics().epoch, 2);
+        assert_eq!(c.diagnostics().epoch, 2);
+        assert_eq!(b.host_player_id(), Some(1002));
+        assert_eq!(c.host_player_id(), Some(1002));
+        assert_eq!(b.diagnostics().roster, vec![1002, 1003]);
+        assert_eq!(c.diagnostics().roster, vec![1002, 1003]);
+    }
+
+    #[test]
+    fn recovery_and_commit_validation_rejects_missing_hashes_disagreement_forged_removal_future_leaving_rollback_and_handles_early_commit_race() {
+        let fake_peer = PeerId(uuid::Uuid::new_v4());
+        let roster3 = vec![1001, 1002, 1003];
+
+        // 1. Future-epoch Leaving MUST be dropped and NOT applied to epoch 1!
+        let (mut s_fut, _, _) = make_synthetic_ready_session(1001, roster3.clone(), 5);
+        s_fut
+            .handle_dynamic_control_message(
+                fake_peer,
+                1002,
+                ControlMessage::Leaving {
+                    epoch: 2,
+                    player_id: 1002,
+                },
+            )
+            .expect("future Leaving must be ignored, not crash");
+        assert_eq!(s_fut.diagnostics().epoch, 1);
+        assert_eq!(s_fut.diagnostics().roster, roster3);
+        assert_eq!(s_fut.diagnostics().dynamic_stats.stale_epoch_ch1_dropped, 1);
+        assert!(s_fut.active_recovery.is_none());
+
+        // 2. Missing hashes at T_common in RecoveryState MUST fail closed (never commit)!
+        let (mut s_miss, _, cp5) = make_synthetic_ready_session(1002, roster3.clone(), 5);
+        s_miss.handle_active_peer_departure(1001, false).unwrap();
+        let err = s_miss.handle_dynamic_control_message(
+            fake_peer,
+            1003,
+            ControlMessage::RecoveryState {
+                from_epoch: 1,
+                target_epoch: 2,
+                player_id: 1003,
+                departed_players: vec![1001],
+                max_confirmed_tick: 5,
+                recent_hashes: Vec::new(), // Missing T_common=5 hashes!
+                checkpoint_at_max: Some(cp5.clone()),
+                recent_confirmed_inputs: Vec::new(),
+            },
+        );
+        assert!(err.is_err(), "missing T_common hash must fail closed");
+        assert_eq!(s_miss.state(), SessionState::Failed);
+        assert_eq!(s_miss.diagnostics().epoch, 1);
+
+        // 3. Disagreed departed_players ({1001} vs {1001, 1004}) MUST NOT commit even though subset!
+        let roster4 = vec![1001, 1002, 1003, 1004];
+        let (mut s_dis, _, cp5_4) = make_synthetic_ready_session(1002, roster4.clone(), 5);
+        s_dis.handle_active_peer_departure(1001, false).unwrap();
+        // Peer 1003 reports departed=[1001, 1004], peer 1004 reports departed=[1001] -> disagreement!
+        s_dis
+            .handle_dynamic_control_message(
+                fake_peer,
+                1003,
+                ControlMessage::RecoveryState {
+                    from_epoch: 1,
+                    target_epoch: 2,
+                    player_id: 1003,
+                    departed_players: vec![1001, 1004],
+                    max_confirmed_tick: 5,
+                    recent_hashes: vec![(
+                        5,
+                        cp5_4.state_hash.clone(),
+                        cp5_4.extended_state_hash.clone(),
+                    )],
+                    checkpoint_at_max: Some(cp5_4.clone()),
+                    recent_confirmed_inputs: Vec::new(),
+                },
+            )
+            .unwrap();
+        s_dis
+            .handle_dynamic_control_message(
+                fake_peer,
+                1004,
+                ControlMessage::RecoveryState {
+                    from_epoch: 1,
+                    target_epoch: 2,
+                    player_id: 1004,
+                    departed_players: vec![1001],
+                    max_confirmed_tick: 5,
+                    recent_hashes: vec![(
+                        5,
+                        cp5_4.state_hash.clone(),
+                        cp5_4.extended_state_hash.clone(),
+                    )],
+                    checkpoint_at_max: Some(cp5_4.clone()),
+                    recent_confirmed_inputs: Vec::new(),
+                },
+            )
+            .unwrap();
+        // Must NOT have committed epoch 2 and must NOT have added 1004 on hearsay!
+        assert_eq!(s_dis.diagnostics().epoch, 1);
+        assert!(s_dis.pending_epoch_activation.is_none());
+        assert_eq!(
+            s_dis.active_recovery.as_ref().unwrap().departed_players,
+            [1001].into_iter().collect()
+        );
+
+        // 4. Forged EpochCommit attempting to evict live host 1001 is deferred (NOT applied, 0 events)
+        //    and dropped after grace without changing epoch or host!
+        let (mut s_live, _, cp5_live) = make_synthetic_ready_session(1003, roster3.clone(), 5);
+        let forged_base = apply_roster_changes_to_checkpoint(&cp5_live, 2, &[], &[1001]);
+        s_live
+            .handle_dynamic_control_message(
+                fake_peer,
+                1002,
+                ControlMessage::EpochCommit {
+                    from_epoch: 1,
+                    target_epoch: 2,
+                    coordinator: 1002,
+                    activation_tick: 5,
+                    next_roster: vec![1002, 1003],
+                    next_host_id: 1002,
+                    added_players: Vec::new(),
+                    removed_players: vec![1001],
+                    reason: "host_migration".to_string(),
+                    pre_change_state_hash: cp5_live.state_hash.clone(),
+                    pre_change_extended_state_hash: cp5_live.extended_state_hash.clone(),
+                    base_checkpoint: forged_base.clone(),
+                    catchup_delta_tail: Vec::new(),
+                },
+            )
+            .expect("unconfirmed eviction must be deferred, not applied");
+        assert_eq!(s_live.diagnostics().epoch, 1);
+        assert_eq!(s_live.host_player_id(), Some(1001));
+        assert!(s_live.pending_epoch_activation.is_none());
+        assert!(s_live.deferred_epoch_commit.is_some());
+        assert!(s_live.drain_events().is_empty());
+        // Simulate grace expiry while host 1001 stays alive -> commit dropped as unauthorized!
+        s_live.deferred_epoch_commit.as_mut().unwrap().received_at =
+            Instant::now() - Duration::from_secs(5);
+        s_live.try_apply_deferred_epoch_commit().unwrap();
+        assert!(s_live.deferred_epoch_commit.is_none());
+        assert_eq!(s_live.diagnostics().epoch, 1);
+        assert_eq!(s_live.host_player_id(), Some(1001));
+        assert_eq!(s_live.diagnostics().dynamic_stats.unauthorized_ch1_dropped, 1);
+
+        // 5. Early-commit race: EpochCommit removing 1001 arrives slightly BEFORE local
+        //    PeerDisconnected(1001). Once local disconnect fires, commit validates & activates!
+        let (mut s_race, _, cp5_race) = make_synthetic_ready_session(1003, roster3.clone(), 5);
+        let race_base = apply_roster_changes_to_checkpoint(&cp5_race, 2, &[], &[1001]);
+        s_race
+            .handle_dynamic_control_message(
+                fake_peer,
+                1002,
+                ControlMessage::EpochCommit {
+                    from_epoch: 1,
+                    target_epoch: 2,
+                    coordinator: 1002,
+                    activation_tick: 5,
+                    next_roster: vec![1002, 1003],
+                    next_host_id: 1002,
+                    added_players: Vec::new(),
+                    removed_players: vec![1001],
+                    reason: "host_migration".to_string(),
+                    pre_change_state_hash: cp5_race.state_hash.clone(),
+                    pre_change_extended_state_hash: cp5_race.extended_state_hash.clone(),
+                    base_checkpoint: race_base,
+                    catchup_delta_tail: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert_eq!(s_race.diagnostics().epoch, 1);
+        assert!(s_race.deferred_epoch_commit.is_some());
+        // Local disconnect arrives -> deferred commit now passes local proof & begins epoch 2!
+        s_race.handle_active_peer_departure(1001, false).unwrap();
+        assert_eq!(s_race.diagnostics().epoch, 2);
+        assert!(s_race.pending_epoch_activation.is_some());
+        assert!(s_race.deferred_epoch_commit.is_none());
+
+        // 6. EpochCommit attempting to roll back already-confirmed tick (act=3 < confirmed=5) fails closed!
+        let (mut s_rb, _, _) = make_synthetic_ready_session(1003, roster3.clone(), 5);
+        s_rb.locally_disconnected_players.insert(1001);
+        let cp3 = s_rb.confirmed_history.checkpoint_at(3).unwrap().clone();
+        let rb_base = apply_roster_changes_to_checkpoint(&cp3, 2, &[], &[1001]);
+        let rb_err = s_rb.handle_dynamic_control_message(
+            fake_peer,
+            1002,
+            ControlMessage::EpochCommit {
+                from_epoch: 1,
+                target_epoch: 2,
+                coordinator: 1002,
+                activation_tick: 3,
+                next_roster: vec![1002, 1003],
+                next_host_id: 1002,
+                added_players: Vec::new(),
+                removed_players: vec![1001],
+                reason: "host_migration".to_string(),
+                pre_change_state_hash: cp3.state_hash.clone(),
+                pre_change_extended_state_hash: cp3.extended_state_hash.clone(),
+                base_checkpoint: rb_base,
+                catchup_delta_tail: Vec::new(),
+            },
+        );
+        assert!(rb_err.is_err(), "commit rolling back confirmed tick must fail closed");
+        assert_eq!(s_rb.state(), SessionState::Failed);
+
+        // 7. Invalid EpochCommit with recovery tail containing MoveOrder MUST fail closed AND
+        //    publish ZERO GameEvents before validation finishes!
+        let (mut s_noev, _, cp5_noev) = make_synthetic_ready_session(1003, roster3.clone(), 5);
+        s_noev.locally_disconnected_players.insert(1001);
+        let mut t6_inputs = BTreeMap::new();
+        let mut in2 = TickInput::empty();
+        in2.orders
+            .push(sr2_protocol::TickOrder::move_primary(999, [3.0, 3.0]));
+        t6_inputs.insert(1001, TickInput::empty());
+        t6_inputs.insert(1002, in2);
+        t6_inputs.insert(1003, TickInput::empty());
+        let (cp6, _) = replay_checkpoint_tail(&cp5_noev, &[(6, t6_inputs.clone())]).unwrap();
+        let valid_base6 = apply_roster_changes_to_checkpoint(&cp6, 2, &[], &[1001]);
+        let bad_ev_err = s_noev.handle_dynamic_control_message(
+            fake_peer,
+            1002,
+            ControlMessage::EpochCommit {
+                from_epoch: 1,
+                target_epoch: 2,
+                coordinator: 1002,
+                activation_tick: 6,
+                next_roster: vec![1002, 1003],
+                next_host_id: 1002,
+                added_players: Vec::new(),
+                removed_players: vec![1001],
+                reason: "host_migration".to_string(),
+                pre_change_state_hash: "wrong-pre-change-hash".to_string(),
+                pre_change_extended_state_hash: cp6.extended_state_hash.clone(),
+                base_checkpoint: valid_base6,
+                catchup_delta_tail: to_wire_tail(vec![(6, t6_inputs)]),
+            },
+        );
+        assert!(bad_ev_err.is_err(), "mismatched pre-change hash must fail closed");
+        assert_eq!(s_noev.state(), SessionState::Failed);
+        assert!(
+            s_noev.drain_events().is_empty(),
+            "NO GameEvent may be published before EpochCommit validation succeeds!"
+        );
+    }
+}
