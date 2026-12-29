@@ -403,6 +403,10 @@ impl MatchboxP2PTransport {
         self.player_to_peer.get(&player_id).copied()
     }
 
+    pub fn player_for_peer(&self, peer_id: PeerId) -> Option<PlayerId> {
+        self.connected_peers.get(&peer_id).copied()
+    }
+
     pub fn stale_disconnected_packets_dropped(&self) -> u64 {
         self.stale_disconnected_packets_dropped
     }

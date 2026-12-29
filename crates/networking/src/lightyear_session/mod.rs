@@ -3272,14 +3272,24 @@ impl GameSession for LightyearAvianSession {
                         roster,
                         initial_state_hash,
                     } => {
+                        let resolved_player = self
+                            .transport
+                            .as_ref()
+                            .and_then(|t| t.player_for_peer(from_peer))
+                            .unwrap_or(from_player);
                         self.remote_confirms
-                            .insert(from_player, (roster, initial_state_hash));
+                            .insert(resolved_player, (roster, initial_state_hash));
                     }
                     ControlMessage::Reject { reason } => {
                         return Err(self.fail_with(SessionError::Rejected(reason)));
                     }
                     other => {
-                        self.handle_dynamic_control_message(from_peer, from_player, other)?;
+                        let resolved_player = self
+                            .transport
+                            .as_ref()
+                            .and_then(|t| t.player_for_peer(from_peer))
+                            .unwrap_or(from_player);
+                        self.handle_dynamic_control_message(from_peer, resolved_player, other)?;
                     }
                 },
                 MatchboxTransportEvent::ControlDecodeError {
@@ -3301,11 +3311,16 @@ impl GameSession for LightyearAvianSession {
                     return Err(self.fail_with(SessionError::Rejected(reason)));
                 }
                 MatchboxTransportEvent::LinkPacketReceived {
+                    from_peer,
                     from_player,
                     payload,
-                    ..
                 } => {
-                    self.ingest_transport_ch0_packet(from_player, payload);
+                    let resolved_player = self
+                        .transport
+                        .as_ref()
+                        .and_then(|t| t.player_for_peer(from_peer))
+                        .unwrap_or(from_player);
+                    self.ingest_transport_ch0_packet(resolved_player, payload);
                 }
                 MatchboxTransportEvent::SignalingStatusChanged { .. } => {
                     // Tracked inside MatchboxP2PTransport diagnostics; established DataChannels stay active.
