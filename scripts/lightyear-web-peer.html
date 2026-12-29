@@ -189,7 +189,9 @@
           error: errorText || (obs ? obs.last_error : null),
         };
 
-        if (session && cfg.sync_mode === "lockstep") {
+        // Drain all remaining tick records (forward + post-replay versions) and pause records
+        // in BOTH rollback and lockstep modes before snapshotting final dropped counters.
+        if (session) {
           try {
             streamedLockstepTicks.push(...JSON.parse(session.drain_lockstep_tick_records_json()));
             streamedLockstepPauses.push(...JSON.parse(session.drain_lockstep_pauses_json()));
@@ -340,11 +342,14 @@
               }
             } else {
               // Clamp per-frame simulation delta like a standard game loop while recording rawGapMs honestly.
+              // When an explicit end_tick boundary is active and the session is paused, pass 0ms so
+              // pause backlog cannot overshoot end_tick upon resume.
               const maxStepMs =
                 cfg.script === "web-linux-lockstep-b"
                   ? Math.max(1, Math.floor(1000 / cfg.tick_rate_hz))
                   : 100;
-              const stepMs = Math.min(rawStepMs, maxStepMs);
+              const stepMs =
+                cfg.end_tick !== null && obs.lockstep_paused ? 0 : Math.min(rawStepMs, maxStepMs);
               try {
                 session.advance_ms(stepMs);
               } catch (err) {
@@ -363,15 +368,15 @@
               }
             }
 
-            if (cfg.sync_mode === "lockstep") {
-              const freshTicks = JSON.parse(session.drain_lockstep_tick_records_json());
-              if (freshTicks.length > 0) {
-                streamedLockstepTicks.push(...freshTicks);
-              }
-              const freshPauses = JSON.parse(session.drain_lockstep_pauses_json());
-              if (freshPauses.length > 0) {
-                streamedLockstepPauses.push(...freshPauses);
-              }
+            // Stream tick records (forward + post-replay recalculated versions) and pause records
+            // continuously in BOTH rollback and lockstep modes so the bounded session ring never drops.
+            const freshTicks = JSON.parse(session.drain_lockstep_tick_records_json());
+            if (freshTicks.length > 0) {
+              streamedLockstepTicks.push(...freshTicks);
+            }
+            const freshPauses = JSON.parse(session.drain_lockstep_pauses_json());
+            if (freshPauses.length > 0) {
+              streamedLockstepPauses.push(...freshPauses);
             }
 
             obs = safeObserve();

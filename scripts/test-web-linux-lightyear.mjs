@@ -16,6 +16,7 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
@@ -45,6 +46,7 @@ function parseArgs(argv) {
     hideDurationMs: 3500,
     seed: 12345,
     endTick: 48,
+    selfTest: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -67,9 +69,11 @@ function parseArgs(argv) {
       opts.seed = Number.parseInt(argv[++i], 10);
     } else if (arg === "--end-tick" && argv[i + 1]) {
       opts.endTick = Number.parseInt(argv[++i], 10);
+    } else if (arg === "--self-test") {
+      opts.selfTest = true;
     } else if (arg === "-h" || arg === "--help") {
       console.log(
-        "Usage: node scripts/test-web-linux-lightyear.mjs [--artifacts-dir <dir>] [--scenario WEB-LINUX-01|WEB-LINUX-02|WEB-LINUX-LOCKSTEP] [--sync rollback|lockstep]"
+        "Usage: node scripts/test-web-linux-lightyear.mjs [--self-test] [--artifacts-dir <dir>] [--scenario WEB-LINUX-01|WEB-LINUX-02|WEB-LINUX-LOCKSTEP] [--sync rollback|lockstep]"
       );
       process.exit(0);
     } else {
@@ -527,6 +531,270 @@ function arraysEqual(a, b) {
   return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, idx) => v === b[idx]);
 }
 
+function parseJsonlFile(filePath) {
+  if (!fs.existsSync(filePath)) return [];
+  const raw = fs.readFileSync(filePath, "utf8");
+  return raw
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+
+function reduceFinalTickVersions(records) {
+  const finalByTick = new Map();
+  const versionsByTick = new Map();
+  const firstHashByTick = new Map();
+  let replayRecordCount = 0;
+  const replayedTicks = new Set();
+  const provisionalReplacedTicks = new Set();
+
+  for (const rec of records) {
+    if (!rec || !Number.isInteger(rec.gameplay_tick) || rec.gameplay_tick < 1) {
+      continue;
+    }
+    const tick = rec.gameplay_tick;
+    const prevVersions = versionsByTick.get(tick) || 0;
+    versionsByTick.set(tick, prevVersions + 1);
+    if (!firstHashByTick.has(tick)) {
+      firstHashByTick.set(tick, {
+        state_hash: rec.state_hash || "",
+        extended_state_hash: rec.extended_state_hash || "",
+      });
+    }
+    if (rec.is_replay === true) {
+      replayRecordCount += 1;
+      replayedTicks.add(tick);
+      const first = firstHashByTick.get(tick);
+      if (
+        first &&
+        (first.state_hash !== (rec.state_hash || "") ||
+          first.extended_state_hash !== (rec.extended_state_hash || ""))
+      ) {
+        provisionalReplacedTicks.add(tick);
+      }
+    }
+    finalByTick.set(tick, rec);
+  }
+
+  return {
+    finalByTick,
+    versionsByTick,
+    replayRecordCount,
+    replayedTicks: [...replayedTicks].sort((a, b) => a - b),
+    provisionalReplacedTicks: [...provisionalReplacedTicks].sort((a, b) => a - b),
+  };
+}
+
+function computeSnapshotMaxPosDiffM(webRec, linuxRec) {
+  const webPlayers = webRec?.snapshot?.players;
+  const linuxPlayers = linuxRec?.snapshot?.players;
+  if (!Array.isArray(webPlayers) || !Array.isArray(linuxPlayers)) {
+    return 0;
+  }
+  const lMap = new Map(linuxPlayers.map((p) => [String(p.id), p]));
+  let maxDiff = 0;
+  for (const wp of webPlayers) {
+    const lp = lMap.get(String(wp.id));
+    if (!lp) continue;
+    const d = Math.hypot(
+      wp.position[0] - lp.position[0],
+      wp.position[1] - lp.position[1],
+      wp.position[2] - lp.position[2]
+    );
+    if (d > maxDiff) maxDiff = d;
+  }
+  return maxDiff;
+}
+
+/**
+ * Authoritative KP-3 verifier for Web WASM <-> Native Linux confirmed ticks.
+ *
+ * Compares the FINAL (post-replay recalculated) version of EVERY contiguous tick
+ * `1..=min(web.confirmed_tick, linux.confirmed_tick)` from the real drained
+ * `LockstepTickRecord` streams (`drain_lockstep_tick_records_json` + `--ticks-jsonl`),
+ * strictly checking BOTH `state_hash` and `extended_state_hash`, zero gaps, zero
+ * dropped records, and positive confirmed coverage.
+ */
+function analyzeFinalConfirmedTicks({ webTickRecords, linuxTickRecords, webReport, linuxReport }) {
+  const failures = [];
+  const webRecords = Array.isArray(webTickRecords) ? webTickRecords : [];
+  const linuxRecords = Array.isArray(linuxTickRecords) ? linuxTickRecords : [];
+
+  const webConfirmed =
+    webReport && Number.isInteger(webReport.confirmed_tick) ? webReport.confirmed_tick : null;
+  const linuxConfirmed =
+    linuxReport && Number.isInteger(linuxReport.confirmed_tick) ? linuxReport.confirmed_tick : null;
+  const minConfirmed =
+    webConfirmed !== null && linuxConfirmed !== null ? Math.min(webConfirmed, linuxConfirmed) : null;
+
+  const webDropped =
+    webReport && typeof webReport.lockstep_tick_records_dropped === "number"
+      ? webReport.lockstep_tick_records_dropped
+      : null;
+  const linuxDropped =
+    linuxReport && typeof linuxReport.lockstep_tick_records_dropped === "number"
+      ? linuxReport.lockstep_tick_records_dropped
+      : null;
+
+  if (minConfirmed === null || minConfirmed < 1) {
+    failures.push(
+      `empty confirmed tick coverage: web_confirmed=${webConfirmed} linux_confirmed=${linuxConfirmed}`
+    );
+  }
+  if (webRecords.length === 0) {
+    failures.push("missing web post-replay tick records stream (web_ticks.jsonl is empty)");
+  }
+  if (linuxRecords.length === 0) {
+    failures.push("missing linux post-replay tick records stream (linux_ticks.jsonl is empty)");
+  }
+  if (webDropped === null || webDropped !== 0) {
+    failures.push(`web tick records dropped or unreported: dropped=${webDropped}`);
+  }
+  if (linuxDropped === null || linuxDropped !== 0) {
+    failures.push(`linux tick records dropped or unreported: dropped=${linuxDropped}`);
+  }
+
+  const webReduced = reduceFinalTickVersions(webRecords);
+  const linuxReduced = reduceFinalTickVersions(linuxRecords);
+
+  const ticks = [];
+  const missingTicks = [];
+  let stateHashMatches = 0;
+  let extHashMatches = 0;
+  let bothHashesMatches = 0;
+  let maxPosDiffM = 0;
+  let firstDiff = null;
+
+  if (minConfirmed !== null && minConfirmed >= 1) {
+    for (let t = 1; t <= minConfirmed; t += 1) {
+      const wt = webReduced.finalByTick.get(t);
+      const lt = linuxReduced.finalByTick.get(t);
+      if (!wt || !lt) {
+        missingTicks.push({
+          gameplay_tick: t,
+          web_present: Boolean(wt),
+          linux_present: Boolean(lt),
+        });
+        continue;
+      }
+
+      const webStateHash = typeof wt.state_hash === "string" ? wt.state_hash : "";
+      const linuxStateHash = typeof lt.state_hash === "string" ? lt.state_hash : "";
+      const webExtHash = typeof wt.extended_state_hash === "string" ? wt.extended_state_hash : "";
+      const linuxExtHash = typeof lt.extended_state_hash === "string" ? lt.extended_state_hash : "";
+
+      const stateHashEq = webStateHash.length > 0 && webStateHash === linuxStateHash;
+      const extHashEq = webExtHash.length > 0 && webExtHash === linuxExtHash;
+      const bothEq = stateHashEq && extHashEq;
+      const tickPosDiffM = computeSnapshotMaxPosDiffM(wt, lt);
+
+      if (stateHashEq) stateHashMatches += 1;
+      if (extHashEq) extHashMatches += 1;
+      if (bothEq) bothHashesMatches += 1;
+      if (tickPosDiffM > maxPosDiffM) maxPosDiffM = tickPosDiffM;
+
+      const webVersions = webReduced.versionsByTick.get(t) || 0;
+      const linuxVersions = linuxReduced.versionsByTick.get(t) || 0;
+
+      ticks.push({
+        gameplay_tick: t,
+        state_hash_equal: stateHashEq,
+        extended_state_hash_equal: extHashEq,
+        both_hashes_equal: bothEq,
+        web_state_hash: webStateHash,
+        linux_state_hash: linuxStateHash,
+        web_extended_state_hash: webExtHash,
+        linux_extended_state_hash: linuxExtHash,
+        max_pos_diff_m: Number(tickPosDiffM.toFixed(6)),
+        web_versions: webVersions,
+        linux_versions: linuxVersions,
+        web_final_is_replay: wt.is_replay === true,
+        linux_final_is_replay: lt.is_replay === true,
+        web_sim_unit_steps: wt.sim_unit_steps ?? null,
+        linux_sim_unit_steps: lt.sim_unit_steps ?? null,
+      });
+
+      if (!bothEq && !firstDiff) {
+        firstDiff = {
+          gameplay_tick: t,
+          state_hash_equal: stateHashEq,
+          extended_state_hash_equal: extHashEq,
+          web_state_hash: webStateHash,
+          linux_state_hash: linuxStateHash,
+          web_extended_state_hash: webExtHash,
+          linux_extended_state_hash: linuxExtHash,
+          max_pos_diff_m: Number(tickPosDiffM.toFixed(6)),
+          web_versions: webVersions,
+          linux_versions: linuxVersions,
+          web_final_is_replay: wt.is_replay === true,
+          linux_final_is_replay: lt.is_replay === true,
+          web_inputs_by_player: wt.inputs_by_player ?? null,
+          linux_inputs_by_player: lt.inputs_by_player ?? null,
+          web_applied_orders: wt.applied_orders ?? null,
+          linux_applied_orders: lt.applied_orders ?? null,
+          web_players: wt.snapshot?.players ?? [],
+          linux_players: lt.snapshot?.players ?? [],
+        };
+      }
+    }
+  }
+
+  if (missingTicks.length > 0) {
+    const sample = missingTicks
+      .slice(0, 5)
+      .map((m) => `T=${m.gameplay_tick}(web=${m.web_present},linux=${m.linux_present})`)
+      .join(", ");
+    failures.push(
+      `gaps in final confirmed tick records across 1..=${minConfirmed}: ${missingTicks.length} missing [${sample}]`
+    );
+  }
+  if (firstDiff) {
+    failures.push(
+      `final confirmed tick divergence at T=${firstDiff.gameplay_tick}: ` +
+        `state_hash_eq=${firstDiff.state_hash_equal} ext_hash_eq=${firstDiff.extended_state_hash_equal} ` +
+        `web=${firstDiff.web_state_hash.slice(0, 12)}/${firstDiff.web_extended_state_hash.slice(0, 12)} ` +
+        `linux=${firstDiff.linux_state_hash.slice(0, 12)}/${firstDiff.linux_extended_state_hash.slice(0, 12)} ` +
+        `max_pos_diff=${firstDiff.max_pos_diff_m}m`
+    );
+  }
+  if (minConfirmed !== null && minConfirmed >= 1 && ticks.length !== minConfirmed && missingTicks.length === 0) {
+    failures.push(`incomplete confirmed tick verification: checked=${ticks.length} expected=${minConfirmed}`);
+  }
+
+  return {
+    kind: "final_post_replay_confirmed_ticks",
+    note:
+      "Authoritative comparison of the FINAL post-replay recalculated version of every contiguous tick " +
+      "1..=min(web.confirmed_tick, linux.confirmed_tick) from both peers' drained LockstepTickRecord streams " +
+      "(web drain_lockstep_tick_records_json + linux --ticks-jsonl), checking both state_hash and extended_state_hash.",
+    passed: failures.length === 0,
+    failures,
+    min_confirmed_tick: minConfirmed,
+    web_confirmed_tick: webConfirmed,
+    linux_confirmed_tick: linuxConfirmed,
+    web_raw_record_count: webRecords.length,
+    linux_raw_record_count: linuxRecords.length,
+    web_replay_records: webReduced.replayRecordCount,
+    linux_replay_records: linuxReduced.replayRecordCount,
+    web_replayed_ticks: webReduced.replayedTicks,
+    linux_replayed_ticks: linuxReduced.replayedTicks,
+    web_provisional_replaced_ticks: webReduced.provisionalReplacedTicks,
+    linux_provisional_replaced_ticks: linuxReduced.provisionalReplacedTicks,
+    web_records_dropped: webDropped,
+    linux_records_dropped: linuxDropped,
+    checked_ticks: ticks.length,
+    missing_ticks: missingTicks,
+    state_hash_matches: stateHashMatches,
+    extended_state_hash_matches: extHashMatches,
+    both_hashes_matches: bothHashesMatches,
+    hash_mismatches: ticks.length - bothHashesMatches,
+    max_pos_diff_m: Number(maxPosDiffM.toFixed(6)),
+    first_diff: firstDiff,
+    ticks,
+  };
+}
+
 function analyzeCommonTicks(webSamples, linuxSamples, webConfirmed, linuxConfirmed) {
   const webByTick = new Map();
   for (const s of webSamples) {
@@ -559,8 +827,7 @@ function analyzeCommonTicks(webSamples, linuxSamples, webConfirmed, linuxConfirm
     const hashEqual = Boolean(ws.state_hash) && ws.state_hash === ls.state_hash;
     commonTicks.push({
       tick,
-      within_min_confirmed: minConfirmed !== null && tick <= minConfirmed,
-      hash_equal: hashEqual,
+      hash_equal_provisional: hashEqual,
       web_hash: ws.state_hash,
       linux_hash: ls.state_hash,
       max_pos_diff_m: Number(maxPosDiffM.toFixed(6)),
@@ -570,33 +837,29 @@ function analyzeCommonTicks(webSamples, linuxSamples, webConfirmed, linuxConfirm
   }
   commonTicks.sort((a, b) => a.tick - b.tick);
 
-  const hashMatches = commonTicks.filter((t) => t.hash_equal).length;
-  const confirmedCommon = commonTicks.filter((t) => t.within_min_confirmed);
-  const confirmedHashMatches = confirmedCommon.filter((t) => t.hash_equal).length;
+  const hashMatches = commonTicks.filter((t) => t.hash_equal_provisional).length;
   const maxPosDiffAll = commonTicks.reduce((m, t) => Math.max(m, t.max_pos_diff_m), 0);
-  const maxPosDiffConfirmed = confirmedCommon.reduce((m, t) => Math.max(m, t.max_pos_diff_m), 0);
 
   return {
+    kind: "provisional_first_observed_samples",
     note:
-      "Comparison of per-tick observations captured live during Rollback/Prediction stepping (sync_mode=rollback). " +
-      "Each sample reflects the peer's live state at the instant that tick was first calculated, before any later rollback or final confirmation; " +
-      "this is NOT a strict Lockstep proof (strict Lockstep belongs to KP-2).",
-    min_confirmed_tick: minConfirmed,
+      "DIAGNOSTIC ONLY (provisional / first-observed live samples): each sample captures a peer's live state " +
+      "at the instant calculated_tick was FIRST reached, BEFORE any later rollback/replay or confirmation. " +
+      "Transient mismatches here are expected under prediction; see confirmed_ticks.json for the authoritative " +
+      "final post-replay confirmed-tick verdict across 1..=min(confirmed).",
+    min_confirmed_tick_reference: minConfirmed,
     web_sample_count: webSamples.length,
     linux_sample_count: linuxSamples.length,
-    common_tick_count: commonTicks.length,
-    common_hash_matches: hashMatches,
-    common_hash_mismatches: commonTicks.length - hashMatches,
-    confirmed_common_tick_count: confirmedCommon.length,
-    confirmed_common_hash_matches: confirmedHashMatches,
-    max_pos_diff_all_m: Number(maxPosDiffAll.toFixed(6)),
-    max_pos_diff_confirmed_m: Number(maxPosDiffConfirmed.toFixed(6)),
+    provisional_common_tick_count: commonTicks.length,
+    provisional_hash_matches: hashMatches,
+    provisional_hash_mismatches: commonTicks.length - hashMatches,
+    max_pos_diff_provisional_m: Number(maxPosDiffAll.toFixed(6)),
     last_common_tick: commonTicks.length > 0 ? commonTicks[commonTicks.length - 1] : null,
     ticks: commonTicks,
   };
 }
 
-function validateWebLinuxCollision(webReport, linuxReport, commonTicks) {
+function validateWebLinuxCollision(webReport, linuxReport, commonTicks, confirmedTicks) {
   const failures = [];
   if (!webReport) failures.push("missing web peer report");
   if (!linuxReport) failures.push("missing linux peer report");
@@ -689,8 +952,13 @@ function validateWebLinuxCollision(webReport, linuxReport, commonTicks) {
       `linux missing progress/confirmed (calc=${linuxReport.calculated_tick}, conf=${linuxReport.confirmed_tick})`
     );
   }
-  if (commonTicks.common_tick_count === 0) {
+  if (commonTicks.provisional_common_tick_count === 0) {
     failures.push("no overlapping calculated ticks observed between web and linux peers");
+  }
+  if (!confirmedTicks) {
+    failures.push("missing authoritative final confirmed ticks comparison");
+  } else if (!confirmedTicks.passed) {
+    failures.push(...confirmedTicks.failures);
   }
 
   return failures;
@@ -812,6 +1080,8 @@ async function runWebLinux01({ webServer, signalingUrl, opts, runDir }) {
   const linuxDurationMs = webDurationMs + 3500;
   const linuxReportPath = path.join(scenDir, "linux_peer.json");
   const linuxSamplesPath = path.join(scenDir, "linux_samples.json");
+  const linuxTicksPath = path.join(scenDir, "linux_ticks.jsonl");
+  const linuxPausesPath = path.join(scenDir, "linux_pauses.json");
 
   webServer.resetWaiters();
   const startedAt = Date.now();
@@ -825,6 +1095,8 @@ async function runWebLinux01({ webServer, signalingUrl, opts, runDir }) {
     durationMs: linuxDurationMs,
     outputJson: linuxReportPath,
     samplesJson: linuxSamplesPath,
+    ticksJsonl: linuxTicksPath,
+    pausesJson: linuxPausesPath,
   });
 
   const peerUrl =
@@ -842,8 +1114,18 @@ async function runWebLinux01({ webServer, signalingUrl, opts, runDir }) {
       linuxPeer.wait(waitBudgetMs),
     ]);
 
+    const webTickRecords = Array.isArray(webPayload.lockstep_tick_records)
+      ? webPayload.lockstep_tick_records
+      : [];
+    const webPauses = Array.isArray(webPayload.lockstep_pauses) ? webPayload.lockstep_pauses : [];
+
     fs.writeFileSync(path.join(scenDir, "web_peer.json"), JSON.stringify(webPayload.report, null, 2));
     fs.writeFileSync(path.join(scenDir, "web_samples.json"), JSON.stringify(webPayload.tick_samples, null, 2));
+    fs.writeFileSync(
+      path.join(scenDir, "web_ticks.jsonl"),
+      webTickRecords.map((r) => JSON.stringify(r)).join("\n") + (webTickRecords.length ? "\n" : "")
+    );
+    fs.writeFileSync(path.join(scenDir, "web_pauses.json"), JSON.stringify(webPauses, null, 2));
     fs.writeFileSync(
       path.join(scenDir, "web_frames.json"),
       JSON.stringify(webPayload.frame_observations, null, 2)
@@ -853,15 +1135,29 @@ async function runWebLinux01({ webServer, signalingUrl, opts, runDir }) {
 
     const linuxReport = JSON.parse(fs.readFileSync(linuxReportPath, "utf8"));
     const linuxSamples = JSON.parse(fs.readFileSync(linuxSamplesPath, "utf8"));
+    const linuxTickRecords = parseJsonlFile(linuxTicksPath);
     const commonTicks = analyzeCommonTicks(
       webPayload.tick_samples,
       linuxSamples,
       webPayload.report.confirmed_tick,
       linuxReport.confirmed_tick
     );
+    const confirmedTicks = analyzeFinalConfirmedTicks({
+      webTickRecords,
+      linuxTickRecords,
+      webReport: webPayload.report,
+      linuxReport,
+    });
     fs.writeFileSync(path.join(scenDir, "common_ticks.json"), JSON.stringify(commonTicks, null, 2));
+    fs.writeFileSync(path.join(scenDir, "confirmed_ticks.json"), JSON.stringify(confirmedTicks, null, 2));
+    if (confirmedTicks.first_diff) {
+      fs.writeFileSync(
+        path.join(scenDir, "first_diff.json"),
+        JSON.stringify(confirmedTicks.first_diff, null, 2)
+      );
+    }
 
-    const failures = validateWebLinuxCollision(webPayload.report, linuxReport, commonTicks);
+    const failures = validateWebLinuxCollision(webPayload.report, linuxReport, commonTicks, confirmedTicks);
     return {
       id: "WEB-LINUX-01",
       name: "browser-wasm-linux-collision",
@@ -871,13 +1167,30 @@ async function runWebLinux01({ webServer, signalingUrl, opts, runDir }) {
       failures,
       web_peer: webPayload.report,
       linux_peer: linuxReport,
-      common_ticks_summary: {
-        common_tick_count: commonTicks.common_tick_count,
-        common_hash_matches: commonTicks.common_hash_matches,
-        confirmed_common_tick_count: commonTicks.confirmed_common_tick_count,
-        confirmed_common_hash_matches: commonTicks.confirmed_common_hash_matches,
-        max_pos_diff_all_m: commonTicks.max_pos_diff_all_m,
-        max_pos_diff_confirmed_m: commonTicks.max_pos_diff_confirmed_m,
+      confirmed_ticks_summary: {
+        passed: confirmedTicks.passed,
+        min_confirmed_tick: confirmedTicks.min_confirmed_tick,
+        checked_ticks: confirmedTicks.checked_ticks,
+        missing_ticks_count: confirmedTicks.missing_ticks.length,
+        state_hash_matches: confirmedTicks.state_hash_matches,
+        extended_state_hash_matches: confirmedTicks.extended_state_hash_matches,
+        both_hashes_matches: confirmedTicks.both_hashes_matches,
+        hash_mismatches: confirmedTicks.hash_mismatches,
+        max_pos_diff_m: confirmedTicks.max_pos_diff_m,
+        web_replay_records: confirmedTicks.web_replay_records,
+        linux_replay_records: confirmedTicks.linux_replay_records,
+        web_provisional_replaced_ticks: confirmedTicks.web_provisional_replaced_ticks,
+        linux_provisional_replaced_ticks: confirmedTicks.linux_provisional_replaced_ticks,
+        web_records_dropped: confirmedTicks.web_records_dropped,
+        linux_records_dropped: confirmedTicks.linux_records_dropped,
+        first_diff: confirmedTicks.first_diff,
+      },
+      provisional_samples_summary: {
+        kind: commonTicks.kind,
+        provisional_common_tick_count: commonTicks.provisional_common_tick_count,
+        provisional_hash_matches: commonTicks.provisional_hash_matches,
+        provisional_hash_mismatches: commonTicks.provisional_hash_mismatches,
+        max_pos_diff_provisional_m: commonTicks.max_pos_diff_provisional_m,
         last_common_tick: commonTicks.last_common_tick,
         note: commonTicks.note,
       },
@@ -896,6 +1209,8 @@ async function runWebLinux02({ webServer, signalingUrl, opts, runDir }) {
   const linuxDurationMs = webDurationMs + 4000;
   const linuxReportPath = path.join(scenDir, "linux_peer.json");
   const linuxSamplesPath = path.join(scenDir, "linux_samples.json");
+  const linuxTicksPath = path.join(scenDir, "linux_ticks.jsonl");
+  const linuxPausesPath = path.join(scenDir, "linux_pauses.json");
 
   webServer.resetWaiters();
   const startedAt = Date.now();
@@ -909,6 +1224,8 @@ async function runWebLinux02({ webServer, signalingUrl, opts, runDir }) {
     durationMs: linuxDurationMs,
     outputJson: linuxReportPath,
     samplesJson: linuxSamplesPath,
+    ticksJsonl: linuxTicksPath,
+    pausesJson: linuxPausesPath,
   });
 
   const peerUrl =
@@ -954,8 +1271,18 @@ async function runWebLinux02({ webServer, signalingUrl, opts, runDir }) {
       linuxPeer.wait(waitBudgetMs),
     ]);
 
+    const webTickRecords = Array.isArray(webPayload.lockstep_tick_records)
+      ? webPayload.lockstep_tick_records
+      : [];
+    const webPauses = Array.isArray(webPayload.lockstep_pauses) ? webPayload.lockstep_pauses : [];
+
     fs.writeFileSync(path.join(scenDir, "web_peer.json"), JSON.stringify(webPayload.report, null, 2));
     fs.writeFileSync(path.join(scenDir, "web_samples.json"), JSON.stringify(webPayload.tick_samples, null, 2));
+    fs.writeFileSync(
+      path.join(scenDir, "web_ticks.jsonl"),
+      webTickRecords.map((r) => JSON.stringify(r)).join("\n") + (webTickRecords.length ? "\n" : "")
+    );
+    fs.writeFileSync(path.join(scenDir, "web_pauses.json"), JSON.stringify(webPauses, null, 2));
     fs.writeFileSync(
       path.join(scenDir, "web_frames.json"),
       JSON.stringify(webPayload.frame_observations, null, 2)
@@ -969,18 +1296,37 @@ async function runWebLinux02({ webServer, signalingUrl, opts, runDir }) {
 
     const linuxReport = JSON.parse(fs.readFileSync(linuxReportPath, "utf8"));
     const linuxSamples = JSON.parse(fs.readFileSync(linuxSamplesPath, "utf8"));
+    const linuxTickRecords = parseJsonlFile(linuxTicksPath);
     const commonTicks = analyzeCommonTicks(
       webPayload.tick_samples,
       linuxSamples,
       webPayload.report.confirmed_tick,
       linuxReport.confirmed_tick
     );
+    const confirmedTicks = analyzeFinalConfirmedTicks({
+      webTickRecords,
+      linuxTickRecords,
+      webReport: webPayload.report,
+      linuxReport,
+    });
     fs.writeFileSync(path.join(scenDir, "common_ticks.json"), JSON.stringify(commonTicks, null, 2));
+    fs.writeFileSync(path.join(scenDir, "confirmed_ticks.json"), JSON.stringify(confirmedTicks, null, 2));
+    if (confirmedTicks.first_diff) {
+      fs.writeFileSync(
+        path.join(scenDir, "first_diff.json"),
+        JSON.stringify(confirmedTicks.first_diff, null, 2)
+      );
+    }
 
     const visAnalysis = analyzeVisibilityRun(webPayload, linuxReport);
     fs.writeFileSync(path.join(scenDir, "visibility_analysis.json"), JSON.stringify(visAnalysis, null, 2));
 
-    const baseFailures = validateWebLinuxCollision(webPayload.report, linuxReport, commonTicks);
+    const baseFailures = validateWebLinuxCollision(
+      webPayload.report,
+      linuxReport,
+      commonTicks,
+      confirmedTicks
+    );
     const failures = [...baseFailures, ...visAnalysis.failures];
 
     return {
@@ -994,14 +1340,32 @@ async function runWebLinux02({ webServer, signalingUrl, opts, runDir }) {
       visibility_analysis: visAnalysis,
       web_peer: webPayload.report,
       linux_peer: linuxReport,
-      common_ticks_summary: {
-        common_tick_count: commonTicks.common_tick_count,
-        common_hash_matches: commonTicks.common_hash_matches,
-        confirmed_common_tick_count: commonTicks.confirmed_common_tick_count,
-        confirmed_common_hash_matches: commonTicks.confirmed_common_hash_matches,
-        max_pos_diff_all_m: commonTicks.max_pos_diff_all_m,
-        max_pos_diff_confirmed_m: commonTicks.max_pos_diff_confirmed_m,
+      confirmed_ticks_summary: {
+        passed: confirmedTicks.passed,
+        min_confirmed_tick: confirmedTicks.min_confirmed_tick,
+        checked_ticks: confirmedTicks.checked_ticks,
+        missing_ticks_count: confirmedTicks.missing_ticks.length,
+        state_hash_matches: confirmedTicks.state_hash_matches,
+        extended_state_hash_matches: confirmedTicks.extended_state_hash_matches,
+        both_hashes_matches: confirmedTicks.both_hashes_matches,
+        hash_mismatches: confirmedTicks.hash_mismatches,
+        max_pos_diff_m: confirmedTicks.max_pos_diff_m,
+        web_replay_records: confirmedTicks.web_replay_records,
+        linux_replay_records: confirmedTicks.linux_replay_records,
+        web_provisional_replaced_ticks: confirmedTicks.web_provisional_replaced_ticks,
+        linux_provisional_replaced_ticks: confirmedTicks.linux_provisional_replaced_ticks,
+        web_records_dropped: confirmedTicks.web_records_dropped,
+        linux_records_dropped: confirmedTicks.linux_records_dropped,
+        first_diff: confirmedTicks.first_diff,
+      },
+      provisional_samples_summary: {
+        kind: commonTicks.kind,
+        provisional_common_tick_count: commonTicks.provisional_common_tick_count,
+        provisional_hash_matches: commonTicks.provisional_hash_matches,
+        provisional_hash_mismatches: commonTicks.provisional_hash_mismatches,
+        max_pos_diff_provisional_m: commonTicks.max_pos_diff_provisional_m,
         last_common_tick: commonTicks.last_common_tick,
+        note: commonTicks.note,
       },
     };
   } finally {
@@ -1225,8 +1589,215 @@ async function runWebLinuxLockstep({ webServer, signalingUrl, opts, runDir }) {
   }
 }
 
+function runSelfTests() {
+  const mkRec = (tick, stateHash, extHash, { isReplay = false, posX = tick } = {}) => ({
+    gameplay_tick: tick,
+    network_tick: 100 + tick,
+    sim_unit_steps: tick,
+    sim_physics_steps: tick,
+    confirmed_tick: tick,
+    state_hash: stateHash,
+    extended_state_hash: extHash,
+    is_replay: isReplay,
+    is_provisional: !isReplay,
+    inputs_by_player: { "1001": { held: { forward: 0, strafe: 0, turn: 0, world_relative: false }, orders: [] } },
+    applied_orders: [],
+    snapshot: {
+      tick,
+      players: [
+        { id: "1001", position: [posX, 0.5, 0], velocity: [0, 0, 0], yaw: 0 },
+        { id: "1002", position: [-posX, 0.5, 0], velocity: [0, 0, 0], yaw: 0 },
+      ],
+    },
+  });
+
+  const mkSample = (tick, stateHash, confirmedTick, posX = tick) => ({
+    calculated_tick: tick,
+    confirmed_tick: confirmedTick,
+    state_hash: stateHash,
+    players: [
+      { id: "1001", position: [posX, 0.5, 0] },
+      { id: "1002", position: [-posX, 0.5, 0] },
+    ],
+  });
+
+  const baseWebReport = {
+    error: null,
+    final_state: "Ready",
+    local_player_id: "1002",
+    roster: ["1001", "1002"],
+    initial_state_hash: "init-hash",
+    ch1_handshake_complete: true,
+    p2p_started: true,
+    p2p_start_tick: 100,
+    ch0_tx_packets: 10,
+    ch0_rx_packets: 10,
+    ch1_tx_messages: 3,
+    ch1_rx_messages: 3,
+    local_displacement_m: 3.0,
+    remote_displacement_m: 3.0,
+    unit_contact_ticks: 2,
+    unit_contact_events: 1,
+    calculated_tick: 4,
+    confirmed_tick: 3,
+    lockstep_tick_records_dropped: 0,
+  };
+  const baseLinuxReport = {
+    ...baseWebReport,
+    local_player_id: 1001,
+    local_player_id_str: "1001",
+    roster_str: ["1001", "1002"],
+    confirmed_tick: 4,
+  };
+
+  // 1. Positive post-replay case: tick 2 diverges provisionally on Linux, then replays (is_replay=true)
+  //    to match Web on BOTH state_hash and extended_state_hash across 1..=3.
+  {
+    const webTicks = [
+      mkRec(1, "s1", "e1"),
+      mkRec(2, "s2-final", "e2-final"),
+      mkRec(3, "s3", "e3"),
+    ];
+    const linuxTicks = [
+      mkRec(1, "s1", "e1"),
+      mkRec(2, "s2-provisional-wrong", "e2-provisional-wrong", { isReplay: false, posX: 9.0 }),
+      mkRec(3, "s3-provisional-wrong", "e3-provisional-wrong", { isReplay: false }),
+      mkRec(2, "s2-final", "e2-final", { isReplay: true, posX: 2 }),
+      mkRec(3, "s3", "e3", { isReplay: true }),
+      mkRec(4, "s4", "e4"),
+    ];
+    const confirmed = analyzeFinalConfirmedTicks({
+      webTickRecords: webTicks,
+      linuxTickRecords: linuxTicks,
+      webReport: baseWebReport,
+      linuxReport: baseLinuxReport,
+    });
+    assert.equal(confirmed.passed, true, `expected post-replay PASS, got ${JSON.stringify(confirmed.failures)}`);
+    assert.equal(confirmed.min_confirmed_tick, 3);
+    assert.equal(confirmed.both_hashes_matches, 3);
+    assert.equal(confirmed.linux_replay_records, 2);
+    assert.deepEqual(confirmed.linux_provisional_replaced_ticks, [2, 3]);
+    assert.equal(confirmed.first_diff, null);
+
+    // Provisional first-observed samples stay transparently separated from the confirmed verdict.
+    const provisional = analyzeCommonTicks(
+      [mkSample(1, "s1", 1), mkSample(2, "s2-final", 2, 2), mkSample(3, "s3", 3)],
+      [mkSample(1, "s1", 1), mkSample(2, "s2-provisional-wrong", 1, 9.0), mkSample(3, "s3", 3)],
+      3,
+      4
+    );
+    assert.equal(provisional.kind, "provisional_first_observed_samples");
+    assert.equal(provisional.provisional_hash_mismatches, 1);
+    assert.equal("confirmed_common_hash_matches" in provisional, false);
+    const valFailures = validateWebLinuxCollision(baseWebReport, baseLinuxReport, provisional, confirmed);
+    assert.deepEqual(valFailures, []);
+  }
+
+  // 2. Negative case: stale provisional mismatch NOT replaced by replay -> FAIL at T=2.
+  {
+    const confirmed = analyzeFinalConfirmedTicks({
+      webTickRecords: [mkRec(1, "s1", "e1"), mkRec(2, "s2-final", "e2-final"), mkRec(3, "s3", "e3")],
+      linuxTickRecords: [
+        mkRec(1, "s1", "e1"),
+        mkRec(2, "s2-provisional-wrong", "e2-provisional-wrong", { posX: 2.5 }),
+        mkRec(3, "s3", "e3"),
+      ],
+      webReport: baseWebReport,
+      linuxReport: baseLinuxReport,
+    });
+    assert.equal(confirmed.passed, false);
+    assert.equal(confirmed.first_diff?.gameplay_tick, 2);
+    assert.equal(confirmed.first_diff?.state_hash_equal, false);
+    assert.equal(confirmed.first_diff?.extended_state_hash_equal, false);
+  }
+
+  // 3. Negative case: state_hash matches, ONLY extended_state_hash diverges at T=3 -> FAIL at T=3.
+  {
+    const confirmed = analyzeFinalConfirmedTicks({
+      webTickRecords: [mkRec(1, "s1", "e1"), mkRec(2, "s2", "e2"), mkRec(3, "s3", "e3-web")],
+      linuxTickRecords: [mkRec(1, "s1", "e1"), mkRec(2, "s2", "e2"), mkRec(3, "s3", "e3-linux")],
+      webReport: baseWebReport,
+      linuxReport: baseLinuxReport,
+    });
+    assert.equal(confirmed.passed, false);
+    assert.equal(confirmed.state_hash_matches, 3);
+    assert.equal(confirmed.extended_state_hash_matches, 2);
+    assert.equal(confirmed.first_diff?.gameplay_tick, 3);
+    assert.equal(confirmed.first_diff?.state_hash_equal, true);
+    assert.equal(confirmed.first_diff?.extended_state_hash_equal, false);
+  }
+
+  // 4. Negative case: gap in 1..=minConfirmed (missing tick 2) -> FAIL.
+  {
+    const confirmed = analyzeFinalConfirmedTicks({
+      webTickRecords: [mkRec(1, "s1", "e1"), mkRec(3, "s3", "e3")],
+      linuxTickRecords: [mkRec(1, "s1", "e1"), mkRec(2, "s2", "e2"), mkRec(3, "s3", "e3")],
+      webReport: baseWebReport,
+      linuxReport: baseLinuxReport,
+    });
+    assert.equal(confirmed.passed, false);
+    assert.equal(confirmed.missing_ticks.length, 1);
+    assert.equal(confirmed.missing_ticks[0].gameplay_tick, 2);
+  }
+
+  // 5. Negative case: dropped tick records reported -> FAIL even if remaining ticks match.
+  {
+    const confirmed = analyzeFinalConfirmedTicks({
+      webTickRecords: [mkRec(1, "s1", "e1"), mkRec(2, "s2", "e2"), mkRec(3, "s3", "e3")],
+      linuxTickRecords: [mkRec(1, "s1", "e1"), mkRec(2, "s2", "e2"), mkRec(3, "s3", "e3")],
+      webReport: { ...baseWebReport, lockstep_tick_records_dropped: 1 },
+      linuxReport: baseLinuxReport,
+    });
+    assert.equal(confirmed.passed, false);
+    assert.ok(confirmed.failures.some((f) => f.includes("dropped")));
+  }
+
+  // 6. Negative case: empty / zero confirmed coverage -> FAIL.
+  {
+    const confirmed = analyzeFinalConfirmedTicks({
+      webTickRecords: [mkRec(1, "s1", "e1")],
+      linuxTickRecords: [mkRec(1, "s1", "e1")],
+      webReport: { ...baseWebReport, confirmed_tick: 0 },
+      linuxReport: baseLinuxReport,
+    });
+    assert.equal(confirmed.passed, false);
+    assert.ok(confirmed.failures.some((f) => f.includes("empty confirmed tick coverage")));
+  }
+
+  // 7. Negative case: validateWebLinuxCollision MUST fail when confirmedTicks fails, even if
+  //    movement, collision, and provisional samples look clean.
+  {
+    const badConfirmed = analyzeFinalConfirmedTicks({
+      webTickRecords: [mkRec(1, "s1", "e1"), mkRec(2, "s2-a", "e2-a"), mkRec(3, "s3", "e3")],
+      linuxTickRecords: [mkRec(1, "s1", "e1"), mkRec(2, "s2-b", "e2-b"), mkRec(3, "s3", "e3")],
+      webReport: baseWebReport,
+      linuxReport: baseLinuxReport,
+    });
+    const cleanProvisional = analyzeCommonTicks(
+      [mkSample(1, "s1", 1), mkSample(2, "s2-a", 2), mkSample(3, "s3", 3)],
+      [mkSample(1, "s1", 1), mkSample(2, "s2-a", 2), mkSample(3, "s3", 3)],
+      3,
+      4
+    );
+    const valFailures = validateWebLinuxCollision(
+      baseWebReport,
+      baseLinuxReport,
+      cleanProvisional,
+      badConfirmed
+    );
+    assert.ok(valFailures.length > 0, "expected validateWebLinuxCollision to fail on confirmed divergence");
+    assert.ok(valFailures.some((f) => f.includes("T=2")));
+  }
+
+  console.log("  [PASS] web-linux confirmed-ticks verifier self-tests (7/7: post-replay positive + 6 negative cases)");
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  if (opts.selfTest) {
+    runSelfTests();
+    return;
+  }
 
   for (const [label, filePath, hint] of [
     ["WASM lightyear pkg", path.join(wasmPkgDir, "sr2_app_web_lightyear.js"), "just wasm-lightyear"],
@@ -1308,23 +1879,26 @@ async function main() {
         } else if (res.id === "WEB-LINUX-01") {
           const w = res.web_peer;
           const l = res.linux_peer;
-          const ct = res.common_ticks_summary;
+          const cf = res.confirmed_ticks_summary;
+          const ps = res.provisional_samples_summary;
           console.log(
             `  [${tag}] ${res.id} (${res.duration_ms} ms) — roster_match=true start_tick=(${w.p2p_start_tick},${l.p2p_start_tick}) ` +
               `disp_web=(${w.local_displacement_m.toFixed(2)}m,${w.remote_displacement_m.toFixed(2)}m) ` +
               `disp_linux=(${l.local_displacement_m.toFixed(2)}m,${l.remote_displacement_m.toFixed(2)}m) ` +
               `contacts=(${w.unit_contact_ticks},${l.unit_contact_ticks}) ` +
               `confirmed=(${w.confirmed_tick},${l.confirmed_tick}) ` +
-              `ch0_rx=(${w.ch0_rx_packets},${l.ch0_rx_packets}) ch1_rx=(${w.ch1_rx_messages},${l.ch1_rx_messages}) ` +
-              `common_ticks=${ct.common_tick_count} (hash_eq=${ct.common_hash_matches}, max_pos_diff=${ct.max_pos_diff_all_m}m)`
+              `final_confirmed=${cf.both_hashes_matches}/${cf.min_confirmed_tick} (state=${cf.state_hash_matches},ext=${cf.extended_state_hash_matches},max_diff=${cf.max_pos_diff_m}m,replays=web:${cf.web_replay_records}/linux:${cf.linux_replay_records},drops=${cf.web_records_dropped}/${cf.linux_records_dropped}) ` +
+              `provisional_samples=${ps.provisional_hash_matches}/${ps.provisional_common_tick_count}`
           );
         } else {
           const v = res.visibility_analysis;
+          const cf = res.confirmed_ticks_summary;
           console.log(
             `  [${tag}] ${res.id} (${res.duration_ms} ms) — hidden=${v.hidden_duration_ms}ms max_raf_gap=${v.max_raf_gap_ms}ms ` +
               `raf_frames=(before=${v.frames_before_hide},hidden=${v.frames_during_hide},after=${v.frames_after_visible}) ` +
               `ticks=(before=${v.tick_before_hide},return=${v.tick_at_return},final=${v.tick_final}) ` +
               `conf=(before=${v.confirmed_before_hide},return=${v.confirmed_at_return},final=${v.confirmed_final}) ` +
+              `final_confirmed=${cf.both_hashes_matches}/${cf.min_confirmed_tick} (state=${cf.state_hash_matches},ext=${cf.extended_state_hash_matches},max_diff=${cf.max_pos_diff_m}m,replays=web:${cf.web_replay_records}/linux:${cf.linux_replay_records},drops=${cf.web_records_dropped}/${cf.linux_records_dropped}) ` +
               `ch0_rx=(before=${v.ch0_rx_before_hide},return=${v.ch0_rx_at_return},final=${v.ch0_rx_final}) ` +
               `preserved=${v.connection_preserved}`
           );
