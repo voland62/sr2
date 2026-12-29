@@ -13,6 +13,13 @@ use std::collections::BTreeMap;
 use std::f32::consts::{PI, TAU};
 use std::fmt::Write as _;
 
+pub mod checkpoint;
+pub use checkpoint::{
+    ArenaWorldCheckpoint, CheckpointPlayerState, apply_roster_changes_to_checkpoint,
+    capture_world_checkpoint, compute_dynamic_join_spawn_pose, pick_unused_color_index,
+    player_unit_bundle_from_checkpoint, restore_world_from_checkpoint,
+};
+
 use avian3d::prelude::*;
 pub use avian3d::prelude::{
     AngularVelocity, LinearVelocity, Physics, PhysicsTime, Position, RigidBody, Rotation,
