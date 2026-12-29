@@ -227,6 +227,25 @@ impl UnitControlState {
             self.recent_order_len += 1;
         }
     }
+
+    /// Returns retained applied order IDs in chronological oldest-to-newest order.
+    pub fn ordered_recent_order_ids(&self) -> Vec<u64> {
+        let len = usize::from(self.recent_order_len).min(RECENT_ORDER_ID_RING_CAP);
+        if len == 0 {
+            return Vec::new();
+        }
+        let cursor = usize::from(self.recent_order_cursor) % RECENT_ORDER_ID_RING_CAP;
+        let start = if len < RECENT_ORDER_ID_RING_CAP {
+            0
+        } else {
+            cursor
+        };
+        let mut out = Vec::with_capacity(len);
+        for offset in 0..len {
+            out.push(self.recent_order_ids[(start + offset) % RECENT_ORDER_ID_RING_CAP]);
+        }
+        out
+    }
 }
 
 /// Record emitted whenever a one-shot RTS order is applied on a simulation tick.
@@ -774,6 +793,245 @@ pub fn record_unit_collisions(
     }
 }
 
+/// Extended canonical per-player state covering every ECS and Avian 3D field that can
+/// influence future simulation ticks (keyed by stable `PlayerId`, excluding raw ECS `Entity`
+/// IDs and visual `Transform` components).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExtendedPlayerState {
+    pub id: PlayerId,
+    pub slot: u8,
+    pub color_index: u8,
+    pub position: [f32; 3],
+    pub rotation: [f32; 4],
+    pub linear_velocity: [f32; 3],
+    pub angular_velocity: [f32; 3],
+    pub yaw: f32,
+    pub input: MoveInput,
+    pub move_target: Option<[f32; 2]>,
+    pub last_applied_order_id: Option<u64>,
+    pub recent_order_ids: Vec<u64>,
+    /// Derived active Avian 3D contact peers sorted by ascending `PlayerId` (no raw `Entity`).
+    pub colliding_with_players: Vec<PlayerId>,
+}
+
+/// Extended canonical world snapshot used for strict Rollback vs Lockstep verification
+/// (Task 1.6.4): covers poses, rotations, linear & angular velocities, active orders,
+/// deduplication history, and Avian contact state affecting subsequent physics steps.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExtendedArenaSnapshot {
+    pub tick: u64,
+    pub tick_rate_hz: u32,
+    pub room_seed: u64,
+    pub arena_half_extent: f32,
+    pub unit_contact_ticks: u64,
+    pub unit_contact_events: u64,
+    pub last_contact_tick: Option<u64>,
+    pub recent_contacts: Vec<(u64, PlayerId, PlayerId)>,
+    pub players: Vec<ExtendedPlayerState>,
+}
+
+#[inline]
+fn canonical_quat_xyzw(rot: &Rotation) -> [f32; 4] {
+    let q = rot.0;
+    let mut xyzw = [q.x, q.y, q.z, q.w];
+    // Normalize sign so q and -q represent the exact same 3D orientation canonically.
+    for &c in &xyzw {
+        if c.abs() > 1e-7 {
+            if c < 0.0 {
+                for v in &mut xyzw {
+                    *v = -*v;
+                }
+            }
+            break;
+        }
+    }
+    for v in &mut xyzw {
+        if *v == 0.0 {
+            *v = 0.0;
+        }
+    }
+    xyzw
+}
+
+/// Projects the full canonical ECS + Avian 3D world state (including rotations, angular
+/// velocities, order deduplication ring, and active Avian contact pairs) into an
+/// [`ExtendedArenaSnapshot`] sorted strictly by `PlayerId`.
+pub fn project_extended_arena_snapshot(world: &mut World, tick: u64) -> ExtendedArenaSnapshot {
+    let config = *world.resource::<ArenaAvianConfig>();
+    let stats = world
+        .get_resource::<ArenaCollisionStats>()
+        .cloned()
+        .unwrap_or_default();
+
+    // Map Entity -> PlayerId so we can resolve Avian ContactGraph pairs into stable PlayerIds
+    // without ever leaking raw ECS Entity indices into snapshots or hashes.
+    let mut entity_to_player: BTreeMap<Entity, PlayerId> = BTreeMap::new();
+    {
+        let mut q = world.query::<(Entity, &PlayerUnit)>();
+        for (entity, unit) in q.iter(world) {
+            entity_to_player.insert(entity, unit.id);
+        }
+    }
+
+    let mut active_contacts_by_player: BTreeMap<PlayerId, Vec<PlayerId>> = BTreeMap::new();
+    if let Some(contact_graph) = world.get_resource::<ContactGraph>() {
+        for pair in contact_graph
+            .iter_active_touching()
+            .chain(contact_graph.iter_sleeping_touching())
+        {
+            let (Some(&pa), Some(&pb)) = (
+                entity_to_player.get(&pair.collider1),
+                entity_to_player.get(&pair.collider2),
+            ) else {
+                continue;
+            };
+            if pa == pb {
+                continue;
+            }
+            active_contacts_by_player.entry(pa).or_default().push(pb);
+            active_contacts_by_player.entry(pb).or_default().push(pa);
+        }
+    }
+    for peers in active_contacts_by_player.values_mut() {
+        peers.sort_unstable();
+        peers.dedup();
+    }
+
+    let mut query = world.query::<(
+        &PlayerUnit,
+        &Position,
+        &Rotation,
+        &LinearVelocity,
+        &AngularVelocity,
+        &UnitControlState,
+    )>();
+    let mut players: Vec<ExtendedPlayerState> = query
+        .iter(world)
+        .map(|(unit, pos, rot, lin_vel, ang_vel, control)| {
+            let colliding_with_players = active_contacts_by_player
+                .remove(&unit.id)
+                .unwrap_or_default();
+            ExtendedPlayerState {
+                id: unit.id,
+                slot: unit.slot,
+                color_index: unit.color_index,
+                position: [pos.0.x, pos.0.y, pos.0.z],
+                rotation: canonical_quat_xyzw(rot),
+                linear_velocity: [lin_vel.0.x, lin_vel.0.y, lin_vel.0.z],
+                angular_velocity: [ang_vel.0.x, ang_vel.0.y, ang_vel.0.z],
+                yaw: control.yaw,
+                input: control.input,
+                move_target: control.move_target,
+                last_applied_order_id: control.last_applied_order_id,
+                recent_order_ids: control.ordered_recent_order_ids(),
+                colliding_with_players,
+            }
+        })
+        .collect();
+    players.sort_unstable_by_key(|p| p.id);
+
+    ExtendedArenaSnapshot {
+        tick,
+        tick_rate_hz: config.tick_rate_hz,
+        room_seed: config.room_seed,
+        arena_half_extent: config.arena_half_extent,
+        unit_contact_ticks: stats.unit_contact_ticks,
+        unit_contact_events: stats.unit_contact_events,
+        last_contact_tick: stats.last_contact_tick,
+        recent_contacts: stats.recent_contacts,
+        players,
+    }
+}
+
+/// Computes the canonical SHA-256 hash of an [`ExtendedArenaSnapshot`] in ascending `PlayerId`
+/// order, covering poses, rotations, linear & angular velocities, active orders, deduplication
+/// history, and Avian contact state (excluding raw `Entity` IDs and visual `Transform`).
+pub fn canonical_extended_snapshot_hash_hex(snapshot: &ExtendedArenaSnapshot) -> String {
+    let ordered: BTreeMap<PlayerId, &ExtendedPlayerState> =
+        snapshot.players.iter().map(|p| (p.id, p)).collect();
+
+    let mut hasher = Sha256::new();
+    hasher.update(snapshot.tick.to_le_bytes());
+    hasher.update(snapshot.tick_rate_hz.to_le_bytes());
+    hasher.update(snapshot.room_seed.to_le_bytes());
+    hasher.update(canonical_f32_le_bytes(snapshot.arena_half_extent));
+    hasher.update(snapshot.unit_contact_ticks.to_le_bytes());
+    hasher.update(snapshot.unit_contact_events.to_le_bytes());
+    match snapshot.last_contact_tick {
+        None => hasher.update([0u8]),
+        Some(t) => {
+            hasher.update([1u8]);
+            hasher.update(t.to_le_bytes());
+        }
+    }
+    hasher.update((snapshot.recent_contacts.len() as u32).to_le_bytes());
+    for &(t, pa, pb) in &snapshot.recent_contacts {
+        hasher.update(t.to_le_bytes());
+        hasher.update(pa.to_le_bytes());
+        hasher.update(pb.to_le_bytes());
+    }
+    hasher.update((ordered.len() as u32).to_le_bytes());
+
+    for player in ordered.values() {
+        hasher.update(player.id.to_le_bytes());
+        hasher.update([player.slot, player.color_index]);
+        for v in [
+            player.position[0],
+            player.position[1],
+            player.position[2],
+            player.rotation[0],
+            player.rotation[1],
+            player.rotation[2],
+            player.rotation[3],
+            player.linear_velocity[0],
+            player.linear_velocity[1],
+            player.linear_velocity[2],
+            player.angular_velocity[0],
+            player.angular_velocity[1],
+            player.angular_velocity[2],
+            player.yaw,
+        ] {
+            hasher.update(canonical_f32_le_bytes(v));
+        }
+        hasher.update([
+            player.input.forward as u8,
+            player.input.strafe as u8,
+            player.input.turn as u8,
+            u8::from(player.input.world_relative),
+        ]);
+        match player.move_target {
+            None => hasher.update([0u8]),
+            Some([tx, tz]) => {
+                hasher.update([1u8]);
+                hasher.update(canonical_f32_le_bytes(tx));
+                hasher.update(canonical_f32_le_bytes(tz));
+            }
+        }
+        match player.last_applied_order_id {
+            None => hasher.update([0u8]),
+            Some(oid) => {
+                hasher.update([1u8]);
+                hasher.update(oid.to_le_bytes());
+            }
+        }
+        hasher.update((player.recent_order_ids.len() as u32).to_le_bytes());
+        for &oid in &player.recent_order_ids {
+            hasher.update(oid.to_le_bytes());
+        }
+        hasher.update((player.colliding_with_players.len() as u32).to_le_bytes());
+        for &other in &player.colliding_with_players {
+            hasher.update(other.to_le_bytes());
+        }
+    }
+
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
 /// Projects the current Avian 3D ECS world into the backend-agnostic [`ArenaSnapshot`].
 ///
 /// Players are always sorted by ascending `PlayerId`, excluding ECS `Entity` IDs and visual transforms.
@@ -1180,6 +1438,18 @@ mod tests {
                 "hash diverged on tick {tick} between opposite ECS spawn orders"
             );
             assert_eq!(snap_ab, snap_ba);
+
+            // Also verify extended ECS + Avian canonical snapshot & hash (including rotations,
+            // angular velocities, order deduplication ring, and derived active contact pairs)
+            // are 100% invariant to opposite ECS Entity allocation order and ignore visual Transform!
+            let ext_ab = project_extended_arena_snapshot(app_ab.world_mut(), tick);
+            let ext_ba = project_extended_arena_snapshot(app_ba.world_mut(), tick);
+            assert_eq!(
+                canonical_extended_snapshot_hash_hex(&ext_ab),
+                canonical_extended_snapshot_hash_hex(&ext_ba),
+                "extended hash diverged on tick {tick} between opposite ECS spawn orders"
+            );
+            assert_eq!(ext_ab, ext_ba);
         }
 
         assert!(
