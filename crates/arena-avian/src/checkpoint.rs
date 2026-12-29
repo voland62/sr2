@@ -396,7 +396,7 @@ pub fn player_unit_bundle_from_checkpoint(state: &CheckpointPlayerState) -> impl
         bevy_transform::components::Transform::from_translation(pos_vec),
         LinearVelocity(Vec3::from_array(state.linear_velocity)),
         AngularVelocity(Vec3::from_array(state.angular_velocity)),
-        LockedAxes::ROTATION_LOCKED,
+        LockedAxes::ROTATION_LOCKED.lock_translation_y(),
         Friction::new(0.0).with_combine_rule(CoefficientCombine::Min),
         Restitution::new(0.35).with_combine_rule(CoefficientCombine::Max),
     )
