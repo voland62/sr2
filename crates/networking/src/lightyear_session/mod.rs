@@ -20,9 +20,10 @@ pub mod ledger;
 pub mod matchbox_bridge;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use bevy_app::{App, Plugin, PostUpdate, PreUpdate, TaskPoolPlugin};
+use bevy_app::{App, FixedPostUpdate, FixedUpdate, Plugin, PostUpdate, PreUpdate, TaskPoolPlugin};
 use bevy_ecs::prelude::*;
 use bevy_state::app::StatesPlugin;
 use bevy_time::{Fixed, Time, TimePlugin, TimeUpdateStrategy, Virtual};
@@ -37,6 +38,7 @@ use lightyear_core::id::{LocalId, PeerId as LightyearPeerId, RemoteId};
 use lightyear_core::plugin::CorePlugins;
 use lightyear_core::prelude::{LocalTimeline, Tick};
 use lightyear_core::time::Instant;
+use lightyear_core::timeline::{Rollback, is_in_rollback};
 use lightyear_deterministic_replication::prelude::DeterministicReplicationPlugin;
 use lightyear_link::LinkReceiveSystems;
 use lightyear_link::prelude::{Link, LinkSystems, Linked, UnlinkReason, Unlinked};
@@ -44,9 +46,9 @@ use lightyear_messages::plugin::{MessagePlugin, MessageSystems};
 use lightyear_messages::prelude::{AppMessageExt, MessageReceiver, MessageSender};
 use lightyear_p2p::P2PProtocolPlugin;
 use lightyear_p2p::prelude::{P2PSession, P2PSessionPlugin, P2PStart, P2PStarted};
-use lightyear_prediction::manager::{LastConfirmedInput, PredictionManager, RollbackMode};
-use lightyear_prediction::plugin::{PredictionMarkerPlugin, PredictionPlugin};
-use lightyear_prediction::prelude::PredictionBuilderExt;
+use lightyear_prediction::manager::{PredictionManager, RollbackMode};
+use lightyear_prediction::plugin::{PredictionMarkerPlugin, PredictionPlugin, PredictionSystems};
+use lightyear_prediction::prelude::{PredictionBuilderExt, RollbackSystems};
 use lightyear_prediction::rollback::DeterministicPredicted;
 use lightyear_replication::prelude::{AppComponentExt, PreSpawned};
 use lightyear_replication::{LightyearRepliconBackend, LightyearRepliconClientBackend};
@@ -58,10 +60,11 @@ use lightyear_transport::plugin::TransportPlugin;
 use lightyear_transport::prelude::{AppChannelExt, ChannelMode, ChannelSettings};
 use sr2_arena_avian::{
     ARENA_HALF_EXTENT, AngularVelocity, AppliedOrderLog, ArenaAvianConfig, ArenaAvianPlugin,
-    ArenaCollisionStats, ArenaSimStepCounters, ArenaStepTick, ArenaUnitInput, LinearVelocity,
-    LockstepTickGate, PlayerUnit, Position, RigidBody, Rotation, SpawnPose, UnitControlState,
-    canonical_snapshot_hash_hex, compute_spawn_poses, physics_substep_count, player_unit_bundle,
-    project_arena_snapshot, set_physics_paused, spawn_arena_static_geometry,
+    ArenaAvianSystems, ArenaCollisionStats, ArenaSimStepCounters, ArenaStepTick, ArenaUnitInput,
+    LinearVelocity, LockstepTickGate, PlayerUnit, Position, RigidBody, Rotation, SpawnPose,
+    UnitControlState, canonical_extended_snapshot_hash_hex, canonical_snapshot_hash_hex,
+    compute_spawn_poses, physics_substep_count, player_unit_bundle, project_arena_snapshot,
+    project_extended_arena_snapshot, set_physics_paused, spawn_arena_static_geometry,
 };
 use sr2_protocol::session::{
     Capabilities, Command, GameEvent, GameSession, Progress, SessionError, SessionState, SyncMode,
@@ -86,9 +89,11 @@ pub use input::{
     Sr2InputSequence, Sr2TickInput,
 };
 pub use ledger::{
-    AppliedOrderSummary, ContiguousInputLedger, DEFAULT_LEDGER_HISTORY_WINDOW,
-    DEFAULT_PAUSE_RECORD_CAP, DEFAULT_TICK_RECORD_RING_CAP, LOCKSTEP_INPUT_REDUNDANCY, LedgerStats,
-    LockstepPauseRecord, LockstepTickRecord, RepairResponse, Sr2LockstepWireMsg,
+    AppliedOrderSummary, ContiguousInputLedger, DEFAULT_CONFIRMED_EFFECT_CAP,
+    DEFAULT_LEDGER_HISTORY_WINDOW, DEFAULT_PAUSE_RECORD_CAP, DEFAULT_ROLLBACK_CORRECTION_CAP,
+    DEFAULT_TICK_RECORD_RING_CAP, GameEffectKind, GameEffectRecord, LOCKSTEP_INPUT_REDUNDANCY,
+    LedgerStats, LockstepPauseRecord, LockstepTickRecord, RepairResponse,
+    RollbackCorrectionRecord, Sr2LockstepWireMsg,
 };
 pub use matchbox_bridge::{
     CHANNEL_CONTROL, CHANNEL_LIGHTYEAR_LINK, DualChannelTraffic, MatchboxP2PTransport,
@@ -116,10 +121,6 @@ struct PublishedOrderWindow {
 }
 
 impl PublishedOrderWindow {
-    fn contains(&self, key: &(PlayerId, u64)) -> bool {
-        self.set.contains(key)
-    }
-
     fn insert(&mut self, key: (PlayerId, u64)) -> bool {
         if !self.set.insert(key) {
             return false;
@@ -167,11 +168,406 @@ struct MatchboxBridgeQueues {
     outbound: Vec<(PlayerId, Bytes)>,
 }
 
-/// Decoded inbound Lockstep wire messages drained during `PreUpdate` (after `MessageSystems::Receive`,
-/// before Lightyear clears `MessageReceiver` in `Last`).
+/// Decoded inbound Lockstep/Rollback wire messages drained during `PreUpdate` (after
+/// `MessageSystems::Receive`, before Lightyear clears `MessageReceiver` in `Last`).
 #[derive(Resource, Default)]
 struct LockstepWireInbox {
     incoming: Vec<(PlayerId, Sr2LockstepWireMsg)>,
+}
+
+/// Captured post-physics observation produced inside `FixedPostUpdate` on both forward
+/// and stock Lightyear `run_rollback` replay ticks.
+struct CapturedStep {
+    gameplay_tick: u64,
+    network_tick: u32,
+    is_replay: bool,
+    is_provisional: bool,
+    substep_count: u32,
+    sim_unit_steps: u64,
+    sim_physics_steps: u64,
+    state_hash: String,
+    extended_state_hash: String,
+    unit_contact_ticks: u64,
+    applied_orders: Vec<AppliedOrderSummary>,
+    effects: Vec<GameEffectRecord>,
+    inputs_by_player: BTreeMap<PlayerId, TickInput>,
+    snapshot: ArenaSnapshot,
+}
+
+struct ActiveRollbackTrace {
+    restore_tick: u64,
+    replay_from_tick: u64,
+    replay_to_tick: u64,
+    started_at: Instant,
+}
+
+struct CompletedRollbackTrace {
+    restore_tick: u64,
+    replay_from_tick: u64,
+    replay_to_tick: u64,
+    duration_us: u64,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+#[derive(Clone, Copy, Debug)]
+struct CorruptVelocityHook {
+    target_player: PlayerId,
+    at_restore_tick: u64,
+    delta_vx: f32,
+    fired: bool,
+}
+
+/// Single-world ECS input journal & rollback observation bridge driven by stock Lightyear
+/// `RollbackPlugin` (`Prepare` -> `Rollback` -> `EndRollback`) and `LightyearAvianPlugin`.
+#[derive(Resource, Default)]
+struct SessionInputJournal {
+    enabled: bool,
+    epoch: u64,
+    origin_tick: Option<Tick>,
+    roster: Vec<PlayerId>,
+    /// Actual recorded/received inputs per player (synced from `ContiguousInputLedger`).
+    actual_inputs: BTreeMap<PlayerId, BTreeMap<u64, TickInput>>,
+    /// Exact inputs applied to `ArenaUnitInput` during `FixedUpdate` (for mismatch detection).
+    applied_inputs: BTreeMap<PlayerId, BTreeMap<u64, TickInput>>,
+    /// Whether the most recent execution of `gameplay_tick` used >= 1 predicted remote input.
+    provisional_ticks: BTreeMap<u64, bool>,
+    /// Post-step observations drained by `LightyearAvianSession` after `app.update()`.
+    captured_steps: Vec<CapturedStep>,
+    active_rollback: Option<ActiveRollbackTrace>,
+    completed_rollbacks: Vec<CompletedRollbackTrace>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    corrupt_velocity_hook: Option<CorruptVelocityHook>,
+}
+
+impl SessionInputJournal {
+    fn reset_for_session(&mut self, epoch: u64, origin_tick: Tick, roster: Vec<PlayerId>) {
+        self.enabled = true;
+        self.epoch = epoch;
+        self.origin_tick = Some(origin_tick);
+        self.roster = roster.clone();
+        self.actual_inputs.clear();
+        self.applied_inputs.clear();
+        for id in roster {
+            self.actual_inputs.insert(id, BTreeMap::new());
+            self.applied_inputs.insert(id, BTreeMap::new());
+        }
+        self.provisional_ticks.clear();
+        self.captured_steps.clear();
+        self.active_rollback = None;
+        self.completed_rollbacks.clear();
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            self.corrupt_velocity_hook = None;
+        }
+    }
+
+    fn resolve_input_for_tick(&self, player: PlayerId, gameplay_tick: u64) -> (TickInput, bool) {
+        if let Some(actual) = self
+            .actual_inputs
+            .get(&player)
+            .and_then(|m| m.get(&gameplay_tick))
+        {
+            return (actual.clone(), false);
+        }
+        // Prediction policy (manifest §1.6.4):
+        // Held movement continues from the most recent known actual tick < gameplay_tick;
+        // one-shot orders (Move, Cancel) are NEVER repeated by prediction.
+        let held = self
+            .actual_inputs
+            .get(&player)
+            .and_then(|m| m.range(..gameplay_tick).next_back())
+            .map(|(_, prev)| prev.held)
+            .unwrap_or_default();
+        (
+            TickInput {
+                held,
+                orders: Vec::new(),
+            },
+            true,
+        )
+    }
+
+    fn prune_before(&mut self, keep_from_tick: u64) {
+        for map in self.actual_inputs.values_mut() {
+            // Retain 1 tick before keep_from_tick if needed for held-input prediction continuity.
+            let split_at = keep_from_tick.saturating_sub(1);
+            if split_at > 1 {
+                let retained = map.split_off(&split_at);
+                *map = retained;
+            }
+        }
+        for map in self.applied_inputs.values_mut() {
+            let retained = map.split_off(&keep_from_tick);
+            *map = retained;
+        }
+        let retained_prov = self.provisional_ticks.split_off(&keep_from_tick);
+        self.provisional_ticks = retained_prov;
+    }
+}
+
+/// Plugin connecting [`SessionInputJournal`] to `ArenaAvianSystems` and stock Lightyear
+/// `RollbackSystems` / `PredictionSystems` on the single Bevy ECS world.
+struct Sr2RollbackBridgePlugin;
+
+impl Plugin for Sr2RollbackBridgePlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<SessionInputJournal>();
+        app.configure_sets(
+            FixedPostUpdate,
+            ArenaAvianSystems::RecordCollisions.before(PredictionSystems::UpdateHistory),
+        );
+        app.add_systems(
+            FixedUpdate,
+            apply_journal_inputs
+                .in_set(ArenaAvianSystems::ApplyInputs)
+                .before(ArenaAvianSystems::StepUnits),
+        );
+        app.add_systems(
+            FixedPostUpdate,
+            capture_post_step_observation
+                .after(ArenaAvianSystems::RecordCollisions)
+                .before(PredictionSystems::UpdateHistory),
+        );
+        app.add_systems(
+            PreUpdate,
+            before_rollback_open_gate
+                .after(RollbackSystems::Prepare)
+                .before(RollbackSystems::Rollback)
+                .run_if(is_in_rollback),
+        );
+        app.add_systems(
+            PreUpdate,
+            after_rollback_close_gate
+                .after(RollbackSystems::Rollback)
+                .before(RollbackSystems::EndRollback)
+                .run_if(is_in_rollback),
+        );
+    }
+}
+
+fn apply_journal_inputs(
+    gate: Res<LockstepTickGate>,
+    local_timeline: Res<LocalTimeline>,
+    mut step_tick: ResMut<ArenaStepTick>,
+    mut journal: ResMut<SessionInputJournal>,
+    mut units: Query<(&PlayerUnit, &mut ArenaUnitInput, &mut Sr2ActionState)>,
+) {
+    if !journal.enabled || !gate.should_step() {
+        return;
+    }
+    let Some(origin) = journal.origin_tick else {
+        return;
+    };
+    let raw_tick = local_timeline.tick();
+    let gameplay_tick = u64::from(raw_tick.0.wrapping_sub(origin.0));
+    step_tick.0 = gameplay_tick;
+
+    let mut any_predicted = false;
+    let mut resolved_by_player: BTreeMap<PlayerId, TickInput> = BTreeMap::new();
+    let roster = journal.roster.clone();
+    for player_id in roster {
+        let (resolved, predicted) = journal.resolve_input_for_tick(player_id, gameplay_tick);
+        if predicted {
+            any_predicted = true;
+        }
+        resolved_by_player.insert(player_id, resolved);
+    }
+
+    for (unit, mut arena_input, mut action_state) in &mut units {
+        if let Some(inp) = resolved_by_player.get(&unit.id) {
+            arena_input.tick_input = inp.clone();
+            action_state.0 = Sr2TickInput(inp.clone());
+        }
+    }
+
+    for (player_id, inp) in resolved_by_player {
+        journal
+            .applied_inputs
+            .entry(player_id)
+            .or_default()
+            .insert(gameplay_tick, inp);
+    }
+    journal
+        .provisional_ticks
+        .insert(gameplay_tick, any_predicted);
+}
+
+fn capture_post_step_observation(world: &mut World) {
+    let should_capture = world
+        .get_resource::<SessionInputJournal>()
+        .is_some_and(|j| j.enabled)
+        && world
+            .get_resource::<LockstepTickGate>()
+            .is_some_and(|g| g.should_step());
+    if !should_capture {
+        return;
+    }
+
+    let gameplay_tick = world.resource::<ArenaStepTick>().0;
+    if gameplay_tick == 0 {
+        return;
+    }
+    let network_tick = world.resource::<LocalTimeline>().tick().0;
+    let is_replay = world.get_resource::<Rollback>().is_some();
+    let substep_count = physics_substep_count(world);
+    let sim_counters = *world.resource::<ArenaSimStepCounters>();
+    let applied_records = world.resource_mut::<AppliedOrderLog>().drain_all();
+    let stats = world.resource::<ArenaCollisionStats>().clone();
+    let tick_contacts: Vec<(PlayerId, PlayerId)> = stats
+        .recent_contacts
+        .iter()
+        .filter_map(|&(t, a, b)| (t == gameplay_tick).then_some((a, b)))
+        .collect();
+    let snapshot = project_arena_snapshot(world, gameplay_tick);
+    let extended_snapshot = project_extended_arena_snapshot(world, gameplay_tick);
+    let state_hash = canonical_snapshot_hash_hex(&snapshot);
+    let extended_state_hash = canonical_extended_snapshot_hash_hex(&extended_snapshot);
+
+    let (epoch, is_provisional, inputs_by_player) = {
+        let journal = world.resource::<SessionInputJournal>();
+        let is_prov = journal
+            .provisional_ticks
+            .get(&gameplay_tick)
+            .copied()
+            .unwrap_or(false);
+        let mut inputs = BTreeMap::new();
+        for &player_id in &journal.roster {
+            if let Some(inp) = journal
+                .applied_inputs
+                .get(&player_id)
+                .and_then(|m| m.get(&gameplay_tick))
+            {
+                inputs.insert(player_id, inp.clone());
+            }
+        }
+        (journal.epoch, is_prov, inputs)
+    };
+
+    let mut applied_summaries = Vec::with_capacity(applied_records.len());
+    let mut effects = Vec::with_capacity(applied_records.len() + tick_contacts.len());
+    let mut effect_seq = 0u32;
+    for rec in applied_records {
+        applied_summaries.push(AppliedOrderSummary {
+            tick: rec.tick,
+            player: rec.player,
+            order_id: rec.order_id,
+            kind: rec.kind.clone(),
+        });
+        effects.push(GameEffectRecord {
+            epoch,
+            tick: rec.tick,
+            source: rec.player,
+            seq: effect_seq,
+            effect: GameEffectKind::OrderApplied {
+                order_id: rec.order_id,
+                order_kind: rec.kind,
+            },
+        });
+        effect_seq = effect_seq.saturating_add(1);
+    }
+    for (peer_a, peer_b) in tick_contacts {
+        effects.push(GameEffectRecord {
+            epoch,
+            tick: gameplay_tick,
+            source: peer_a.min(peer_b),
+            seq: effect_seq,
+            effect: GameEffectKind::UnitContact { peer_a, peer_b },
+        });
+        effect_seq = effect_seq.saturating_add(1);
+    }
+
+    let mut journal = world.resource_mut::<SessionInputJournal>();
+    journal.captured_steps.push(CapturedStep {
+        gameplay_tick,
+        network_tick,
+        is_replay,
+        is_provisional,
+        substep_count,
+        sim_unit_steps: sim_counters.unit_steps,
+        sim_physics_steps: sim_counters.physics_steps,
+        state_hash,
+        extended_state_hash,
+        unit_contact_ticks: stats.unit_contact_ticks,
+        applied_orders: applied_summaries,
+        effects,
+        inputs_by_player,
+        snapshot,
+    });
+}
+
+fn before_rollback_open_gate(world: &mut World) {
+    let origin = world
+        .get_resource::<SessionInputJournal>()
+        .and_then(|j| j.origin_tick);
+    let Some(origin) = origin else {
+        return;
+    };
+    let current_raw = world.resource::<LocalTimeline>().tick();
+    let rollback_start_raw = world
+        .resource::<PredictionManager>()
+        .get_rollback_start_tick()
+        .unwrap_or(origin);
+    let restore_tick = u64::from(rollback_start_raw.0.wrapping_sub(origin.0));
+    let replay_to_tick = u64::from(current_raw.0.wrapping_sub(origin.0));
+
+    world.resource_mut::<LockstepTickGate>().allow_sim_step = true;
+    set_physics_paused(world, false);
+    if let Some(mut vtime) = world.get_resource_mut::<Time<Virtual>>() {
+        vtime.set_relative_speed(1.0);
+        vtime.unpause();
+    }
+    world.resource_mut::<AppliedOrderLog>().records.clear();
+
+    // Test-only negative-control hook: corrupt a known body's LinearVelocity.x right after
+    // stock Lightyear's `RollbackSystems::Prepare` restored state at `at_restore_tick`.
+    #[cfg(any(test, feature = "test-hooks"))]
+    let maybe_corrupt = {
+        let mut journal = world.resource_mut::<SessionInputJournal>();
+        journal.corrupt_velocity_hook.as_mut().and_then(|hook| {
+            if !hook.fired && hook.at_restore_tick == restore_tick {
+                hook.fired = true;
+                Some((hook.target_player, hook.delta_vx))
+            } else {
+                None
+            }
+        })
+    };
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some((target_player, delta_vx)) = maybe_corrupt {
+        let mut q = world.query::<(&PlayerUnit, &mut LinearVelocity)>();
+        for (unit, mut vel) in q.iter_mut(world) {
+            if unit.id == target_player {
+                vel.0.x += delta_vx;
+                break;
+            }
+        }
+    }
+
+    let mut journal = world.resource_mut::<SessionInputJournal>();
+    journal.active_rollback = Some(ActiveRollbackTrace {
+        restore_tick,
+        replay_from_tick: restore_tick.saturating_add(1),
+        replay_to_tick,
+        started_at: Instant::now(),
+    });
+}
+
+fn after_rollback_close_gate(world: &mut World) {
+    world.resource_mut::<LockstepTickGate>().allow_sim_step = false;
+    set_physics_paused(world, true);
+
+    let mut journal = world.resource_mut::<SessionInputJournal>();
+    if let Some(active) = journal.active_rollback.take() {
+        let duration_us = Instant::now()
+            .saturating_duration_since(active.started_at)
+            .as_micros() as u64;
+        journal.completed_rollbacks.push(CompletedRollbackTrace {
+            restore_tick: active.restore_tick,
+            replay_from_tick: active.replay_from_tick,
+            replay_to_tick: active.replay_to_tick,
+            duration_us,
+        });
+    }
 }
 
 /// Lightyear IO plugin bridging `MatchboxBridgeQueues` (`ch0`) into `Link::recv` and `Link::send`.
@@ -323,6 +719,7 @@ pub struct LightyearSessionDiagnostics {
     pub traffic: DualChannelTraffic,
     pub collision_stats: ArenaCollisionStats,
     pub state_hash: Option<String>,
+    pub extended_state_hash: Option<String>,
     pub lockstep_paused: bool,
     pub lockstep_waiting_for_tick: Option<u64>,
     pub lockstep_pause_count: u64,
@@ -330,6 +727,20 @@ pub struct LightyearSessionDiagnostics {
     pub lockstep_polls_while_paused: u64,
     pub lockstep_tick_records_dropped: u64,
     pub lockstep_pauses_dropped: u64,
+    pub rollback_count: u64,
+    pub total_replayed_ticks: u64,
+    pub max_rollback_depth: u64,
+    pub total_rollback_duration_us: u64,
+    pub max_rollback_duration_us: u64,
+    pub confirm_latency_samples: u64,
+    pub max_confirm_latency_ms: u64,
+    pub sum_confirm_latency_ms: u64,
+    pub cancelled_speculative_event_count: u64,
+    pub confirmed_effect_count: u64,
+    pub rollback_corrections_dropped: u64,
+    pub confirmed_effects_dropped: u64,
+    pub prediction_window_pause_count: u64,
+    pub history_overflow_count: u64,
     pub ledger_stats: LedgerStats,
 }
 
@@ -392,13 +803,32 @@ pub struct LightyearAvianSession {
     lockstep_polls_while_paused: u64,
     lockstep_tick_records: VecDeque<LockstepTickRecord>,
     lockstep_tick_records_dropped: u64,
+    rollback_corrections: VecDeque<RollbackCorrectionRecord>,
+    rollback_corrections_dropped: u64,
+    rollback_count: u64,
+    total_replayed_ticks: u64,
+    max_rollback_depth: u64,
+    total_rollback_duration_us: u64,
+    max_rollback_duration_us: u64,
+    confirm_latency_samples: u64,
+    max_confirm_latency_ms: u64,
+    sum_confirm_latency_ms: u64,
+    cancelled_speculative_event_count: u64,
+    confirmed_effects: VecDeque<GameEffectRecord>,
+    confirmed_effects_dropped: u64,
+    confirmed_effect_count: u64,
+    prediction_window_pause_count: u64,
+    history_overflow_count: u64,
 
     // Ready-state projections and confirmation-gated event queue
     cached_snapshot: Option<ArenaSnapshot>,
     cached_progress: Option<Progress>,
     cached_state_hash: Option<String>,
-    /// Orders executed during simulation, keyed by `(player, order_id) -> applied_tick`.
-    staged_orders: BTreeMap<(PlayerId, u64), u64>,
+    cached_extended_state_hash: Option<String>,
+    /// Speculative Task 1.6.5 effects staged per tick until `tick <= confirmed` (replaced on replay).
+    staged_effects_by_tick: BTreeMap<u64, Vec<GameEffectRecord>>,
+    /// Timestamp when each gameplay tick was first calculated (for confirmation latency telemetry).
+    tick_first_calculated_at: BTreeMap<u64, Instant>,
     /// Bounded FIFO window of orders already promoted to `ready_events` (prevents duplicate publication).
     published_orders: PublishedOrderWindow,
     ready_events: Vec<GameEvent>,
@@ -449,10 +879,28 @@ impl LightyearAvianSession {
             lockstep_polls_while_paused: 0,
             lockstep_tick_records: VecDeque::new(),
             lockstep_tick_records_dropped: 0,
+            rollback_corrections: VecDeque::new(),
+            rollback_corrections_dropped: 0,
+            rollback_count: 0,
+            total_replayed_ticks: 0,
+            max_rollback_depth: 0,
+            total_rollback_duration_us: 0,
+            max_rollback_duration_us: 0,
+            confirm_latency_samples: 0,
+            max_confirm_latency_ms: 0,
+            sum_confirm_latency_ms: 0,
+            cancelled_speculative_event_count: 0,
+            confirmed_effects: VecDeque::new(),
+            confirmed_effects_dropped: 0,
+            confirmed_effect_count: 0,
+            prediction_window_pause_count: 0,
+            history_overflow_count: 0,
             cached_snapshot: None,
             cached_progress: None,
             cached_state_hash: None,
-            staged_orders: BTreeMap::new(),
+            cached_extended_state_hash: None,
+            staged_effects_by_tick: BTreeMap::new(),
+            tick_first_calculated_at: BTreeMap::new(),
             published_orders: PublishedOrderWindow::default(),
             ready_events: Vec::new(),
         }
@@ -548,6 +996,35 @@ impl LightyearAvianSession {
     /// `config.lockstep_tick_record_cap` before a consumer drained it.
     pub fn lockstep_tick_records_dropped(&self) -> u64 {
         self.lockstep_tick_records_dropped
+    }
+
+    /// Bounded live ring of recent stock Lightyear rollback correction records.
+    pub fn rollback_corrections(&self) -> &VecDeque<RollbackCorrectionRecord> {
+        &self.rollback_corrections
+    }
+
+    /// Drains all buffered [`RollbackCorrectionRecord`] entries.
+    pub fn drain_rollback_corrections(&mut self) -> Vec<RollbackCorrectionRecord> {
+        self.rollback_corrections.drain(..).collect()
+    }
+
+    /// Bounded live ring of confirmed Task 1.6.5 irreversible gameplay effects.
+    pub fn confirmed_effects(&self) -> &VecDeque<GameEffectRecord> {
+        &self.confirmed_effects
+    }
+
+    /// Drains all buffered confirmed Task 1.6.5 [`GameEffectRecord`] entries.
+    pub fn drain_confirmed_effects(&mut self) -> Vec<GameEffectRecord> {
+        self.confirmed_effects.drain(..).collect()
+    }
+
+    fn push_confirmed_effect(&mut self, record: GameEffectRecord) {
+        self.confirmed_effect_count += 1;
+        if self.confirmed_effects.len() >= DEFAULT_CONFIRMED_EFFECT_CAP {
+            self.confirmed_effects.pop_front();
+            self.confirmed_effects_dropped += 1;
+        }
+        self.confirmed_effects.push_back(record);
     }
 
     pub fn ledger_stats(&self) -> LedgerStats {
@@ -654,6 +1131,7 @@ impl LightyearAvianSession {
             traffic,
             collision_stats,
             state_hash: self.cached_state_hash.clone(),
+            extended_state_hash: self.cached_extended_state_hash.clone(),
             lockstep_paused: self.lockstep_active_pause.is_some(),
             lockstep_waiting_for_tick: self
                 .lockstep_active_pause
@@ -664,6 +1142,20 @@ impl LightyearAvianSession {
             lockstep_polls_while_paused: self.lockstep_polls_while_paused,
             lockstep_tick_records_dropped: self.lockstep_tick_records_dropped,
             lockstep_pauses_dropped: self.lockstep_pauses_dropped,
+            rollback_count: self.rollback_count,
+            total_replayed_ticks: self.total_replayed_ticks,
+            max_rollback_depth: self.max_rollback_depth,
+            total_rollback_duration_us: self.total_rollback_duration_us,
+            max_rollback_duration_us: self.max_rollback_duration_us,
+            confirm_latency_samples: self.confirm_latency_samples,
+            max_confirm_latency_ms: self.max_confirm_latency_ms,
+            sum_confirm_latency_ms: self.sum_confirm_latency_ms,
+            cancelled_speculative_event_count: self.cancelled_speculative_event_count,
+            confirmed_effect_count: self.confirmed_effect_count,
+            rollback_corrections_dropped: self.rollback_corrections_dropped,
+            confirmed_effects_dropped: self.confirmed_effects_dropped,
+            prediction_window_pause_count: self.prediction_window_pause_count,
+            history_overflow_count: self.history_overflow_count,
             ledger_stats: self.ledger_stats(),
         }
     }
@@ -672,10 +1164,17 @@ impl LightyearAvianSession {
         Duration::from_secs_f64(1.0 / f64::from(self.config.tick_rate_hz))
     }
 
+    /// Stock Lightyear `PredictionHistory` retention horizon (at least 32 ticks for rollback safety,
+    /// while strict forward prediction is bounded by `config.prediction_window_ticks`).
+    fn rollback_history_cap(&self) -> u16 {
+        self.config.prediction_window_ticks.max(32)
+    }
+
     fn build_headless_app(&self, room: &str) -> App {
         let tick_duration = self.fixed_tick_duration();
         let room_seed = self.config.effective_room_seed(room);
         let is_lockstep = self.is_lockstep();
+        let history_cap = self.rollback_history_cap();
 
         let mut app = App::new();
         app.add_plugins((
@@ -707,7 +1206,7 @@ impl LightyearAvianSession {
         ));
 
         // Register SR2's ch0 unordered-unreliable channel & wire message for contiguous
-        // per-tick Lockstep input exchange and NACK/repair gap recovery on the same Lightyear Link.
+        // per-tick Lockstep & Rollback input exchange and NACK/repair gap recovery on Lightyear Link.
         app.add_channel::<Sr2LockstepChannel>(ChannelSettings {
             mode: ChannelMode::UnorderedUnreliable,
             ..Default::default()
@@ -717,7 +1216,7 @@ impl LightyearAvianSession {
             .add_direction(NetworkDirection::Bidirectional);
 
         app.add_plugins(MatchboxLinkPlugin);
-        app.add_plugins(Sr2InputPlugin::default());
+        app.init_resource::<LocalCommandInbox>();
 
         // Avian 3D + Lightyear rollback integration (deterministic input-only P2P:
         // register only prediction histories, without delayed interpolation or visual correction).
@@ -731,18 +1230,18 @@ impl LightyearAvianSession {
         });
         app.insert_resource(ArenaAvianConfig::new(self.config.tick_rate_hz, room_seed));
         app.add_plugins(ArenaAvianPlugin::for_lightyear());
+        app.add_plugins(Sr2RollbackBridgePlugin);
 
-        // In strict Lockstep, gate ArenaAvianSystems and pause Avian Time<Physics> until
-        // every player's actual tick input has been admitted for the next tick.
-        if is_lockstep {
-            app.insert_resource(LockstepTickGate {
-                enabled: true,
-                allow_sim_step: false,
-            });
-            set_physics_paused(app.world_mut(), true);
-        }
+        // Gate ArenaAvianSystems and pause Avian Time<Physics> between explicit ticks for BOTH
+        // strict Lockstep and Rollback (re-opened during forward steps and stock Lightyear replay).
+        app.insert_resource(LockstepTickGate {
+            enabled: true,
+            allow_sim_step: false,
+        });
+        set_physics_paused(app.world_mut(), true);
 
-        // Register Avian canonical physics state and SR2 unit control state into prediction history.
+        // Register Avian canonical physics state, SR2 unit control state, and collision stats
+        // into Lightyear's built-in prediction/rollback histories.
         app.component::<Position>()
             .replicate_filtered::<With<RigidBody>>()
             .predict();
@@ -756,6 +1255,7 @@ impl LightyearAvianSession {
             .replicate_filtered::<With<RigidBody>>()
             .predict();
         app.component::<UnitControlState>().replicate().predict();
+        app.resource::<ArenaCollisionStats>().local_rollback();
 
         // Configure input-only prediction (state-sync pose corrections disabled).
         // In strict Lockstep, disable speculative rollback so only admitted verified ticks step.
@@ -766,13 +1266,12 @@ impl LightyearAvianSession {
         } else {
             RollbackMode::Check
         };
-        pred_manager.rollback_policy.max_rollback_ticks =
-            self.config.prediction_window_ticks.max(16);
+        pred_manager.rollback_policy.max_rollback_ticks = history_cap;
         app.insert_resource(pred_manager);
 
         let max_predicted = match self.config.sync_mode {
             SyncMode::Lockstep => 0,
-            SyncMode::Rollback | SyncMode::StateSync => self.config.prediction_window_ticks,
+            SyncMode::Rollback | SyncMode::StateSync => history_cap,
         };
         let input_delay = InputDelayConfig {
             minimum_input_delay_ticks: self.config.input_delay_ticks,
@@ -800,6 +1299,7 @@ impl LightyearAvianSession {
         self.cached_snapshot = None;
         self.cached_progress = None;
         self.cached_state_hash = None;
+        self.cached_extended_state_hash = None;
         err
     }
 
@@ -841,10 +1341,28 @@ impl LightyearAvianSession {
         self.lockstep_polls_while_paused = 0;
         self.lockstep_tick_records.clear();
         self.lockstep_tick_records_dropped = 0;
+        self.rollback_corrections.clear();
+        self.rollback_corrections_dropped = 0;
+        self.rollback_count = 0;
+        self.total_replayed_ticks = 0;
+        self.max_rollback_depth = 0;
+        self.total_rollback_duration_us = 0;
+        self.max_rollback_duration_us = 0;
+        self.confirm_latency_samples = 0;
+        self.max_confirm_latency_ms = 0;
+        self.sum_confirm_latency_ms = 0;
+        self.cancelled_speculative_event_count = 0;
+        self.confirmed_effects.clear();
+        self.confirmed_effects_dropped = 0;
+        self.confirmed_effect_count = 0;
+        self.prediction_window_pause_count = 0;
+        self.history_overflow_count = 0;
         self.cached_snapshot = None;
         self.cached_progress = None;
         self.cached_state_hash = None;
-        self.staged_orders.clear();
+        self.cached_extended_state_hash = None;
+        self.staged_effects_by_tick.clear();
+        self.tick_first_calculated_at.clear();
         self.published_orders.clear();
         self.ready_events.clear();
         self.last_error = None;
@@ -954,7 +1472,7 @@ impl LightyearAvianSession {
         // with zero fault injection code and zero per-packet diagnostic allocation.
         #[cfg(any(test, feature = "test-hooks"))]
         let deliverable = if let Some(injector) = self.lockstep_fault_injector.as_mut() {
-            injector.process(now, incoming)
+            injector.process(now, self.lockstep_executed_tick, incoming)
         } else {
             let wall_ms = now.saturating_duration_since(_now_origin).as_millis() as u64;
             for (from_player, msg) in &incoming {
@@ -979,14 +1497,19 @@ impl LightyearAvianSession {
         // Apply delivered batches/repairs, answer NACKs, and detect unrecoverable history gaps.
         let mut outbound_wire: Vec<(PlayerId, Sr2LockstepWireMsg)> = Vec::new();
         let mut unrecoverable_err: Option<String> = None;
+        let mut newly_accepted_remote: Vec<(PlayerId, u64, TickInput)> = Vec::new();
         if let Some(ledger) = self.lockstep_ledger.as_mut() {
             for (from_player, msg) in deliverable {
                 match msg {
                     Sr2LockstepWireMsg::InputBatch { entries, .. } => {
-                        ledger.ingest_remote_entries(from_player, false, entries);
+                        for (t, inp) in ledger.ingest_remote_entries(from_player, false, entries) {
+                            newly_accepted_remote.push((from_player, t, inp));
+                        }
                     }
                     Sr2LockstepWireMsg::InputRepair { entries, .. } => {
-                        ledger.ingest_remote_entries(from_player, true, entries);
+                        for (t, inp) in ledger.ingest_remote_entries(from_player, true, entries) {
+                            newly_accepted_remote.push((from_player, t, inp));
+                        }
                     }
                     Sr2LockstepWireMsg::InputNack { missing_ticks, .. } => {
                         let resp: RepairResponse = ledger.build_repair(&missing_ticks);
@@ -1006,7 +1529,7 @@ impl LightyearAvianSession {
                             ledger.record_unrecoverable_repair(from_player, &unavailable_ticks);
                         if !blocking.is_empty() && unrecoverable_err.is_none() {
                             unrecoverable_err = Some(format!(
-                                "unrecoverable lockstep input gap from peer {from_player}: missing tick(s) {blocking:?} were already compacted (earliest_available_tick={earliest_available_tick})"
+                                "unrecoverable input gap from peer {from_player}: missing tick(s) {blocking:?} were already compacted (earliest_available_tick={earliest_available_tick})"
                             ));
                         }
                     }
@@ -1033,11 +1556,53 @@ impl LightyearAvianSession {
             return Err(self.fail_with(SessionError::Connection(reason)));
         }
 
-        // Periodically issue targeted NACKs if we are paused or a hole was detected.
+        // In Rollback mode, sync newly accepted remote inputs into SessionInputJournal,
+        // detect any mismatch against applied predicted inputs, and trigger stock Lightyear
+        // `RollbackPlugin` before advancing contiguous confirmation.
+        if !self.is_lockstep() {
+            let mut earliest_mismatch: Option<u64> = None;
+            if !newly_accepted_remote.is_empty()
+                && let Some(app) = self.app.as_mut()
+            {
+                let mut journal = app.world_mut().resource_mut::<SessionInputJournal>();
+                for (from_player, t, inp) in newly_accepted_remote {
+                    journal
+                        .actual_inputs
+                        .entry(from_player)
+                        .or_default()
+                        .insert(t, inp.clone());
+                    if t <= self.lockstep_executed_tick {
+                        let applied = journal
+                            .applied_inputs
+                            .get(&from_player)
+                            .and_then(|m| m.get(&t));
+                        if applied != Some(&inp) {
+                            earliest_mismatch =
+                                earliest_mismatch.map_or(Some(t), |prev| Some(prev.min(t)));
+                        }
+                    }
+                }
+            }
+            if let Some(mismatch_tick) = earliest_mismatch {
+                self.trigger_stock_lightyear_rollback(mismatch_tick, now)?;
+            }
+            self.advance_rollback_confirmation_and_publish(now);
+        }
+
+        // Periodically issue targeted NACKs if we are paused, predicting ahead of confirmation,
+        // or a hole was detected.
+        let confirmed_now = self
+            .cached_progress
+            .and_then(|p| p.confirmed)
+            .unwrap_or(0);
         let waiting_tick = self
             .lockstep_active_pause
             .as_ref()
-            .map(|p| p.waiting_for_tick);
+            .map(|p| p.waiting_for_tick)
+            .or_else(|| {
+                (!self.is_lockstep() && self.lockstep_executed_tick > confirmed_now)
+                    .then_some(confirmed_now + 1)
+            });
         let should_nack = self
             .lockstep_last_nack_at
             .is_none_or(|prev| now.saturating_duration_since(prev) >= LOCKSTEP_NACK_INTERVAL);
@@ -1056,9 +1621,15 @@ impl LightyearAvianSession {
             }
         }
 
-        // Keep re-sending latest local InputBatch periodically while paused so a peer
-        // waiting on our ticks recovers cleanly even after unreliable ch0 loss.
-        let should_resend_batch = self.lockstep_active_pause.is_some()
+        // Keep re-sending latest local InputBatch periodically while paused or while unconfirmed
+        // ticks exist so a peer waiting on our ticks recovers cleanly after unreliable ch0 loss.
+        let latest_local = self
+            .lockstep_ledger
+            .as_ref()
+            .map_or(0, ContiguousInputLedger::latest_local_tick);
+        let need_keepalive_resend = self.lockstep_active_pause.is_some()
+            || (!self.is_lockstep() && latest_local > confirmed_now);
+        let should_resend_batch = need_keepalive_resend
             && self
                 .lockstep_last_batch_resend_at
                 .is_none_or(|prev| now.saturating_duration_since(prev) >= LOCKSTEP_NACK_INTERVAL);
@@ -1089,7 +1660,9 @@ impl LightyearAvianSession {
     /// Runs independently of Avian simulation stepping so waiting peers never deadlock.
     fn produce_local_lockstep_inputs_up_to(&mut self, target_tick: u64) {
         let lead_in = u64::from(self.config.input_delay_ticks);
+        let local_id = self.local_player_id;
         let mut produced_any = false;
+        let mut newly_recorded_local: Vec<(u64, TickInput)> = Vec::new();
 
         loop {
             let latest = self
@@ -1111,9 +1684,22 @@ impl LightyearAvianSession {
             };
 
             if let Some(ledger) = self.lockstep_ledger.as_mut()
-                && ledger.record_local_input(next_local_tick, tick_input)
+                && ledger.record_local_input(next_local_tick, tick_input.clone())
             {
+                let (canonical, _) = tick_input.into_bounded();
+                newly_recorded_local.push((next_local_tick, canonical));
                 produced_any = true;
+            }
+        }
+
+        if !newly_recorded_local.is_empty()
+            && !self.is_lockstep()
+            && let (Some(app), Some(my_id)) = (self.app.as_mut(), local_id)
+        {
+            let mut journal = app.world_mut().resource_mut::<SessionInputJournal>();
+            let map = journal.actual_inputs.entry(my_id).or_default();
+            for (t, inp) in newly_recorded_local {
+                map.insert(t, inp);
             }
         }
 
@@ -1135,14 +1721,22 @@ impl LightyearAvianSession {
         }
     }
 
-    fn open_or_update_lockstep_pause(&mut self, waiting_for_tick: u64, missing_peers: Vec<PlayerId>) {
+    fn open_or_update_lockstep_pause(
+        &mut self,
+        waiting_for_tick: u64,
+        missing_peers: Vec<PlayerId>,
+        reason: &str,
+    ) {
         let now = Instant::now();
         if let Some(active) = self.lockstep_active_pause.as_mut() {
-            if active.waiting_for_tick == waiting_for_tick {
+            if active.waiting_for_tick == waiting_for_tick && active.reason == reason {
                 active.missing_peers = missing_peers;
                 return;
             }
             self.close_lockstep_pause(now);
+        }
+        if reason == "prediction_window_exceeded" {
+            self.prediction_window_pause_count += 1;
         }
         let pause_index = self.lockstep_completed_pause_count + 1;
         self.lockstep_active_pause = Some(ActiveLockstepPause {
@@ -1150,7 +1744,7 @@ impl LightyearAvianSession {
             paused_at_tick: self.lockstep_executed_tick,
             waiting_for_tick,
             missing_peers,
-            reason: "waiting_for_remote_input".to_string(),
+            reason: reason.to_string(),
             started_at: now,
             polls_during_pause: 0,
             advance_calls_during_pause: 0,
@@ -1227,7 +1821,9 @@ impl LightyearAvianSession {
             sim_counters,
             applied_records,
             unit_contact_ticks,
+            tick_contacts,
             snapshot,
+            extended_snapshot,
         ) = {
             let world = app.world_mut();
             world.resource_mut::<LockstepTickGate>().allow_sim_step = false;
@@ -1237,9 +1833,24 @@ impl LightyearAvianSession {
             let substeps = physics_substep_count(world);
             let counters = *world.resource::<ArenaSimStepCounters>();
             let applied = world.resource_mut::<AppliedOrderLog>().drain_all();
-            let contacts = world.resource::<ArenaCollisionStats>().unit_contact_ticks;
+            let stats = world.resource::<ArenaCollisionStats>().clone();
+            let tick_contacts: Vec<(PlayerId, PlayerId)> = stats
+                .recent_contacts
+                .iter()
+                .filter_map(|&(t, a, b)| (t == tick).then_some((a, b)))
+                .collect();
             let snap = project_arena_snapshot(world, tick);
-            (net_tick, substeps, counters, applied, contacts, snap)
+            let ext_snap = project_extended_arena_snapshot(world, tick);
+            (
+                net_tick,
+                substeps,
+                counters,
+                applied,
+                stats.unit_contact_ticks,
+                tick_contacts,
+                snap,
+                ext_snap,
+            )
         };
 
         self.flush_outbound_link_packets();
@@ -1250,13 +1861,15 @@ impl LightyearAvianSession {
         }
 
         let state_hash = canonical_snapshot_hash_hex(&snapshot);
+        let extended_state_hash = canonical_extended_snapshot_hash_hex(&extended_snapshot);
         let mut applied_summaries = Vec::with_capacity(applied_records.len());
+        let mut effect_seq = 0u32;
         for rec in applied_records {
             applied_summaries.push(AppliedOrderSummary {
                 tick: rec.tick,
                 player: rec.player,
                 order_id: rec.order_id,
-                kind: rec.kind,
+                kind: rec.kind.clone(),
             });
             // In strict Lockstep, every executed tick has verified actual inputs from ALL peers
             // with zero holes, so its applied orders are final immediately upon tick completion.
@@ -1268,7 +1881,28 @@ impl LightyearAvianSession {
                     player: rec.player,
                     id: rec.order_id,
                 });
+                self.push_confirmed_effect(GameEffectRecord {
+                    epoch: self.epoch,
+                    tick: rec.tick,
+                    source: rec.player,
+                    seq: effect_seq,
+                    effect: GameEffectKind::OrderApplied {
+                        order_id: rec.order_id,
+                        order_kind: rec.kind,
+                    },
+                });
+                effect_seq = effect_seq.saturating_add(1);
             }
+        }
+        for (peer_a, peer_b) in tick_contacts {
+            self.push_confirmed_effect(GameEffectRecord {
+                epoch: self.epoch,
+                tick,
+                source: peer_a.min(peer_b),
+                seq: effect_seq,
+                effect: GameEffectKind::UnitContact { peer_a, peer_b },
+            });
+            effect_seq = effect_seq.saturating_add(1);
         }
 
         let confirmed = self
@@ -1297,6 +1931,9 @@ impl LightyearAvianSession {
             confirmed_tick: confirmed,
             wall_ms,
             state_hash: state_hash.clone(),
+            extended_state_hash: extended_state_hash.clone(),
+            is_replay: false,
+            is_provisional: false,
             unit_contact_ticks,
             applied_orders: applied_summaries,
             inputs_by_player,
@@ -1305,6 +1942,7 @@ impl LightyearAvianSession {
 
         self.cached_snapshot = Some(snapshot);
         self.cached_state_hash = Some(state_hash);
+        self.cached_extended_state_hash = Some(extended_state_hash);
         self.cached_progress = Some(Progress {
             epoch: self.epoch,
             calculated: self.lockstep_executed_tick,
@@ -1476,6 +2114,387 @@ impl LightyearAvianSession {
         }
     }
 
+    fn init_rollback_ready_state(&mut self) {
+        let now = Instant::now();
+        let fixed_dt = self.fixed_tick_duration();
+        self.ready_started_at = Some(now);
+        let local_id = self.local_player_id.expect("local_player_id set");
+        let roster = self.local_roster.clone().expect("local_roster set");
+        self.lockstep_ledger = Some(ContiguousInputLedger::with_history_window(
+            local_id,
+            roster.clone(),
+            LOCKSTEP_INPUT_REDUNDANCY,
+            self.config.lockstep_history_window,
+        ));
+        #[cfg(any(test, feature = "test-hooks"))]
+        let mut corrupt_hook: Option<CorruptVelocityHook> = None;
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(cfg) = self.config.test_fault_injector.clone()
+            && !cfg.is_empty()
+        {
+            for rule in &cfg.rules {
+                if let TransportFaultRule::CorruptVelocityAfterRestore {
+                    target_player,
+                    at_restore_tick,
+                    delta_vx_mm_per_sec,
+                } = rule
+                {
+                    corrupt_hook = Some(CorruptVelocityHook {
+                        target_player: *target_player,
+                        at_restore_tick: *at_restore_tick,
+                        delta_vx: (*delta_vx_mm_per_sec as f32) / 1000.0,
+                        fired: false,
+                    });
+                    break;
+                }
+            }
+            self.lockstep_fault_injector = Some(TransportFaultInjector::new(cfg, now));
+        }
+
+        // Run ONE gated FixedMain tick (zero unit steps, zero Avian physics steps) so stock
+        // Lightyear `PredictionSystems::UpdateHistory` snapshots the exact initial tick-0 world
+        // (`Position`, `Rotation`, `LinearVelocity`, `AngularVelocity`, `UnitControlState`,
+        // `ArenaCollisionStats`, `ContactGraph`, `ColliderTrees`) at `origin_tick`.
+        if let Some(app) = self.app.as_mut() {
+            {
+                let world = app.world_mut();
+                world.resource_mut::<LockstepTickGate>().allow_sim_step = false;
+                set_physics_paused(world, true);
+                if let Some(mut vtime) = world.get_resource_mut::<Time<Virtual>>() {
+                    vtime.set_relative_speed(1.0);
+                    vtime.unpause();
+                }
+                // Ensure ArenaCollisionStats is marked Changed so UpdateHistory records tick 0.
+                let _ = world.resource_mut::<ArenaCollisionStats>();
+            }
+            app.insert_resource(TimeUpdateStrategy::ManualDuration(fixed_dt));
+            app.update();
+
+            let origin_tick = app.world().resource::<LocalTimeline>().tick();
+            app.insert_resource(SessionOriginTick(origin_tick));
+            app.world_mut()
+                .resource_mut::<PredictionManager>()
+                .input_rollback_floor = Some(origin_tick);
+            {
+                let mut journal = app.world_mut().resource_mut::<SessionInputJournal>();
+                journal.reset_for_session(self.epoch, origin_tick, roster);
+                #[cfg(any(test, feature = "test-hooks"))]
+                {
+                    journal.corrupt_velocity_hook = corrupt_hook;
+                }
+            }
+
+            let snap = project_arena_snapshot(app.world_mut(), 0);
+            let ext_snap = project_extended_arena_snapshot(app.world_mut(), 0);
+            let hash = canonical_snapshot_hash_hex(&snap);
+            let ext_hash = canonical_extended_snapshot_hash_hex(&ext_snap);
+            self.cached_snapshot = Some(snap);
+            self.cached_state_hash = Some(hash);
+            self.cached_extended_state_hash = Some(ext_hash);
+        }
+        self.flush_outbound_link_packets();
+
+        self.cached_progress = Some(Progress {
+            epoch: self.epoch,
+            calculated: 0,
+            confirmed: None,
+        });
+
+        // Pre-produce explicit empty lead-in inputs for ticks 1..=input_delay_ticks.
+        if self.config.input_delay_ticks > 0 {
+            self.produce_local_lockstep_inputs_up_to(u64::from(self.config.input_delay_ticks));
+        }
+    }
+
+    fn push_tick_record(&mut self, record: LockstepTickRecord) {
+        let tick_cap = self.config.lockstep_tick_record_cap.max(1);
+        if self.lockstep_tick_records.len() >= tick_cap {
+            self.lockstep_tick_records.pop_front();
+            self.lockstep_tick_records_dropped += 1;
+        }
+        self.lockstep_tick_records.push_back(record);
+    }
+
+    fn push_rollback_correction(&mut self, record: RollbackCorrectionRecord) {
+        if self.rollback_corrections.len() >= DEFAULT_ROLLBACK_CORRECTION_CAP {
+            self.rollback_corrections.pop_front();
+            self.rollback_corrections_dropped += 1;
+        }
+        self.rollback_corrections.push_back(record);
+    }
+
+    fn execute_forward_rollback_tick(&mut self, tick: u64) {
+        let now = Instant::now();
+        let fixed_dt = self.fixed_tick_duration();
+        let app = self.app.as_mut().expect("headless app initialized");
+
+        {
+            let world = app.world_mut();
+            world.resource_mut::<LockstepTickGate>().allow_sim_step = true;
+            set_physics_paused(world, false);
+            if let Some(mut vtime) = world.get_resource_mut::<Time<Virtual>>() {
+                vtime.set_relative_speed(1.0);
+                vtime.unpause();
+            }
+        }
+
+        // Execute EXACTLY ONE FixedUpdate + Avian FixedPostUpdate + Lightyear UpdateHistory.
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(fixed_dt));
+        app.update();
+
+        let captured = {
+            let world = app.world_mut();
+            world.resource_mut::<LockstepTickGate>().allow_sim_step = false;
+            set_physics_paused(world, true);
+            std::mem::take(&mut world.resource_mut::<SessionInputJournal>().captured_steps)
+        };
+
+        self.flush_outbound_link_packets();
+        self.lockstep_executed_tick = tick;
+        self.tick_first_calculated_at.entry(tick).or_insert(now);
+
+        let wall_ms = self
+            .ready_started_at
+            .map(|o| now.saturating_duration_since(o).as_millis() as u64)
+            .unwrap_or(0);
+        let confirmed_now = self.cached_progress.and_then(|p| p.confirmed);
+
+        for step in captured {
+            self.staged_effects_by_tick
+                .insert(step.gameplay_tick, step.effects);
+            self.cached_snapshot = Some(step.snapshot.clone());
+            self.cached_state_hash = Some(step.state_hash.clone());
+            self.cached_extended_state_hash = Some(step.extended_state_hash.clone());
+            self.push_tick_record(LockstepTickRecord {
+                gameplay_tick: step.gameplay_tick,
+                network_tick: step.network_tick,
+                substep_count: step.substep_count,
+                sim_unit_steps: step.sim_unit_steps,
+                sim_physics_steps: step.sim_physics_steps,
+                confirmed_tick: confirmed_now,
+                wall_ms,
+                state_hash: step.state_hash,
+                extended_state_hash: step.extended_state_hash,
+                is_replay: step.is_replay,
+                is_provisional: step.is_provisional,
+                unit_contact_ticks: step.unit_contact_ticks,
+                applied_orders: step.applied_orders,
+                inputs_by_player: step.inputs_by_player,
+                snapshot: step.snapshot,
+            });
+        }
+
+        self.advance_rollback_confirmation_and_publish(now);
+    }
+
+    fn trigger_stock_lightyear_rollback(
+        &mut self,
+        mismatch_tick: u64,
+        now: Instant,
+    ) -> Result<(), SessionError> {
+        let executed = self.lockstep_executed_tick;
+        if mismatch_tick == 0 || mismatch_tick > executed {
+            return Ok(());
+        }
+        let max_rollback = u64::from(self.rollback_history_cap());
+        if executed.saturating_sub(mismatch_tick) >= max_rollback {
+            self.history_overflow_count += 1;
+            return Err(self.fail_with(SessionError::Connection(format!(
+                "rollback mismatch at tick {mismatch_tick} exceeds Lightyear history window {max_rollback} (calculated={executed})"
+            ))));
+        }
+
+        let pre_state_hash = self.cached_state_hash.clone().unwrap_or_default();
+        let pre_ext_hash = self.cached_extended_state_hash.clone().unwrap_or_default();
+        let pre_contact_ticks = self
+            .app
+            .as_ref()
+            .and_then(|app| app.world().get_resource::<ArenaCollisionStats>())
+            .map_or(0, |s| s.unit_contact_ticks);
+
+        // Drain all speculative effects staged at or after mismatch_tick so we can identify
+        // any false speculative events cancelled by the rollback replay (Task 1.6.5).
+        let prior_speculative: Vec<GameEffectRecord> = self
+            .staged_effects_by_tick
+            .split_off(&mismatch_tick)
+            .into_values()
+            .flatten()
+            .collect();
+
+        let (replayed_steps, completed_rollbacks, post_contact_ticks) = {
+            let app = self.app.as_mut().expect("headless app initialized");
+            let origin = app.world().resource::<SessionOriginTick>().0;
+            let mismatch_raw = Tick(origin.0.wrapping_add(mismatch_tick as u32));
+            {
+                let world = app.world_mut();
+                world.resource_mut::<LockstepTickGate>().allow_sim_step = false;
+                set_physics_paused(world, true);
+                let pm = world.resource::<PredictionManager>();
+                pm.earliest_mismatch_input.tick.set_if_lower(mismatch_raw);
+                pm.earliest_mismatch_input
+                    .has_mismatches
+                    .store(true, Ordering::Release);
+            }
+
+            // Trigger stock Lightyear `RollbackPlugin` in PreUpdate (`Check -> Prepare ->
+            // lightyear_avian3d::restore_* -> before_rollback_open_gate -> run_rollback ->
+            // after_rollback_close_gate -> EndRollback`) with ZERO forward ticks!
+            app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+            app.update();
+
+            let world = app.world_mut();
+            let contacts = world.resource::<ArenaCollisionStats>().unit_contact_ticks;
+            let mut journal = world.resource_mut::<SessionInputJournal>();
+            let steps = std::mem::take(&mut journal.captured_steps);
+            let traces = std::mem::take(&mut journal.completed_rollbacks);
+            (steps, traces, contacts)
+        };
+
+        self.flush_outbound_link_packets();
+
+        let wall_ms = self
+            .ready_started_at
+            .map(|o| now.saturating_duration_since(o).as_millis() as u64)
+            .unwrap_or(0);
+        let confirmed_now = self.cached_progress.and_then(|p| p.confirmed);
+
+        let mut new_effects_in_range: Vec<GameEffectRecord> = Vec::new();
+        for step in replayed_steps {
+            new_effects_in_range.extend(step.effects.iter().cloned());
+            self.staged_effects_by_tick
+                .insert(step.gameplay_tick, step.effects);
+            self.cached_snapshot = Some(step.snapshot.clone());
+            self.cached_state_hash = Some(step.state_hash.clone());
+            self.cached_extended_state_hash = Some(step.extended_state_hash.clone());
+            self.push_tick_record(LockstepTickRecord {
+                gameplay_tick: step.gameplay_tick,
+                network_tick: step.network_tick,
+                substep_count: step.substep_count,
+                sim_unit_steps: step.sim_unit_steps,
+                sim_physics_steps: step.sim_physics_steps,
+                confirmed_tick: confirmed_now,
+                wall_ms,
+                state_hash: step.state_hash,
+                extended_state_hash: step.extended_state_hash,
+                is_replay: true,
+                is_provisional: step.is_provisional,
+                unit_contact_ticks: step.unit_contact_ticks,
+                applied_orders: step.applied_orders,
+                inputs_by_player: step.inputs_by_player,
+                snapshot: step.snapshot,
+            });
+        }
+
+        // Identify speculative events that existed BEFORE rollback and were cancelled by replay.
+        let cancelled_speculative_events: Vec<GameEffectRecord> = prior_speculative
+            .into_iter()
+            .filter(|prev| {
+                !new_effects_in_range.iter().any(|next| {
+                    next.tick == prev.tick
+                        && next.source == prev.source
+                        && next.effect == prev.effect
+                })
+            })
+            .collect();
+        self.cancelled_speculative_event_count += cancelled_speculative_events.len() as u64;
+
+        let post_state_hash = self.cached_state_hash.clone().unwrap_or_default();
+        let post_ext_hash = self.cached_extended_state_hash.clone().unwrap_or_default();
+
+        for trace in completed_rollbacks {
+            let replayed_ticks = trace
+                .replay_to_tick
+                .saturating_sub(trace.replay_from_tick)
+                .saturating_add(1);
+            self.rollback_count += 1;
+            self.total_replayed_ticks += replayed_ticks;
+            self.max_rollback_depth = self.max_rollback_depth.max(replayed_ticks);
+            self.total_rollback_duration_us += trace.duration_us;
+            self.max_rollback_duration_us = self.max_rollback_duration_us.max(trace.duration_us);
+            self.push_rollback_correction(RollbackCorrectionRecord {
+                rollback_index: self.rollback_count,
+                wall_ms,
+                restore_tick: trace.restore_tick,
+                replay_from_tick: trace.replay_from_tick,
+                replay_to_tick: trace.replay_to_tick,
+                replayed_ticks,
+                duration_us: trace.duration_us,
+                pre_rollback_state_hash: pre_state_hash.clone(),
+                post_rollback_state_hash: post_state_hash.clone(),
+                pre_rollback_extended_hash: pre_ext_hash.clone(),
+                post_rollback_extended_hash: post_ext_hash.clone(),
+                pre_rollback_contact_ticks: pre_contact_ticks,
+                post_rollback_contact_ticks: post_contact_ticks,
+                cancelled_speculative_events: cancelled_speculative_events.clone(),
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Advances `Progress.confirmed` strictly along the contiguous hole-free frontier
+    /// (ONLY after any rollback replays have completed), measures confirmation latency,
+    /// publishes irreversible Task 1.6.5 effects & `GameEvent::OrderApplied` exact-once,
+    /// and compacts bounded sliding windows behind the confirmed horizon.
+    fn advance_rollback_confirmation_and_publish(&mut self, now: Instant) {
+        let prev_confirmed = self.cached_progress.and_then(|p| p.confirmed).unwrap_or(0);
+        let candidate = self
+            .lockstep_ledger
+            .as_ref()
+            .and_then(ContiguousInputLedger::global_contiguous_confirmed_tick)
+            .map(|c| c.min(self.lockstep_executed_tick))
+            .unwrap_or(0);
+        let next_confirmed_u64 = prev_confirmed.max(candidate).min(self.lockstep_executed_tick);
+        let confirmed = (next_confirmed_u64 > 0).then_some(next_confirmed_u64);
+
+        if next_confirmed_u64 > prev_confirmed {
+            for t in (prev_confirmed + 1)..=next_confirmed_u64 {
+                if let Some(calc_at) = self.tick_first_calculated_at.remove(&t) {
+                    let lat_ms = now.saturating_duration_since(calc_at).as_millis() as u64;
+                    self.confirm_latency_samples += 1;
+                    self.sum_confirm_latency_ms += lat_ms;
+                    self.max_confirm_latency_ms = self.max_confirm_latency_ms.max(lat_ms);
+                }
+                if let Some(effects) = self.staged_effects_by_tick.remove(&t) {
+                    for eff in effects {
+                        if let GameEffectKind::OrderApplied { order_id, .. } = &eff.effect {
+                            if !self.published_orders.insert((eff.source, *order_id)) {
+                                continue;
+                            }
+                            self.ready_events.push(GameEvent::OrderApplied {
+                                epoch: self.epoch,
+                                tick: eff.tick,
+                                player: eff.source,
+                                id: *order_id,
+                            });
+                        }
+                        self.push_confirmed_effect(eff);
+                    }
+                }
+            }
+
+            if let Some(ledger) = self.lockstep_ledger.as_mut() {
+                ledger.compact_through(next_confirmed_u64);
+            }
+            let keep_from = next_confirmed_u64
+                .saturating_sub(self.config.lockstep_history_window as u64)
+                .max(1);
+            if let Some(app) = self.app.as_mut() {
+                app.world_mut()
+                    .resource_mut::<SessionInputJournal>()
+                    .prune_before(keep_from);
+            }
+            let retained_ts = self.tick_first_calculated_at.split_off(&keep_from);
+            self.tick_first_calculated_at = retained_ts;
+        }
+
+        self.cached_progress = Some(Progress {
+            epoch: self.epoch,
+            calculated: self.lockstep_executed_tick,
+            confirmed,
+        });
+    }
+
     fn refresh_ready_state(&mut self) {
         if self.is_lockstep() {
             let confirmed = self
@@ -1492,89 +2511,7 @@ impl LightyearAvianSession {
             return;
         }
 
-        let Some(app) = self.app.as_mut() else {
-            return;
-        };
-        let Some(start_tick) = self.p2p_start_tick else {
-            return;
-        };
-
-        let origin_raw = start_tick.0.wrapping_sub(1);
-        let local_raw = app.world().resource::<LocalTimeline>().tick().0;
-        let calculated = if local_raw >= origin_raw {
-            u64::from(local_raw - origin_raw)
-        } else {
-            0
-        };
-
-        // Drain newly executed orders from ArenaAvian into our confirmation-gated staging table.
-        let newly_applied = app
-            .world_mut()
-            .resource_mut::<AppliedOrderLog>()
-            .drain_all();
-        for rec in newly_applied {
-            let key = (rec.player, rec.order_id);
-            if !self.published_orders.contains(&key) {
-                self.staged_orders.insert(key, rec.tick);
-            }
-        }
-
-        // Compute honest confirmed tick from Lightyear's LastConfirmedInput across all remote peers.
-        // Never invent or fake a confirmation tick before real remote inputs arrive for >= start_tick.
-        let prev_confirmed = self.cached_progress.and_then(|p| p.confirmed);
-        let candidate_confirmed = app
-            .world()
-            .get_resource::<LastConfirmedInput>()
-            .and_then(|lci| {
-                if !lci.received_for_all_clients {
-                    return None;
-                }
-                let raw = lci.get()?;
-                if raw < start_tick {
-                    return None;
-                }
-                let rel = u64::from(raw.0.wrapping_sub(origin_raw));
-                Some(rel.min(calculated))
-            });
-
-        let confirmed = match (prev_confirmed, candidate_confirmed) {
-            (Some(prev), Some(cand)) => Some(prev.max(cand).min(calculated)),
-            (Some(prev), None) => Some(prev.min(calculated)),
-            (None, Some(cand)) => Some(cand.min(calculated)),
-            (None, None) => None,
-        };
-
-        // Release final OrderApplied events ONLY once `applied_tick <= confirmed`.
-        if let Some(confirmed_tick) = confirmed {
-            let mut promoted = Vec::new();
-            for (&(player, order_id), &applied_tick) in &self.staged_orders {
-                if applied_tick <= confirmed_tick
-                    && self.published_orders.insert((player, order_id))
-                {
-                    promoted.push((applied_tick, player, order_id));
-                }
-            }
-            promoted.sort_unstable();
-            for (tick, player, id) in promoted {
-                self.staged_orders.remove(&(player, id));
-                self.ready_events.push(GameEvent::OrderApplied {
-                    epoch: self.epoch,
-                    tick,
-                    player,
-                    id,
-                });
-            }
-        }
-
-        let snapshot = project_arena_snapshot(app.world_mut(), calculated);
-        let state_hash = canonical_snapshot_hash_hex(&snapshot);
-        self.cached_snapshot = Some(snapshot);
-        self.cached_state_hash = Some(state_hash);
-        self.cached_progress = Some(Progress {
-            epoch: self.epoch,
-            calculated,
-            confirmed,
-        });
+        self.advance_rollback_confirmation_and_publish(Instant::now());
     }
 }
 
@@ -1687,14 +2624,13 @@ impl GameSession for LightyearAvianSession {
                 MatchboxTransportEvent::PeerDisconnected { player_id, .. } => {
                     if let (Some(app), Some(&link_entity)) =
                         (self.app.as_mut(), self.peer_links.get(&player_id))
+                        && let Ok(mut entity_mut) = app.world_mut().get_entity_mut(link_entity)
                     {
-                        if let Ok(mut entity_mut) = app.world_mut().get_entity_mut(link_entity) {
-                            entity_mut.insert(Unlinked {
-                                reason: UnlinkReason::ByPeer(format!(
-                                    "WebRTC peer {player_id} disconnected"
-                                )),
-                            });
-                        }
+                        entity_mut.insert(Unlinked {
+                            reason: UnlinkReason::ByPeer(format!(
+                                "WebRTC peer {player_id} disconnected"
+                            )),
+                        });
                     }
                     if self.state == SessionState::Connecting && self.ch1_handshake_complete {
                         return Err(self.fail_with(SessionError::Connection(format!(
@@ -1713,18 +2649,18 @@ impl GameSession for LightyearAvianSession {
                             t.bind_peer_player_id(from_peer, negotiated_remote_id);
                         }
                         self.send_pending_hellos();
-                        if let Some(local_hs) = &self.local_handshake {
-                            if let Err(reason) = local_hs.check_compatible(&remote_hs) {
-                                if let Some(t) = self.transport.as_mut() {
-                                    t.send_control_to_peer(
-                                        from_peer,
-                                        &ControlMessage::Reject {
-                                            reason: reason.clone(),
-                                        },
-                                    );
-                                }
-                                return Err(self.fail_with(SessionError::Rejected(reason)));
+                        if let Some(local_hs) = &self.local_handshake
+                            && let Err(reason) = local_hs.check_compatible(&remote_hs)
+                        {
+                            if let Some(t) = self.transport.as_mut() {
+                                t.send_control_to_peer(
+                                    from_peer,
+                                    &ControlMessage::Reject {
+                                        reason: reason.clone(),
+                                    },
+                                );
                             }
+                            return Err(self.fail_with(SessionError::Rejected(reason)));
                         }
                         self.remote_hellos.insert(negotiated_remote_id, remote_hs);
                     }
@@ -1828,7 +2764,7 @@ impl GameSession for LightyearAvianSession {
                     if self.is_lockstep() {
                         self.init_lockstep_ready_state();
                     } else {
-                        self.refresh_ready_state();
+                        self.init_rollback_ready_state();
                     }
                     return Ok(());
                 }
@@ -1849,18 +2785,10 @@ impl GameSession for LightyearAvianSession {
                 return Err(self.fail_with(SessionError::Connection(msg)));
             }
         } else if self.state == SessionState::Ready {
-            if self.is_lockstep() {
-                self.pump_lockstep_network()?;
-                self.refresh_ready_state();
-            } else {
-                // Pump network I/O and Lightyear PreUpdate/PostUpdate without advancing gameplay ticks.
-                if let Some(app) = self.app.as_mut() {
-                    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
-                    app.update();
-                }
-                self.flush_outbound_link_packets();
-                self.refresh_ready_state();
-            }
+            // Both strict Lockstep and Rollback pump network I/O, NACK/repairs, and (in Rollback)
+            // stock Lightyear rollbacks in PreUpdate without advancing forward gameplay ticks.
+            self.pump_lockstep_network()?;
+            self.refresh_ready_state();
         }
 
         Ok(())
@@ -1889,16 +2817,17 @@ impl GameSession for LightyearAvianSession {
         if self.state != SessionState::Ready {
             return Err(SessionError::NotReady);
         }
+        let fixed_dt = self.fixed_tick_duration();
+        self.lockstep_accumulator += elapsed;
+        if let Some(active) = self.lockstep_active_pause.as_mut() {
+            active.advance_calls_during_pause += 1;
+        }
+
+        // First drain any freshly delivered network inputs (and run any due rollback replays)
+        // without advancing forward simulation ticks.
+        self.pump_lockstep_network()?;
+
         if self.is_lockstep() {
-            let fixed_dt = self.fixed_tick_duration();
-            self.lockstep_accumulator += elapsed;
-            if let Some(active) = self.lockstep_active_pause.as_mut() {
-                active.advance_calls_during_pause += 1;
-            }
-
-            // First drain any freshly delivered network inputs without advancing simulation.
-            self.pump_lockstep_network()?;
-
             while self.lockstep_accumulator >= fixed_dt {
                 let next_tick = self.lockstep_executed_tick + 1;
                 let produce_up_to = next_tick + u64::from(self.config.input_delay_ticks);
@@ -1919,7 +2848,11 @@ impl GameSession for LightyearAvianSession {
                         .as_ref()
                         .map(|l| l.missing_peers_for(next_tick))
                         .unwrap_or_default();
-                    self.open_or_update_lockstep_pause(next_tick, missing);
+                    self.open_or_update_lockstep_pause(
+                        next_tick,
+                        missing,
+                        "waiting_for_remote_input",
+                    );
                     // Cap backlog while paused so resume steps cleanly without runaway catch-up.
                     let max_backlog = fixed_dt.saturating_mul(4);
                     if self.lockstep_accumulator > max_backlog {
@@ -1935,10 +2868,45 @@ impl GameSession for LightyearAvianSession {
             return Ok(());
         }
 
-        let app = self.app.as_mut().ok_or(SessionError::NotReady)?;
-        app.insert_resource(TimeUpdateStrategy::ManualDuration(elapsed));
-        app.update();
-        self.flush_outbound_link_packets();
+        // Rollback + Prediction mode: step up to `confirmed + prediction_window_ticks`,
+        // pausing simulation (with network/NACKs alive) if the prediction window is exceeded.
+        while self.lockstep_accumulator >= fixed_dt {
+            let next_tick = self.lockstep_executed_tick + 1;
+            let produce_up_to = next_tick + u64::from(self.config.input_delay_ticks);
+            self.produce_local_lockstep_inputs_up_to(produce_up_to);
+
+            let confirmed_now = self
+                .cached_progress
+                .and_then(|p| p.confirmed)
+                .unwrap_or(0);
+            let max_allowed_calc =
+                confirmed_now.saturating_add(u64::from(self.config.prediction_window_ticks));
+
+            if next_tick > max_allowed_calc {
+                let waiting_for = confirmed_now + 1;
+                let missing = self
+                    .lockstep_ledger
+                    .as_ref()
+                    .map(|l| l.missing_peers_for(waiting_for))
+                    .unwrap_or_default();
+                self.open_or_update_lockstep_pause(
+                    waiting_for,
+                    missing,
+                    "prediction_window_exceeded",
+                );
+                let max_backlog = fixed_dt.saturating_mul(4);
+                if self.lockstep_accumulator > max_backlog {
+                    self.lockstep_accumulator = max_backlog;
+                }
+                self.pump_lockstep_network()?;
+                break;
+            }
+
+            self.close_lockstep_pause(Instant::now());
+            self.lockstep_accumulator -= fixed_dt;
+            self.execute_forward_rollback_tick(next_tick);
+        }
+
         self.refresh_ready_state();
         Ok(())
     }
@@ -2908,9 +3876,435 @@ mod tests {
             .expect_err("unrecoverable gap must transition Lockstep session to Failed");
         assert_eq!(a.state(), SessionState::Failed);
         assert!(
-            format!("{err:?}").contains("unrecoverable lockstep input gap"),
+            format!("{err:?}").contains("unrecoverable input gap"),
             "unexpected error: {err:?}"
         );
         assert_eq!(a.ledger_stats().unrecoverable_repairs_reported, 1);
+    }
+
+    /// Proves that when `calculated >= confirmed + W` (`prediction_window_ticks = 4`),
+    /// Rollback pauses simulation cleanly (`reason == "prediction_window_exceeded"`),
+    /// keeps network polling/NACKs alive, preserves commands submitted during pause,
+    /// and recovers bit-for-bit once delayed inputs arrive.
+    #[test]
+    fn rollback_prediction_window_exceeded_pauses_and_recovers_without_losing_commands() {
+        let addr = spawn_signaling_server("127.0.0.1:0").expect("spawn signaling");
+        let sig_url = format!("ws://{addr}");
+
+        let base_cfg = LightyearSessionConfig {
+            signaling_url: sig_url,
+            sync_mode: SyncMode::Rollback,
+            tick_rate_hz: 30,
+            expected_peers: 2,
+            input_delay_ticks: 1,
+            prediction_window_ticks: 4,
+            room_seed_override: Some(77777),
+            p2p_start_delay_ticks: 10,
+            handshake_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+
+        let mut cfg_a = base_cfg.clone();
+        cfg_a.player_id_override = Some(1001);
+        // Hold B->A tick 10 for 450ms (> 4 ticks at 30 Hz = 133ms) so Peer A hits W=4 cap at tick 13!
+        cfg_a.test_fault_injector = Some(TransportFaultConfig {
+            rules: vec![TransportFaultRule::DelayTicks {
+                from_tick: 10,
+                to_tick: 10,
+                delay_ms: 450,
+            }],
+        });
+
+        let mut cfg_b = base_cfg;
+        cfg_b.player_id_override = Some(1002);
+
+        let mut a = LightyearAvianSession::new(cfg_a);
+        let mut b = LightyearAvianSession::new(cfg_b);
+
+        a.join("rollback-window-cap").expect("join a");
+        b.join("rollback-window-cap").expect("join b");
+        drive_pair_until_ready(&mut a, &mut b, Duration::from_secs(10));
+
+        let fixed_dt = Duration::from_secs_f64(1.0 / 30.0);
+        let end_tick = 32u64;
+        let mut b_submitted_order = false;
+        let mut a_submitted_during_pause = false;
+        let mut saw_window_pause = false;
+        let mut events_a = Vec::new();
+        let mut events_b = Vec::new();
+        let mut ticks_a = BTreeMap::<u64, LockstepTickRecord>::new();
+        let mut ticks_b = BTreeMap::<u64, LockstepTickRecord>::new();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
+        while std::time::Instant::now() < deadline
+            && (a.progress().unwrap().confirmed != Some(end_tick)
+                || b.progress().unwrap().confirmed != Some(end_tick))
+        {
+            a.poll().expect("poll a");
+            b.poll().expect("poll b");
+
+            if b.progress().unwrap().calculated >= 8 && !b_submitted_order {
+                b_submitted_order = true;
+                b.submit(Command::MoveOrder {
+                    id: 601,
+                    target: [5.0, -3.0],
+                })
+                .expect("submit 601 on b");
+            }
+
+            if a.progress().unwrap().calculated < end_tick {
+                a.advance(fixed_dt).expect("advance a");
+            }
+            if b.progress().unwrap().calculated < end_tick {
+                b.advance(fixed_dt).expect("advance b");
+            }
+
+            let diag_a = a.diagnostics();
+            if diag_a.lockstep_paused && diag_a.prediction_window_pause_count > 0 {
+                saw_window_pause = true;
+                // Verify calculated NEVER exceeded confirmed + W (4)!
+                let prog_a = a.progress().unwrap();
+                let conf_a = prog_a.confirmed.unwrap_or(0);
+                assert!(
+                    prog_a.calculated <= conf_a + 4,
+                    "calculated {} exceeded confirmed {} + W(4)",
+                    prog_a.calculated,
+                    conf_a
+                );
+                if !a_submitted_during_pause {
+                    a_submitted_during_pause = true;
+                    a.submit(Command::MoveOrder {
+                        id: 501,
+                        target: [-6.0, 2.0],
+                    })
+                    .expect("submit 501 during window pause");
+                }
+            }
+
+            events_a.extend(a.drain_events());
+            events_b.extend(b.drain_events());
+            for rec in a.drain_lockstep_tick_records() {
+                ticks_a.insert(rec.gameplay_tick, rec);
+            }
+            for rec in b.drain_lockstep_tick_records() {
+                ticks_b.insert(rec.gameplay_tick, rec);
+            }
+            std::thread::sleep(Duration::from_millis(12));
+        }
+
+        assert!(saw_window_pause, "expected Peer A to pause on prediction_window_exceeded");
+        assert!(a_submitted_during_pause, "expected command submission during pause");
+        let diag_a = a.diagnostics();
+        assert!(diag_a.prediction_window_pause_count >= 1);
+        assert!(diag_a.rollback_count >= 1, "expected rollback after delayed order 601 arrived");
+        assert!(
+            a.lockstep_pauses()
+                .iter()
+                .any(|p| p.reason == "prediction_window_exceeded" && p.polls_during_pause >= 3),
+            "expected prediction_window_exceeded pause with active polling: {:?}",
+            a.lockstep_pauses()
+        );
+
+        assert_eq!(a.progress().unwrap().calculated, end_tick);
+        assert_eq!(b.progress().unwrap().calculated, end_tick);
+        assert_eq!(a.progress().unwrap().confirmed, Some(end_tick));
+        assert_eq!(b.progress().unwrap().confirmed, Some(end_tick));
+        assert_eq!(events_a, events_b);
+        // Both B's delayed order 601 AND A's command 501 submitted during pause fired exact-once!
+        assert_eq!(
+            events_a
+                .iter()
+                .filter(|e| matches!(e, GameEvent::OrderApplied { id: 501, .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events_a
+                .iter()
+                .filter(|e| matches!(e, GameEvent::OrderApplied { id: 601, .. }))
+                .count(),
+            1
+        );
+
+        for t in 1..=end_tick {
+            let ra = ticks_a.get(&t).expect("tick a");
+            let rb = ticks_b.get(&t).expect("tick b");
+            assert_eq!(ra.state_hash, rb.state_hash, "state_hash mismatch at tick {t}");
+            assert_eq!(
+                ra.extended_state_hash, rb.extended_state_hash,
+                "extended_state_hash mismatch at tick {t}"
+            );
+        }
+    }
+
+    /// Proves Rollback mode (`W = 4`) handles:
+    /// - Burst loss of 15 ticks (> redundancy 10) with a one-shot order inside
+    /// - Out-of-order reorder (newer before older) + 3x duplicates
+    /// - Held movement predicted continuously while one-shot orders are NEVER repeated
+    /// - Exact-once confirmed OrderApplied & Task 1.6.5 effects, zero premature confirmation over holes
+    /// - 100% bit-exact state & extended hash parity across 1..=END.
+    #[test]
+    fn rollback_recovers_burst_loss_reorder_duplicates_and_held_only_prediction() {
+        let addr = spawn_signaling_server("127.0.0.1:0").expect("spawn signaling");
+        let sig_url = format!("ws://{addr}");
+
+        let base_cfg = LightyearSessionConfig {
+            signaling_url: sig_url,
+            sync_mode: SyncMode::Rollback,
+            tick_rate_hz: 30,
+            expected_peers: 2,
+            input_delay_ticks: 1,
+            prediction_window_ticks: 4,
+            room_seed_override: Some(88888),
+            p2p_start_delay_ticks: 10,
+            handshake_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+
+        let mut cfg_a = base_cfg.clone();
+        cfg_a.player_id_override = Some(1001);
+        cfg_a.test_fault_injector = Some(TransportFaultConfig {
+            rules: vec![
+                TransportFaultRule::DropBurstTicks {
+                    from_tick: 10,
+                    to_tick: 24,
+                    max_drops: 50,
+                },
+                TransportFaultRule::ReorderHoldTick {
+                    hold_tick: 30,
+                    release_after_newer_tick: 32,
+                },
+                TransportFaultRule::DuplicateTick {
+                    tick: 30,
+                    extra_copies: 3,
+                },
+            ],
+        });
+
+        let mut cfg_b = base_cfg;
+        cfg_b.player_id_override = Some(1002);
+
+        let mut a = LightyearAvianSession::new(cfg_a);
+        let mut b = LightyearAvianSession::new(cfg_b);
+
+        a.join("rollback-burst-loss").expect("join a");
+        b.join("rollback-burst-loss").expect("join b");
+        drive_pair_until_ready(&mut a, &mut b, Duration::from_secs(10));
+
+        // B holds forward movement continuously while issuing one-shot orders inside the burst & reorder.
+        b.submit(Command::Input(MoveInput {
+            forward: 1,
+            strafe: 0,
+            turn: 1,
+            world_relative: false,
+        }))
+        .expect("submit held on b");
+
+        let fixed_dt = Duration::from_secs_f64(1.0 / 30.0);
+        let end_tick = 44u64;
+        let mut sent_701 = false;
+        let mut sent_702 = false;
+        let mut sent_703 = false;
+        let mut events_a = Vec::new();
+        let mut events_b = Vec::new();
+        let mut effects_a = Vec::new();
+        let mut effects_b = Vec::new();
+        let mut ticks_a = BTreeMap::<u64, LockstepTickRecord>::new();
+        let mut ticks_b = BTreeMap::<u64, LockstepTickRecord>::new();
+        let mut saw_provisional_held_without_oneshot = false;
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(14);
+        while std::time::Instant::now() < deadline
+            && (a.progress().unwrap().confirmed != Some(end_tick)
+                || b.progress().unwrap().confirmed != Some(end_tick))
+        {
+            a.poll().expect("poll a");
+            b.poll().expect("poll b");
+
+            let calc_b = b.progress().unwrap().calculated;
+            if calc_b >= 12 && !sent_701 {
+                sent_701 = true;
+                b.submit(Command::MoveOrder {
+                    id: 701,
+                    target: [6.0, 4.0],
+                })
+                .expect("submit 701");
+            }
+            if calc_b >= 28 && !sent_702 {
+                sent_702 = true;
+                b.submit(Command::MoveOrder {
+                    id: 702,
+                    target: [-5.0, -5.0],
+                })
+                .expect("submit 702");
+            }
+            if calc_b >= 36 && !sent_703 {
+                sent_703 = true;
+                b.submit_tick_order(TickOrder::cancel_primary(703))
+                    .expect("submit 703 cancel");
+            }
+
+            if a.progress().unwrap().calculated < end_tick {
+                a.advance(fixed_dt).expect("advance a");
+            }
+            if b.progress().unwrap().calculated < end_tick {
+                b.advance(fixed_dt).expect("advance b");
+            }
+
+            events_a.extend(a.drain_events());
+            events_b.extend(b.drain_events());
+            effects_a.extend(a.drain_confirmed_effects());
+            effects_b.extend(b.drain_confirmed_effects());
+            for rec in a.drain_lockstep_tick_records() {
+                if rec.is_provisional
+                    && let Some(inp_b) = rec.inputs_by_player.get(&1002)
+                    && inp_b.held.forward == 1
+                    && inp_b.orders.is_empty()
+                {
+                    saw_provisional_held_without_oneshot = true;
+                }
+                ticks_a.insert(rec.gameplay_tick, rec);
+            }
+            for rec in b.drain_lockstep_tick_records() {
+                ticks_b.insert(rec.gameplay_tick, rec);
+            }
+            std::thread::sleep(Duration::from_millis(12));
+        }
+
+        assert!(
+            saw_provisional_held_without_oneshot,
+            "expected predicted remote tick to preserve held movement while never repeating one-shot orders"
+        );
+        let stats_a = a.ledger_stats();
+        assert!(stats_a.nacks_sent > 0 && stats_a.repairs_received > 0, "stats_a={stats_a:?}");
+        assert!(stats_a.holes_repaired > 0, "stats_a={stats_a:?}");
+        assert!(stats_a.out_of_order_inputs_accepted > 0, "stats_a={stats_a:?}");
+        assert!(stats_a.duplicate_inputs_ignored > 0, "stats_a={stats_a:?}");
+        assert_eq!(a.progress().unwrap().confirmed, Some(end_tick));
+        assert_eq!(b.progress().unwrap().confirmed, Some(end_tick));
+        assert_eq!(events_a, events_b);
+        assert_eq!(effects_a, effects_b);
+        for id in [701u64, 702, 703] {
+            assert_eq!(
+                events_a
+                    .iter()
+                    .filter(|e| matches!(e, GameEvent::OrderApplied { id: oid, .. } if *oid == id))
+                    .count(),
+                1,
+                "order {id} must apply exactly once"
+            );
+        }
+        for t in 1..=end_tick {
+            let ra = ticks_a.get(&t).expect("tick a");
+            let rb = ticks_b.get(&t).expect("tick b");
+            assert_eq!(ra.state_hash, rb.state_hash, "state_hash mismatch at tick {t}");
+            assert_eq!(
+                ra.extended_state_hash, rb.extended_state_hash,
+                "extended_state_hash mismatch at tick {t}"
+            );
+        }
+    }
+
+    /// Mandatory negative control unit proof: corrupting a known body's LinearVelocity.x
+    /// immediately after stock Lightyear restores `T-1` produces a clean, deterministic
+    /// hash divergence starting at EXACTLY tick `T` (never crash or timeout).
+    #[test]
+    fn rollback_negative_control_velocity_corruption_diverges_at_expected_tick() {
+        let addr = spawn_signaling_server("127.0.0.1:0").expect("spawn signaling");
+        let sig_url = format!("ws://{addr}");
+
+        let target_t = 12u64;
+        let base_cfg = LightyearSessionConfig {
+            signaling_url: sig_url,
+            sync_mode: SyncMode::Rollback,
+            tick_rate_hz: 30,
+            expected_peers: 2,
+            input_delay_ticks: 1,
+            prediction_window_ticks: 4,
+            room_seed_override: Some(99999),
+            p2p_start_delay_ticks: 10,
+            handshake_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+
+        let mut cfg_a = base_cfg.clone();
+        cfg_a.player_id_override = Some(1001);
+        cfg_a.test_fault_injector = Some(TransportFaultConfig {
+            rules: vec![
+                TransportFaultRule::HoldUntilLocalCalculated {
+                    from_tick: target_t,
+                    to_tick: target_t,
+                    release_when_local_calc_ge: target_t + 2,
+                },
+                TransportFaultRule::CorruptVelocityAfterRestore {
+                    target_player: 1002,
+                    at_restore_tick: target_t - 1,
+                    delta_vx_mm_per_sec: 3_500,
+                },
+            ],
+        });
+
+        let mut cfg_b = base_cfg;
+        cfg_b.player_id_override = Some(1002);
+
+        let mut a = LightyearAvianSession::new(cfg_a);
+        let mut b = LightyearAvianSession::new(cfg_b);
+
+        a.join("rollback-neg-ctrl").expect("join a");
+        b.join("rollback-neg-ctrl").expect("join b");
+        drive_pair_until_ready(&mut a, &mut b, Duration::from_secs(10));
+
+        let fixed_dt = Duration::from_secs_f64(1.0 / 30.0);
+        let end_tick = 22u64;
+        let mut sent_b = false;
+        let mut ticks_a = BTreeMap::<u64, LockstepTickRecord>::new();
+        let mut ticks_b = BTreeMap::<u64, LockstepTickRecord>::new();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline
+            && (a.progress().unwrap().confirmed != Some(end_tick)
+                || b.progress().unwrap().confirmed != Some(end_tick))
+        {
+            a.poll().expect("poll a");
+            b.poll().expect("poll b");
+
+            if b.progress().unwrap().calculated >= target_t - 2 && !sent_b {
+                sent_b = true;
+                b.submit(Command::MoveOrder {
+                    id: 801,
+                    target: [5.0, 5.0],
+                })
+                .expect("submit 801");
+            }
+
+            if a.progress().unwrap().calculated < end_tick {
+                a.advance(fixed_dt).expect("advance a");
+            }
+            if b.progress().unwrap().calculated < end_tick {
+                b.advance(fixed_dt).expect("advance b");
+            }
+
+            for rec in a.drain_lockstep_tick_records() {
+                ticks_a.insert(rec.gameplay_tick, rec);
+            }
+            for rec in b.drain_lockstep_tick_records() {
+                ticks_b.insert(rec.gameplay_tick, rec);
+            }
+            std::thread::sleep(Duration::from_millis(12));
+        }
+
+        assert_eq!(a.state(), SessionState::Ready);
+        assert_eq!(b.state(), SessionState::Ready);
+        assert!(a.diagnostics().rollback_count >= 1);
+
+        let first_diff_tick = (1..=end_tick).find(|t| {
+            ticks_a.get(t).map(|r| &r.extended_state_hash)
+                != ticks_b.get(t).map(|r| &r.extended_state_hash)
+        });
+        assert_eq!(
+            first_diff_tick,
+            Some(target_t),
+            "velocity corruption after restore at T-1 must produce first divergence at EXACT tick T={target_t}"
+        );
     }
 }

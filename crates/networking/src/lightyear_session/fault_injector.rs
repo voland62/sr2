@@ -48,6 +48,23 @@ pub enum TransportFaultRule {
         tick: u64,
         extra_copies: u8,
     },
+    /// Holds EVERY inbound `InputBatch` and `InputRepair` message containing any tick in
+    /// `[from_tick, to_tick]` (including all redundant copies and NACK repairs) until the
+    /// local peer's calculated gameplay tick reaches `release_when_local_calc_ge`.
+    /// Deterministic alternative to wall-clock delay for exact prediction-depth tests (e.g. T+2).
+    HoldUntilLocalCalculated {
+        from_tick: u64,
+        to_tick: u64,
+        release_when_local_calc_ge: u64,
+    },
+    /// Test-only negative-control hook: corrupts `target_player`'s `LinearVelocity.x` by
+    /// `delta_vx_mm_per_sec / 1000.0` m/s immediately after stock Lightyear restores
+    /// `at_restore_tick` during `RollbackSystems::Prepare` (fires once).
+    CorruptVelocityAfterRestore {
+        target_player: PlayerId,
+        at_restore_tick: u64,
+        delta_vx_mm_per_sec: i32,
+    },
 }
 
 /// Configuration for the test-only transport fault injector.
@@ -88,6 +105,14 @@ struct ReorderHeldPacket {
     ticks: Vec<u64>,
 }
 
+struct LocalCalcHeldPacket {
+    release_when_local_calc_ge: u64,
+    from_player: PlayerId,
+    msg: Sr2LockstepWireMsg,
+    ticks: Vec<u64>,
+    reason: String,
+}
+
 /// Runtime state of the opt-in transport fault injector.
 pub struct TransportFaultInjector {
     config: TransportFaultConfig,
@@ -101,6 +126,7 @@ pub struct TransportFaultInjector {
     /// Whether each `DuplicateTick` rule has already fired.
     dup_rule_fired: BTreeMap<usize, bool>,
     delayed_queue: VecDeque<DelayedPacket>,
+    local_calc_held: VecDeque<LocalCalcHeldPacket>,
     reorder_held: Vec<ReorderHeldPacket>,
     delivery_log: VecDeque<FaultDeliveryEvent>,
     delivery_log_cap: usize,
@@ -121,11 +147,16 @@ impl TransportFaultInjector {
             reorder_rule_released: BTreeMap::new(),
             dup_rule_fired: BTreeMap::new(),
             delayed_queue: VecDeque::new(),
+            local_calc_held: VecDeque::new(),
             reorder_held: Vec::new(),
             delivery_log: VecDeque::new(),
             delivery_log_cap: log_cap.max(1),
             delivery_log_dropped: 0,
         }
+    }
+
+    pub fn config(&self) -> &TransportFaultConfig {
+        &self.config
     }
 
     pub fn delivery_log(&self) -> &VecDeque<FaultDeliveryEvent> {
@@ -172,6 +203,7 @@ impl TransportFaultInjector {
     pub fn process(
         &mut self,
         now: Instant,
+        local_calc_tick: u64,
         incoming: Vec<(PlayerId, Sr2LockstepWireMsg)>,
     ) -> Vec<(PlayerId, Sr2LockstepWireMsg)> {
         let mut ready: Vec<(PlayerId, Sr2LockstepWireMsg)> = Vec::new();
@@ -194,6 +226,25 @@ impl TransportFaultInjector {
             }
         }
         self.delayed_queue = still_delayed;
+
+        // 1b. Release any local-calculated-tick-held packets once local_calc_tick reaches threshold.
+        let mut still_calc_held = VecDeque::new();
+        while let Some(pkt) = self.local_calc_held.pop_front() {
+            if local_calc_tick >= pkt.release_when_local_calc_ge {
+                self.record(
+                    now,
+                    pkt.from_player,
+                    "released",
+                    &pkt.msg,
+                    pkt.ticks.clone(),
+                    format!("{} (released at local_calc={local_calc_tick})", pkt.reason),
+                );
+                ready.push((pkt.from_player, pkt.msg));
+            } else {
+                still_calc_held.push_back(pkt);
+            }
+        }
+        self.local_calc_held = still_calc_held;
 
         // 2. Evaluate newly arrived packets against configured fault rules.
         for (from_player, msg) in incoming {
@@ -237,6 +288,46 @@ impl TransportFaultInjector {
                     }
                 }
                 if dropped {
+                    continue;
+                }
+            }
+
+            // Check HoldUntilLocalCalculated (holds BOTH InputBatch and InputRepair so ALL copies
+            // and NACK repairs of [from_tick..=to_tick] wait until local_calc_tick reaches threshold).
+            if is_input_payload {
+                let mut matched_hold: Option<(u64, u64, u64)> = None;
+                for rule in &self.config.rules {
+                    if let TransportFaultRule::HoldUntilLocalCalculated {
+                        from_tick,
+                        to_tick,
+                        release_when_local_calc_ge,
+                    } = rule
+                        && local_calc_tick < *release_when_local_calc_ge
+                        && ticks.iter().any(|&t| t >= *from_tick && t <= *to_tick)
+                    {
+                        matched_hold = Some((*from_tick, *to_tick, *release_when_local_calc_ge));
+                        break;
+                    }
+                }
+                if let Some((from_tick, to_tick, release_when_local_calc_ge)) = matched_hold {
+                    let reason = format!(
+                        "held ticks [{from_tick}..={to_tick}] until local_calc >= {release_when_local_calc_ge} (seen at local_calc={local_calc_tick})"
+                    );
+                    self.record(
+                        now,
+                        from_player,
+                        "delayed",
+                        &msg,
+                        ticks.clone(),
+                        reason.clone(),
+                    );
+                    self.local_calc_held.push_back(LocalCalcHeldPacket {
+                        release_when_local_calc_ge,
+                        from_player,
+                        msg: msg.clone(),
+                        ticks: ticks.clone(),
+                        reason,
+                    });
                     continue;
                 }
             }

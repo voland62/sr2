@@ -33,6 +33,12 @@ pub const DEFAULT_TICK_RECORD_RING_CAP: usize = 256;
 /// `LightyearAvianSession`.
 pub const DEFAULT_PAUSE_RECORD_CAP: usize = 128;
 
+/// Default bounded ring capacity for live [`RollbackCorrectionRecord`] entries.
+pub const DEFAULT_ROLLBACK_CORRECTION_CAP: usize = 256;
+
+/// Default bounded ring capacity for live [`GameEffectRecord`] confirmed effects.
+pub const DEFAULT_CONFIRMED_EFFECT_CAP: usize = 512;
+
 /// Maximum number of missing ticks requested in a single `InputNack` message.
 pub const MAX_NACK_TICKS_PER_MESSAGE: usize = 32;
 
@@ -145,7 +151,53 @@ pub struct AppliedOrderSummary {
     pub kind: OneShotOrderKind,
 }
 
-/// Complete post-step observation recorded for every executed Lockstep tick.
+/// Task 1.6.5 deterministic simulation event kind (isolated from decorative local presentation).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GameEffectKind {
+    OrderApplied {
+        order_id: u64,
+        order_kind: OneShotOrderKind,
+    },
+    UnitContact {
+        peer_a: PlayerId,
+        peer_b: PlayerId,
+    },
+}
+
+/// Task 1.6.5 uniquely identified gameplay effect `(epoch, tick, source, seq)`.
+///
+/// Speculative effects are staged per tick and cancelled if rolled back; irreversible
+/// confirmed effects are published strictly after `tick <= confirmed` with exact-once semantics.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GameEffectRecord {
+    pub epoch: u64,
+    pub tick: u64,
+    pub source: PlayerId,
+    pub seq: u32,
+    pub effect: GameEffectKind,
+}
+
+/// Diagnostic trace emitted for each stock Lightyear rollback restore & replay cycle.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RollbackCorrectionRecord {
+    pub rollback_index: u64,
+    pub wall_ms: u64,
+    pub restore_tick: u64,
+    pub replay_from_tick: u64,
+    pub replay_to_tick: u64,
+    pub replayed_ticks: u64,
+    pub duration_us: u64,
+    pub pre_rollback_state_hash: String,
+    pub post_rollback_state_hash: String,
+    pub pre_rollback_extended_hash: String,
+    pub post_rollback_extended_hash: String,
+    pub pre_rollback_contact_ticks: u64,
+    pub post_rollback_contact_ticks: u64,
+    pub cancelled_speculative_events: Vec<GameEffectRecord>,
+}
+
+/// Complete post-step observation recorded for every executed Lockstep or Rollback tick.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LockstepTickRecord {
     pub gameplay_tick: u64,
@@ -158,6 +210,12 @@ pub struct LockstepTickRecord {
     pub confirmed_tick: Option<u64>,
     pub wall_ms: u64,
     pub state_hash: String,
+    #[serde(default)]
+    pub extended_state_hash: String,
+    #[serde(default)]
+    pub is_replay: bool,
+    #[serde(default)]
+    pub is_provisional: bool,
     pub unit_contact_ticks: u64,
     pub applied_orders: Vec<AppliedOrderSummary>,
     pub inputs_by_player: BTreeMap<PlayerId, TickInput>,
@@ -403,7 +461,8 @@ impl ContiguousInputLedger {
             .collect()
     }
 
-    /// Ingests an inbound `InputBatch` or `InputRepair` from a remote peer.
+    /// Ingests an inbound `InputBatch` or `InputRepair` from a remote peer and returns
+    /// every newly accepted `(tick, canonical_input)` pair (excluding duplicates/stale/conflicts).
     ///
     /// Never fills gaps with hold-last, never drops late older ticks that fill an active hole,
     /// ignores stale duplicates behind the compacted sliding window without re-applying them,
@@ -414,12 +473,13 @@ impl ContiguousInputLedger {
         from_player: PlayerId,
         is_repair: bool,
         entries: Vec<(u64, TickInput)>,
-    ) {
+    ) -> Vec<(u64, TickInput)> {
         if is_repair {
             self.stats.repairs_received += 1;
         } else {
             self.stats.batches_received += 1;
         }
+        let mut accepted = Vec::new();
         let max_future_span = self.max_future_span() as u64;
         let retained_from = self
             .remote_retained_from_tick
@@ -440,7 +500,7 @@ impl ContiguousInputLedger {
         let max_allowed_tick = prev_frontier.saturating_add(max_future_span);
 
         let Some(peer_map) = self.remote_inputs.get_mut(&from_player) else {
-            return;
+            return accepted;
         };
 
         let mut new_highest = prev_highest;
@@ -473,6 +533,7 @@ impl ContiguousInputLedger {
             } else {
                 new_highest = tick;
             }
+            accepted.push((tick, canonical.clone()));
             peer_map.insert(tick, canonical);
         }
 
@@ -491,6 +552,8 @@ impl ContiguousInputLedger {
         } else if had_hole_before && !has_hole_now && new_frontier > prev_frontier {
             self.stats.holes_repaired += 1;
         }
+
+        accepted
     }
 
     fn recompute_frontier(&mut self, player: PlayerId) {
