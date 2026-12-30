@@ -64,6 +64,8 @@ just desktop -gl --cubes 1 --no-physics --bench-frames 120
 just desktop --smoke-check --ticks 1000 --cubes 300 --tick-rate 60
 ```
 
+При штатном закрытии окна Linux клиент выходит из комнаты. В режиме Lightyear он отправляет остальным игрокам `Leaving`, как при нажатии Solo. Если сообщение получено, даже последний игрок может продолжить матч в той же комнате. При аварийном завершении процесса или обрыве связи в комнате из двух игроков оставшийся клиент останавливает матч, чтобы не возникли две независимые версии игры. В браузере для штатного выхода нажмите Solo перед закрытием вкладки.
+
 ---
 
 ## 2. Web-клиент (`just web-dev` / `just web-preview`)
@@ -104,11 +106,14 @@ just wasm                   # Сборка Web WASM (dev, Lightyear + Avian Roll
 just wasm-release           # Сборка Web WASM (wasm-release + wasm-opt -Oz)
 just web-dev                # Vite dev-сервер (Web-клиент, default pkg)
 just test-game-web-linux    # Интеграционная проверка реальных графических клиентов Web (Chrome) <-> Linux (Xvfb)
+just test-game-web-linux --window-close  # Chrome и два Linux-клиента, закрытие окон по очереди (3 → 2 → 1)
 just web-build              # TypeScript typecheck + Vite production build
 just build-web              # Полная релизная сборка Web (wasm-release + web-build)
 ```
 
 Для `just test-game-web-linux` нужны Node.js 22+, Google Chrome, Xvfb и Vulkan. В Nix-окружении стенд использует Lavapipe через `SR2_TEST_VK_ICD`. Можно указать свой ICD через `VK_DRIVER_FILES`. Тест запускает отдельный дисплей и временный профиль браузера. Команды запуска, снимки, журналы и отчёт лежат в `target/test-artifacts/p2p/kp167-*/`. Для проверки анализатора без сборки запустите `node scripts/test-game-web-linux.mjs --self-test`.
+
+В режиме `--window-close` стенд собирает утилиту для X11 (нужны Clang и libX11 из dev shell) и отправляет окнам `WM_DELETE_WINDOW`. Если хостом стал Linux-клиент, его окно закрывается первым. Тест проверяет код выхода каждого процесса, состав комнаты, смену хоста и совпадение хэшей подтверждённых тиков. Для снижения нагрузки на программный рендеринг используются уменьшенные окна.
 
 [Тесты контракта сессии](../tools/session-contract/README.md) входят в `just check` и выполняются без сети и графики. Для проверки реальных WebRTC-пиров используется отдельный стенд `just test-p2p --mode process`.
 

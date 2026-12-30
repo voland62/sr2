@@ -45,6 +45,7 @@ function parseArgs(argv) {
     artifactsRoot: path.resolve(repoRoot, "target/test-artifacts/p2p"),
     seed: 12345,
     rebuildWeb: false,
+    windowClose: false,
     selfTest: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -55,11 +56,13 @@ function parseArgs(argv) {
       opts.seed = Number.parseInt(argv[++i], 10);
     } else if (arg === "--rebuild-web") {
       opts.rebuildWeb = true;
+    } else if (arg === "--window-close") {
+      opts.windowClose = true;
     } else if (arg === "--self-test") {
       opts.selfTest = true;
     } else if (arg === "-h" || arg === "--help") {
       console.log(
-        "Usage: node scripts/test-game-web-linux.mjs [--self-test] [--rebuild-web] [--seed <N>] [--artifacts-dir <dir>]"
+        "Usage: node scripts/test-game-web-linux.mjs [--self-test] [--rebuild-web] [--window-close] [--seed <N>] [--artifacts-dir <dir>]"
       );
       process.exit(0);
     } else {
@@ -347,7 +350,7 @@ class CdpClient {
   }
 }
 
-function launchChrome({ url }) {
+function launchChrome({ url, smallWindow = false }) {
   const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "sr2-chrome-game167-"));
   const args = [
     "--headless=new",
@@ -359,7 +362,8 @@ function launchChrome({ url }) {
     "--use-angle=swiftshader",
     "--enable-unsafe-swiftshader",
     "--ignore-gpu-blocklist",
-    "--window-size=800,540",
+    smallWindow ? "--window-size=480,320" : "--window-size=800,540",
+    ...(smallWindow ? ["--force-device-scale-factor=0.5"] : []),
     "--no-first-run",
     "--no-default-browser-check",
     `--user-data-dir=${profileDir}`,
@@ -815,6 +819,100 @@ async function waitForCondition(label, timeoutMs, fn, intervalMs = 100) {
   );
 }
 
+// A three-player room can survive a crash by majority. The second close (2 -> 1)
+// therefore matters: without an explicit Leaving, the survivor must fail closed.
+async function verifyWindowClose({
+  runDir, linuxEnv, desktopArgs, linuxChild, linuxTelemetryPath, webEvents, drainWebTelemetry, initialSharedEpoch,
+}) {
+  const closeBin = path.join(runDir, "close-x11-window");
+  const build = spawnSync("clang", [path.join(repoRoot, "scripts/close-x11-window.c"), "-lX11", "-o", closeBin]);
+  if (build.error) throw build.error;
+  assert.equal(build.status, 0, build.stderr.toString());
+
+  const secondPath = path.join(runDir, "linux2_telemetry.jsonl");
+  const secondArgs = [...desktopArgs];
+  secondArgs[secondArgs.indexOf("--telemetry-jsonl") + 1] = secondPath;
+  secondArgs[secondArgs.indexOf("--control-jsonl") + 1] = path.join(runDir, "linux2_control.jsonl");
+  const second = spawn(desktopBin, secondArgs, { env: linuxEnv, stdio: ["ignore", "ignore", "pipe"] });
+  second.stderr.on("data", c => fs.appendFileSync(path.join(runDir, "linux2_stderr.log"), c));
+  const natives = [
+    { child: linuxChild, file: linuxTelemetryPath },
+    { child: second, file: secondPath },
+  ];
+  const stages = [];
+  let previousEpoch = initialSharedEpoch;
+  try {
+    while (true) {
+      const count = natives.length + 1;
+      const deadline = Date.now() + 60000;
+      let stage;
+      do {
+        await sleep(150);
+        await drainWebTelemetry();
+        for (const { child } of natives) {
+          assert(child.exitCode === null && !child.signalCode, "Linux client exited before window close");
+        }
+        const logs = [webEvents, ...natives.map(n => readJsonlEvents(n.file))];
+        const hud = logs.map(latestHudFromEvents);
+        for (const h of hud) assert(h?.net_state !== "error", h?.net_error ?? "network error");
+        const epoch = hud[0]?.session_epoch;
+        if (!(epoch > previousEpoch) || !hud.every(h => h?.net_state === "connected" &&
+            h.session_epoch === epoch && h.peer_count === count - 1 && h.body_count === count &&
+            h.host_player_id_str === hud[0].host_player_id_str && h.local_player_id_str)) continue;
+        const ids = hud.map(h => h.local_player_id_str);
+        assert.equal(new Set(ids).size, count);
+        assert(ids.includes(hud[0].host_player_id_str));
+
+        // Compare final versions of the same confirmed ticks after each roster change.
+        const confirmed = Math.min(...hud.map(h => h.confirmed_tick ?? 0));
+        const maps = logs.map(events => new Map(extractTickRecords(events)
+          .filter(r => r.epoch === epoch && r.gameplay_tick <= confirmed)
+          .map(r => [r.gameplay_tick, r])));
+        const common = [...maps[0].keys()].filter(t => maps.every(m => m.has(t)));
+        if (common.length < 5) continue;
+        const previous = stages.at(-1);
+        const reason = !previous ? "late_join" :
+          previous.closed === previous.host ? "host_migration" : "graceful_leave";
+        if (previous) {
+          assert.deepEqual(ids, previous.ids.filter(id => id !== previous.closed));
+        }
+        for (const events of logs) {
+          const transition = events.find(e => e.kind === "epoch_transition" && e.record.to_epoch === epoch);
+          assert.equal(transition?.record.reason, reason, "Unexpected roster transition");
+        }
+        for (const tick of common) {
+          const first = maps[0].get(tick);
+          assert(first.state_hash && first.extended_state_hash);
+          for (const map of maps.slice(1)) {
+            assert.equal(map.get(tick).state_hash, first.state_hash);
+            assert.equal(map.get(tick).extended_state_hash, first.extended_state_hash);
+          }
+        }
+        stage = { epoch, reason, ids, host: hud[0].host_player_id_str, commonConfirmedTicks: common.length };
+      } while (!stage && Date.now() < deadline);
+      assert(stage, "Timed out waiting for " + count + " connected players with progressing confirmed ticks");
+      stages.push(stage);
+      if (!natives.length) break;
+      previousEpoch = stage.epoch;
+      // Exercise migration first whenever a native peer owns the room.
+      const index = Math.max(0, stage.ids.indexOf(stage.host) - 1);
+      stage.closed = stage.ids[index + 1];
+      const { child } = natives[index];
+      const close = spawnSync(closeBin, [linuxEnv.DISPLAY, String(child.pid)]);
+      assert.equal(close.status, 0, close.stderr.toString());
+      await waitForCondition("WM_DELETE_WINDOW exit", 10000,
+        () => child.exitCode !== null || child.signalCode);
+      assert.equal(child.exitCode, 0, "Window must close normally");
+      natives.splice(index, 1);
+    }
+    const report = { scenario: "window-close", stages, artifactsDir: runDir };
+    fs.writeFileSync(path.join(runDir, "report.json"), JSON.stringify(report, null, 2));
+    console.log(JSON.stringify(report, null, 2));
+  } finally {
+    await stopChild(second);
+  }
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.selfTest) {
@@ -918,7 +1016,9 @@ async function main() {
     };
     delete linuxEnv.WAYLAND_DISPLAY;
     delete linuxEnv.WAYLAND_SOCKET;
-    linuxEnv.LP_NUM_THREADS = "2";
+    linuxEnv.LP_NUM_THREADS = opts.windowClose ? "1" : "2";
+    // Three graphical clients share software rendering on the test machine.
+    if (opts.windowClose) linuxEnv.WINIT_X11_SCALE_FACTOR = "0.5";
     if (!linuxEnv.VK_DRIVER_FILES && process.env.SR2_TEST_VK_ICD) {
       linuxEnv.VK_DRIVER_FILES = process.env.SR2_TEST_VK_ICD;
     }
@@ -967,7 +1067,7 @@ async function main() {
     assert.equal(linuxBootHud.history_window_ticks, 32);
 
     // 2. Launch real Chrome loading real apps/game-client HTML + WASM with sandbox intact
-    chrome = launchChrome({ url: webUrl });
+    chrome = launchChrome({ url: webUrl, smallWindow: opts.windowClose });
     const browserWs = await chrome.waitForCdpUrl(15000);
     browserCdp = await CdpClient.connect(browserWs, 10000);
 
@@ -1049,6 +1149,14 @@ async function main() {
       joinedState.linuxHud.host_player_id_str,
       "Web and Linux must agree on room host"
     );
+
+    if (opts.windowClose) {
+      await verifyWindowClose({
+        runDir, linuxEnv, desktopArgs, linuxChild, linuxTelemetryPath, webEvents, drainWebTelemetry, initialSharedEpoch,
+      });
+      assert.equal(webTelemetryDropped, 0, "Web telemetry overflow");
+      return;
+    }
 
     // Verify visible WebGL canvas dimensions + capture screenshot proving rendered frame
     const canvasInfo = await pageCdp.evalJson(`(() => {
