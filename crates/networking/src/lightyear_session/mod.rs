@@ -1664,6 +1664,12 @@ impl LightyearAvianSession {
             DeterministicReplicationPlugin,
         ));
 
+        // Replicon's MetadataPlugin registers the reliable channel, but only its optional
+        // late-join plugin wires the transport direction. Our custom epoch protocol uses
+        // the same sender metadata on both peers. Reusing this registration preserves its ID.
+        app.add_channel::<lightyear_replication::metadata::MetadataChannel>(ChannelSettings::default())
+            .add_direction(NetworkDirection::Bidirectional);
+
         // Register SR2's ch0 unordered-unreliable channel & wire message for contiguous
         // per-tick Lockstep & Rollback input exchange and NACK/repair gap recovery on Lightyear Link.
         app.add_channel::<Sr2LockstepChannel>(ChannelSettings {

@@ -1019,6 +1019,11 @@ impl LightyearAvianSession {
             .lockstep_executed_tick
             .max(caught_up_tick)
             .saturating_add(lead);
+        // Never commit an epoch whose required command tail has already aged out.
+        // A slow newcomer can retry from a fresh checkpoint while the room keeps playing.
+        if activation_tick.saturating_sub(caught_up_tick) > self.config.lockstep_history_window as u64 {
+            return self.send_catchup_bundle_to_joiner(player_id);
+        }
         let target_epoch = self.epoch + 1;
         let reason = if self.previously_departed_players.contains(&player_id) {
             "rejoin".to_string()
@@ -2105,13 +2110,23 @@ impl LightyearAvianSession {
             .map(|prev| now.saturating_duration_since(prev))
             .unwrap_or(Duration::from_millis(10));
         self.last_poll_at = Some(now);
-        let service_dt = wall_dt.clamp(Duration::from_millis(5), Duration::from_millis(40));
-
-        if let Some(app) = self.app.as_mut() {
-            app.insert_resource(TimeUpdateStrategy::ManualDuration(service_dt));
+        // Networking may be polled several times per frame, or only every few fixed ticks.
+        // Keep both peers' negotiation clocks at real time even with a slow renderer.
+        // Stop at the barrier so gameplay cannot advance outside the input ledger.
+        let step = self.fixed_tick_duration().min(Duration::from_millis(33));
+        let mut remaining = wall_dt.min(Duration::from_millis(250));
+        for _ in 0..16 {
+            let Some(app) = self.app.as_mut() else { break };
+            let elapsed = remaining.min(step);
+            app.insert_resource(TimeUpdateStrategy::ManualDuration(elapsed));
             app.update();
+            let ready = app.world().contains_resource::<P2PReadyMarker>();
+            self.flush_outbound_link_packets();
+            remaining -= elapsed;
+            if ready || remaining.is_zero() {
+                break;
+            }
         }
-        self.flush_outbound_link_packets();
 
         let Some(marker) = self
             .app

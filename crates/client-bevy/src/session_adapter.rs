@@ -115,9 +115,10 @@ impl ArenaSessionAdapter {
                         input_delay_ticks: config.input_delay_ticks,
                         prediction_window_ticks: config.prediction_window_ticks,
                         state_history_ticks: config.history_window_ticks,
-                        lockstep_history_window: usize::from(config.history_window_ticks)
-                            .max(sr2_networking::LOCKSTEP_INPUT_REDUNDANCY),
+                        // Replay history (H) and the confirmed command ledger are independent.
+                        // Keep the network default ledger for slow late joins (512 inputs).
                         room_seed_override: config.room_seed_override,
+                        p2p_start_delay_ticks: config.tick_rate_hz.clamp(12, 60) as u16,
                         enable_perf_metrics: false,
                         ..Default::default()
                     };
