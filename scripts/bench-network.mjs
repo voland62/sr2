@@ -689,6 +689,11 @@ export function analyzeIterationDir(iterDir, { deferNetemProof = false, deferPro
 
     const rbSamples = perf.rollback_samples || [];
     const rbRestoreUs = rbSamples.map((r) => r.restore_us);
+    if (rbSamples.length && (!rbRestoreUs.some(us => us > 0) ||
+        rbSamples.some(r => !Number.isFinite(r.restore_us) || r.restore_us < 0 ||
+          r.restore_us > r.replay_frame_us))) {
+      failures.push(`peer ${slot}: missing or invalid rollback restore timings`);
+    }
     const rbDepth = rbSamples.map((r) => r.depth);
     const provPosErrM = rbSamples.map((r) => r.max_provisional_pos_err_m);
 
@@ -1908,7 +1913,8 @@ function parseArgs(argv) {
       return argv[i];
     };
     if (a === "--suite" || a === "--mode") {
-      next();
+      const required = a === "--suite" ? "bench" : "process";
+      if (next() !== required) throw new Error(`benchmark requires ${a} ${required}`);
     } else if (a === "--provider") opts.provider = next().toLowerCase();
     else if (a === "--sync") opts.sync = next().toLowerCase();
     else if (a === "--peers") opts.peers = Number(next());
@@ -1990,10 +1996,24 @@ function parseArgs(argv) {
   if (!Number.isInteger(opts.fps) || opts.fps < 1 || opts.fps > 480) {
     throw new Error(`invalid --fps ${opts.fps}`);
   }
+  if (opts.provider === "reference" && opts.units !== opts.peers) {
+    throw new Error("reference requires one unit per peer");
+  }
+  if (opts.comparePair && opts.sync !== "rollback") {
+    throw new Error("--compare-pair requires lightyear rollback with a nonzero window");
+  }
+  if (!Number.isSafeInteger(opts.durationMs) || opts.durationMs < 4000 || opts.durationMs > 6000) {
+    throw new Error("--duration-ms must be an integer between 4000 and 6000");
+  }
+  for (const value of [opts.window, opts.delay, opts.history]) {
+    if (!Number.isInteger(value) || value < 0 || value > 65535) {
+      throw new Error("window, delay and history must fit an unsigned 16-bit integer");
+    }
+  }
   if (!Number.isInteger(opts.history) || opts.history < 16 || opts.history < opts.window) {
     throw new Error(`invalid --history ${opts.history} (must be >= 16 and >= window=${opts.window})`);
   }
-  if (!(opts.profile in NETWORK_PROFILES)) {
+  if (!Object.hasOwn(NETWORK_PROFILES, opts.profile)) {
     throw new Error(`invalid --profile '${opts.profile}'`);
   }
   if (opts.impairment === null) {
@@ -2005,8 +2025,11 @@ function parseArgs(argv) {
   if (opts.profile !== "local" && opts.impairment === "none") {
     throw new Error(`non-local --profile '${opts.profile}' cannot use --impairment none (use app or netem)`);
   }
-  if (!Number.isInteger(opts.repeat) || opts.repeat < 1) {
+  if (!Number.isSafeInteger(opts.repeat) || opts.repeat < 1) {
     throw new Error(`invalid --repeat ${opts.repeat}`);
+  }
+  if (!Number.isSafeInteger(opts.seed) || opts.seed < 0 || !Number.isSafeInteger(opts.seed + (opts.repeat - 1))) {
+    throw new Error("seed and repeat offsets must be nonnegative safe integers");
   }
   return opts;
 }

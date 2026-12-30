@@ -384,6 +384,8 @@ impl Plugin for Sr2RollbackBridgePlugin {
         app.add_systems(
             PreUpdate,
             before_rollback_mark_prepare
+                // Check must have set the rollback flag before evaluating run_if.
+                .after(RollbackSystems::RemoveDisable)
                 .before(RollbackSystems::Prepare)
                 .run_if(is_in_rollback),
         );
@@ -5099,6 +5101,7 @@ mod tests {
             input_delay_ticks: 1,
             prediction_window_ticks: 4,
             room_seed_override: Some(88888),
+            enable_perf_metrics: true,
             p2p_start_delay_ticks: 10,
             handshake_timeout: Duration::from_secs(10),
             ..Default::default()
@@ -5214,6 +5217,10 @@ mod tests {
             saw_provisional_held_without_oneshot,
             "expected predicted remote tick to preserve held movement while never repeating one-shot orders"
         );
+        let telemetry = a.perf_metrics();
+        assert!(telemetry.rollback_samples.iter().any(|r|
+            r.restore_us > 0 && r.replay_frame_us >= r.restore_us
+        ), "missing Prepare timing on a real rollback");
         let stats_a = a.ledger_stats();
         assert!(stats_a.nacks_sent > 0 && stats_a.repairs_received > 0, "stats_a={stats_a:?}");
         assert!(stats_a.holes_repaired > 0, "stats_a={stats_a:?}");
