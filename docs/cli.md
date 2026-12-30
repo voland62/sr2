@@ -79,3 +79,65 @@ just build-web              # Полная релизная сборка Web (wa
 ```
 
 [Тесты контракта сессии](../tools/session-contract/README.md) входят в `just check` и выполняются без сети и графики. Для проверки реальных WebRTC-пиров используется отдельный стенд `just test-p2p --mode process`.
+
+---
+
+## Сравнение сетевых режимов (Task 1.6.6)
+
+Методика, бюджеты и состав стадий зафиксированы в [PHASE1_6_BENCHMARK.md](PHASE1_6_BENCHMARK.md).
+
+Перед первым запуском соберите сигналинг командой `cargo build --locked -p sr2-networking --bin sr2-signaling`. Команды запускаются из корня репозитория. Для скриптов требуется Node.js 22, для проверки WASM нужен Chrome. В Linux `netem` использует `unshare`, `ip` и `tc` внутри временного сетевого пространства.
+
+### Целевые команды сравнения (`just test-p2p`)
+
+```bash
+# Reference State Sync (без Bevy/Lightyear)
+just test-p2p --mode process --scenario STATE-05 --provider reference --sync state-sync --tick-rate 30 --seed 12345 --repeat 5
+
+# Lightyear + Avian — строгий Lockstep (W=0)
+just test-p2p --mode process --scenario STATE-05 --provider lightyear --sync lockstep --tick-rate 30 --input-delay 1 --prediction-window 0 --seed 12345 --repeat 5
+
+# Lightyear + Avian — Rollback + Prediction (W=4)
+just test-p2p --mode process --scenario STATE-05 --provider lightyear --sync rollback --tick-rate 30 --input-delay 1 --prediction-window 4 --seed 12345 --repeat 5
+just test-p2p --mode process --scenario ROLLBACK-01 --provider lightyear --sync rollback --tick-rate 30 --input-delay 1 --prediction-window 4 --seed 12345
+
+# Отрицательный контроль STATE-13 (инъекция расхождения позы в Lockstep и Rollback)
+just test-p2p --mode process --scenario STATE-13 --provider lightyear --sync lockstep --tick-rate 30 --input-delay 1 --prediction-window 0 --seed 12345 --save-artifacts
+just test-p2p --mode process --scenario STATE-13 --provider lightyear --sync rollback --tick-rate 30 --input-delay 1 --prediction-window 4 --seed 12345 --save-artifacts
+```
+
+### Замеры в отдельных процессах
+
+```bash
+# Сборка стенда с обоими провайдерами и отдельного процесса сигналинга
+CARGO_INCREMENTAL=0 cargo build --locked -p sr2-networking --bin sr2-signaling
+CARGO_INCREMENTAL=0 cargo build --locked -p sr2-p2p-harness --features net-reference,net-lightyear
+
+# Проверка анализатора без сети
+node scripts/bench-network.mjs --self-test
+
+# Пилотный прогон (5 ячеек: парный Lockstep<->Rollback, normal/app, reference, 16 юнитов, UDP tc netem)
+node scripts/run-kp5-matrix.mjs --pilot --artifacts-dir target/test-artifacts/p2p
+
+# Отдельная комната, парный прогон и повторный анализ сохранённых данных
+just test-p2p --suite bench --mode process --provider lightyear --sync rollback --peers 6 --tick-rate 30 --input-delay 1 --prediction-window 8 --profile normal --seed 12345 --repeat 3
+node scripts/bench-network.mjs --provider lightyear --sync rollback --compare-pair --peers 2 --hz 30 --fps 60 --delay 1 --window 4 --profile local
+node scripts/bench-network.mjs --provider lightyear --sync rollback --peers 2 --hz 30 --fps 60 --delay 1 --window 4 --profile normal --impairment netem
+node scripts/bench-network.mjs --analyze "$RUN_DIR"
+node scripts/run-kp5-matrix.mjs --reanalyze "$MATRIX_DIR"
+
+# Полная матрица по стадиям (A..F или all)
+node scripts/run-kp5-matrix.mjs --stage A --artifacts-dir target/test-artifacts/p2p
+node scripts/run-kp5-matrix.mjs --stage all --artifacts-dir target/test-artifacts/p2p
+
+# Дополнительные проверки Phase 1.6 (журнал Avian Native <-> WASM, UDP-only netem, размеры WASM)
+just wasm-lightyear
+CARGO_INCREMENTAL=0 cargo build --locked -p sr2-p2p-harness --features net-lightyear --example journal
+node scripts/test-avian-journal.mjs "$LOCKSTEP_JSONL" "$EXPECTED_TICKS"
+scripts/netem-p2p.sh normal 12345 target/test-artifacts/p2p/netem-check -- --provider lightyear --mode process --sync rollback --scenario SEAM-01
+scripts/bench-network-wasm-size.sh
+```
+
+В `RUN_DIR` укажите каталог с `summary.json`, в `MATRIX_DIR` — каталог с `matrix-manifest.json`. Для повтора журнала задайте `LOCKSTEP_JSONL` как путь к `rollback01/lockstep_ref/peer_a_ticks.jsonl` из сохранённого прогона и `EXPECTED_TICKS` как число ожидаемых тиков (150 при 30 Гц).
+
+В `matrix-summary.md` раздельно показаны целостность и прохождение сценария (`Corr`), выполнение бюджетов (`Budget`) и допуски исходной репликации (`Ref P1.5`). Для сравнения задержек используйте прогоны без фоновой компиляции. В профилях `poor` и `extreme` выход за бюджет регистрируется как стрессовая нагрузка. Сбой старта остаётся ошибкой.
