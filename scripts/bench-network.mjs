@@ -452,11 +452,13 @@ export function analyzeIterationDir(iterDir, { deferNetemProof = false, deferPro
   let agreedPhysics = null;
   let agreedRefRosterStr = null;
 
-  const allPlannedOrderIds = new Set();
-  for (const peerActs of cfg.actions || []) {
+  const plannedOrders = new Map();
+  for (const [owner, peerActs] of (cfg.actions || []).entries()) {
     for (const a of peerActs) {
       if (Array.isArray(a.order) && a.order.length >= 1) {
-        allPlannedOrderIds.add(a.order[0]);
+        const id = a.order[0];
+        if (plannedOrders.has(id)) failures.push(`duplicate planned order id=${id}`);
+        plannedOrders.set(id, { player: 1001 + owner, tick: a.tick });
       }
     }
   }
@@ -606,10 +608,13 @@ export function analyzeIterationDir(iterDir, { deferNetemProof = false, deferPro
     // Verify exact-once OrderApplied for every planned RTS order across all peers (Lightyear).
     if (!isReference) {
       const cmdEvents = rep.commands || [];
-      for (const oid of allPlannedOrderIds) {
-        const count = cmdEvents.filter((ev) => ev.id === oid).length;
-        if (count !== 1) {
-          failures.push(`peer ${slot}: OrderApplied id=${oid} count=${count} (expected exact-once == 1)`);
+      if (cmdEvents.length !== plannedOrders.size) failures.push(`peer ${slot}: unexpected order event count`);
+      for (const [oid, expected] of plannedOrders) {
+        const matches = cmdEvents.filter((ev) => ev.id === oid);
+        if (matches.length !== 1) {
+          failures.push(`peer ${slot}: OrderApplied id=${oid} count=${matches.length} (expected exact-once == 1)`);
+        } else if (matches[0].player !== expected.player || matches[0].tick !== expected.tick) {
+          failures.push(`peer ${slot}: OrderApplied id=${oid} on wrong player or tick`);
         }
       }
     }
@@ -2305,6 +2310,11 @@ async function runSelfTests() {
 
     // 6. Empty telemetry (frames, step_samples, t_local_effect, confirmations) & missing/non-zero process exits MUST fail!
     const dNoFrames = path.join(tmpBase, "no-frames");
+    for (const field of ["player", "tick"]) {
+      const d = path.join(tmpBase, "wrong-order-" + field);
+      writeLightyearFixture(d, (_cfg, peers) => { peers[0].report.commands[0][field]++; });
+      assert.equal(analyzeIterationDir(d).correctness_passed, false);
+    }
     writeLightyearFixture(dNoFrames, (_cfg, peers) => { peers[0].frames = []; });
     assert.equal(analyzeIterationDir(dNoFrames).correctness_passed, false);
 
