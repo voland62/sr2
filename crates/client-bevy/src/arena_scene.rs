@@ -65,6 +65,7 @@ impl Plugin for ArenaScenePlugin {
         // on the main thread with zero `unsafe` Send/Sync shims.
         .insert_non_send(runner)
         .add_systems(Startup, setup_arena_scene)
+        .add_systems(Last, leave_room_on_exit.in_set(bevy::app::OnAppExitSystems))
         .add_systems(
             Update,
             (
@@ -79,6 +80,14 @@ impl Plugin for ArenaScenePlugin {
             )
                 .chain(),
         );
+    }
+}
+
+// WindowPlugin decides whether closing a window actually exits the app.
+// Notify peers while the transport is still alive, without starting a Solo world.
+fn leave_room_on_exit(mut exit: MessageReader<AppExit>, mut runner: NonSendMut<ArenaRunner>) {
+    if exit.read().next().is_some() {
+        runner.session.leave();
     }
 }
 
@@ -1275,4 +1284,36 @@ fn interpolated_player_pose(
     let dyaw = wrap_angle(curr.yaw - prev.yaw);
     let yaw = wrap_angle(prev.yaw + dyaw * alpha);
     (pos, yaw)
+}
+
+#[cfg(all(test, feature = "net-lightyear", not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use bevy::window::{WindowCloseRequested, WindowPlugin};
+
+    #[test]
+    fn arena_leaves_only_when_the_last_window_closes() {
+        let mut config = PlatformConfig::default();
+        config.apply_lightyear_rollback_defaults();
+        let mut app = App::new();
+        app.add_plugins(WindowPlugin {
+            primary_window: None,
+            ..default()
+        })
+        .insert_non_send(ArenaRunner::new(&config).unwrap())
+        .add_systems(Last, leave_room_on_exit.in_set(bevy::app::OnAppExitSystems));
+        let first = app.world_mut().spawn(Window::default()).id();
+        let last = app.world_mut().spawn(Window::default()).id();
+        for (window, expected) in [(first, SessionState::Ready), (last, SessionState::Idle)] {
+            app.world_mut()
+                .write_message(WindowCloseRequested { window });
+            // Bevy marks the window on the first update and despawns it on the next.
+            app.update();
+            app.update();
+            assert_eq!(
+                app.world().non_send::<ArenaRunner>().session.state(),
+                expected
+            );
+        }
+    }
 }
