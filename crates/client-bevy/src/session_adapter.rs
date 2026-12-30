@@ -382,24 +382,11 @@ impl ArenaSessionAdapter {
             #[cfg(feature = "net-reference")]
             BackendSession::Reference(s) => s.sync_status(),
             #[cfg(feature = "net-lightyear")]
-            BackendSession::Lightyear(s) => {
-                if s.is_offline_solo() {
-                    return SyncStatus::Unknown;
-                }
-                match s.state() {
-                    SessionState::Idle | SessionState::Connecting => SyncStatus::Unknown,
-                    SessionState::Failed => SyncStatus::Diverged,
-                    SessionState::Ready => {
-                        if s.is_epoch_transition_in_progress() {
-                            SyncStatus::Recovering
-                        } else if s.progress().and_then(|p| p.confirmed).is_some() {
-                            SyncStatus::Synced
-                        } else {
-                            SyncStatus::Recovering
-                        }
-                    }
-                }
-            }
+            // Input confirmation does not establish a remote state-hash match.
+            // Full snapshots are compared independently by the graphical verifier.
+            BackendSession::Lightyear(s) if s.is_epoch_transition_in_progress() => SyncStatus::Recovering,
+            #[cfg(feature = "net-lightyear")]
+            BackendSession::Lightyear(_) => SyncStatus::Unknown,
         }
     }
 
@@ -412,7 +399,7 @@ impl ArenaSessionAdapter {
             #[cfg(feature = "net-reference")]
             BackendSession::Reference(s) => s.sync_diagnostics().last_checked_tick,
             #[cfg(feature = "net-lightyear")]
-            BackendSession::Lightyear(s) => s.progress().and_then(|p| p.confirmed),
+            BackendSession::Lightyear(_) => None,
         }
     }
 
@@ -482,21 +469,21 @@ impl ArenaSessionAdapter {
     }
 
     /// Drains recorded rollback corrections as JSON values (Lightyear only).
-    pub fn drain_rollback_corrections_json(&mut self, capture: bool) -> Vec<serde_json::Value> {
+    pub fn drain_rollback_corrections_json(&mut self, capture: bool) -> (bool, Vec<serde_json::Value>) {
         let _ = capture;
         match &mut self.backend {
             #[cfg(feature = "net-reference")]
-            BackendSession::Reference(_) => Vec::new(),
+            BackendSession::Reference(_) => (false, Vec::new()),
             #[cfg(feature = "net-lightyear")]
             BackendSession::Lightyear(s) => {
-                let corrs = s.drain_rollback_corrections();
-                if !capture {
-                    return Vec::new();
-                }
-                corrs
-                    .into_iter()
-                    .filter_map(|c| serde_json::to_value(c).ok())
-                    .collect()
+                let corrections = s.drain_rollback_corrections();
+                let changed = !corrections.is_empty();
+                let records = if capture {
+                    corrections.into_iter().filter_map(|c| serde_json::to_value(c).ok()).collect()
+                } else {
+                    Vec::new()
+                };
+                (changed, records)
             }
         }
     }

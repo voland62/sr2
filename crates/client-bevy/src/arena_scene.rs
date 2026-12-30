@@ -256,7 +256,10 @@ impl ArenaRunner {
         if !self.enable_telemetry_capture {
             return;
         }
-        bridge.push_telemetry(record.clone());
+        #[cfg(target_arch = "wasm32")]
+        bridge.push_telemetry(record);
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = bridge;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(writer) = self.telemetry_file.as_mut() {
             use std::io::Write;
@@ -476,6 +479,7 @@ fn setup_arena_scene(
 }
 
 /// Optional native non-blocking JSONL command reader (`--control-jsonl`) for scripted real-client verification.
+#[allow(unused_mut)]
 fn poll_native_control_file(bridge: Res<BridgeHandle>, mut runner: NonSendMut<ArenaRunner>) {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -801,8 +805,7 @@ fn step_arena_and_sync_visuals(
         for rec in tick_records {
             runner.emit_telemetry(&bridge, json!({ "kind": "tick", "record": rec }));
         }
-        let corrections = runner.session.drain_rollback_corrections_json(capture);
-        let had_rollback = !corrections.is_empty();
+        let (had_rollback, corrections) = runner.session.drain_rollback_corrections_json(capture);
         for corr in corrections {
             runner.emit_telemetry(
                 &bridge,
@@ -990,7 +993,7 @@ fn step_arena_and_sync_visuals(
         }
     }
 
-    // Resolve opt-in input-to-first-visible-frame latency probes (separate from sim response!).
+    // Record the scene update. The external test measures presented pixels separately.
     if runner.enable_telemetry_capture && !runner.pending_visual_probes.is_empty() {
         let curr_calc = runner.session.progress().map_or(0, |p| p.calculated);
         let curr_cam = runner.camera_mode;
@@ -1024,7 +1027,7 @@ fn step_arena_and_sync_visuals(
             let expired = probe.submitted_at.elapsed() > Duration::from_secs(2);
             if triggered {
                 resolved_records.push(json!({
-                    "kind": "input_to_visible_frame",
+                    "kind": "input_to_scene_update",
                     "command_kind": probe.command_kind,
                     "order_id": probe.order_id,
                     "latency_ms": probe.submitted_at.elapsed().as_secs_f32() * 1000.0,
@@ -1049,7 +1052,7 @@ fn step_arena_and_sync_visuals(
         runner.emit_telemetry(
             &bridge,
             json!({
-                "kind": "visible_frame",
+                "kind": "scene_update",
                 "frame": frame_now,
                 "wall_ms": wall_ms,
                 "epoch": prog.map_or(0, |p| p.epoch),
@@ -1207,6 +1210,15 @@ fn publish_arena_telemetry(
     };
 
     hud_state.snapshot = snapshot.clone();
+    if runner.enable_telemetry_capture {
+        runner.emit_telemetry(
+            &bridge,
+            json!({
+                "kind": "hud",
+                "snapshot": &snapshot,
+            }),
+        );
+    }
     bridge.publish_snapshot(snapshot);
 }
 

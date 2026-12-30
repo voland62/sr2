@@ -1,13 +1,14 @@
 import { useEffect, useState } from "react";
-import initWasm, {
-  poll_hud_snapshot,
-  run_determinism_bench,
-  run_smoke_check,
-  send_ui_command,
-  start_web_app,
-} from "@sr2/app-web";
+import initWasm, * as appWeb from "@sr2/app-web";
 import wasmUrl from "@sr2/app-web-pkg/sr2_app_web_bg.wasm?url";
 import { type HudSnapshot, type UiCommand, useHudStore } from "./store/hudStore";
+
+interface ExtendedAppWebBindings {
+  start_web_app_with_config?: (configJson: string) => void;
+  drain_client_telemetry_json?: () => string;
+}
+
+const appWebExt = appWeb as typeof appWeb & ExtendedAppWebBindings;
 
 interface LoadingProgress {
   stage: "downloading" | "initializing" | "ready" | "error";
@@ -23,6 +24,7 @@ declare global {
       runDeterminismBench: (ticks?: number, cubeCount?: number, tickRateHz?: number) => unknown;
       sendCommand: (cmd: UiCommand) => void;
       getSnapshot: () => HudSnapshot;
+      drainTelemetry: () => { events: unknown[]; dropped: number };
     };
   }
 }
@@ -50,10 +52,18 @@ function emitProgress(next: LoadingProgress) {
 
 function dispatchCommand(cmd: UiCommand) {
   try {
-    send_ui_command(JSON.stringify(cmd));
+    appWeb.send_ui_command(JSON.stringify(cmd));
   } catch (err) {
     console.error("Failed to send UiCommand:", err);
   }
+}
+
+function parseOptionalInt(raw: string | null): number | undefined {
+  if (!raw || raw.trim() === "") {
+    return undefined;
+  }
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
 }
 
 async function fetchTrackedWasmResponse(url: string): Promise<Response> {
@@ -137,18 +147,27 @@ function bootEngineOnce(): Promise<void> {
 
       window.__SR2_DEBUG__ = {
         runSmokeCheck: (ticks = 1000, cubeCount = 300) =>
-          JSON.parse(run_smoke_check(ticks, cubeCount)),
+          JSON.parse(appWeb.run_smoke_check(ticks, cubeCount)),
         runDeterminismBench: (ticks = 1000, cubeCount = 300, tickRateHz = 15) =>
-          JSON.parse(run_determinism_bench(ticks, cubeCount, tickRateHz)),
+          JSON.parse(appWeb.run_determinism_bench(ticks, cubeCount, tickRateHz)),
         sendCommand: dispatchCommand,
         getSnapshot: () => useHudStore.getState().snapshot,
+        drainTelemetry: () => {
+          if (typeof appWebExt.drain_client_telemetry_json === "function") {
+            return JSON.parse(appWebExt.drain_client_telemetry_json()) as {
+              events: unknown[];
+              dropped: number;
+            };
+          }
+          return { events: [], dropped: 0 };
+        },
       };
 
       if (isBenchMode) {
         const ticks = Number.parseInt(params.get("ticks") ?? "1000", 10) || 1000;
         const cubes = Number.parseInt(params.get("cubes") ?? "300", 10) || 300;
         const hz = Number.parseInt(params.get("hz") ?? "15", 10) || 15;
-        const raw = run_determinism_bench(ticks, cubes, hz);
+        const raw = appWeb.run_determinism_bench(ticks, cubes, hz);
         const resultEl = document.getElementById("bench-result");
         if (resultEl) {
           resultEl.textContent = raw;
@@ -180,9 +199,42 @@ function bootEngineOnce(): Promise<void> {
 
       const initialRoom = params.get("room") ?? undefined;
       const signalingUrl = params.get("signaling") ?? undefined;
+      const provider = params.get("provider") ?? undefined;
+      const sync = params.get("sync") ?? undefined;
+      const tickRateHz = parseOptionalInt(params.get("hz"));
+      const inputDelayTicks = parseOptionalInt(params.get("delay"));
+      const predictionWindowTicks = parseOptionalInt(params.get("window"));
+      const historyWindowTicks = parseOptionalInt(params.get("history"));
+      const roomSeedOverride = parseOptionalInt(params.get("seed"));
+      const enableTelemetry = params.get("telemetry") === "1";
+      const enableShadows = params.get("shadows") === "0" ? false : undefined;
+      const enableMsaa = params.get("msaa") === "0" ? false : undefined;
 
       try {
-        start_web_app("#game-canvas", initialRoom, signalingUrl);
+        if (typeof appWebExt.start_web_app_with_config === "function") {
+          const launchConfig = {
+            canvas_selector: "#game-canvas",
+            room: initialRoom,
+            signaling_url: signalingUrl,
+            provider,
+            sync,
+            tick_rate_hz: tickRateHz,
+            input_delay_ticks: inputDelayTicks,
+            prediction_window_ticks: predictionWindowTicks,
+            history_window_ticks: historyWindowTicks,
+            room_seed_override: roomSeedOverride,
+            enable_telemetry: enableTelemetry,
+            enable_shadows: enableShadows,
+            enable_msaa: enableMsaa,
+          };
+          appWebExt.start_web_app_with_config(JSON.stringify(launchConfig));
+        } else if (provider || sync) {
+          throw new Error(
+            "This WASM build does not export start_web_app_with_config; rebuild WASM with `just wasm` or `just wasm-game-lightyear`."
+          );
+        } else {
+          appWeb.start_web_app("#game-canvas", initialRoom, signalingUrl);
+        }
       } catch (err) {
         // winit on web intentionally throws a control-flow exception to hand off the event loop.
         const msg = err instanceof Error ? err.message : String(err);
@@ -193,7 +245,7 @@ function bootEngineOnce(): Promise<void> {
 
       // Keep debug telemetry store updated at 10 Hz (game HUD itself is rendered inside Bevy via bevy_ui)
       window.setInterval(() => {
-        const raw = poll_hud_snapshot();
+        const raw = appWeb.poll_hud_snapshot();
         if (raw) {
           useHudStore.getState().setSnapshot(JSON.parse(raw) as HudSnapshot);
         }

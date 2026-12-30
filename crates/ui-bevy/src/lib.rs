@@ -564,13 +564,16 @@ fn sync_hud_text_and_roster(
         } else {
             "--"
         };
-        let sync_tag = snap.sync_status.label();
+        let sync_tag = match snap.net_provider {
+            sr2_protocol::NetProvider::Reference => snap.sync_status.label(),
+            sr2_protocol::NetProvider::Lightyear => "local",
+        };
         let conf_str = snap
             .confirmed_tick
             .map_or_else(|| "--".to_string(), |c| c.to_string());
         let mode_line = match snap.net_provider {
             sr2_protocol::NetProvider::Lightyear => format!(
-                "{}/{} ({}Hz d={} W={} H={})",
+                "{}/{} {}Hz d{} W{} H{}",
                 snap.net_provider.label(),
                 snap.net_sync_mode.label(),
                 snap.tick_rate_hz,
@@ -586,7 +589,7 @@ fn sync_hud_text_and_roster(
             ),
         };
         telemetry.0 = format!(
-            "Mode: {mode_line}\nFPS: {:.0} | Frame: {} | Peers: {}\nEpoch: {} | Calc: {} | Conf: {}\nHash: {}... [{}] | RB: {} | Ord: {}",
+            "{mode_line}\nFPS: {:.0} | Frame: {} | Peers: {}\nEpoch: {} | Calc: {} | Conf: {}\nHash {} [{}]\nRollbacks: {} | Orders: {}",
             snap.fps,
             snap.frame_count,
             snap.peer_count,

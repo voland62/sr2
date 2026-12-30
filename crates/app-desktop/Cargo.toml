@@ -4,8 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["net-reference"]
+net-reference = ["sr2-client-bevy/net-reference"]
+net-lightyear = ["sr2-client-bevy/net-lightyear"]
+
 [dependencies]
-sr2-client-bevy = { path = "../client-bevy" }
+sr2-client-bevy = { path = "../client-bevy", default-features = false }
 sr2-protocol = { path = "../protocol" }
 serde_json = { workspace = true }
 # Enable wgpu OpenGL/GLES backend on Desktop Linux (supports `-gl` / `-vk` runtime flag)
