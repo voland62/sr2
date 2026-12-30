@@ -15,6 +15,110 @@ pub type PlayerId = u64;
 pub const DEFAULT_SIGNALING_URL: &str = "ws://127.0.0.1:3536";
 /// Default room ID pre-filled in the HUD.
 pub const DEFAULT_ROOM_ID: &str = "arena-1";
+/// KP-5 approved Lightyear Rollback client simulation tick rate (Hz).
+pub const LIGHTYEAR_DEFAULT_TICK_RATE_HZ: u32 = 30;
+/// KP-5 approved Lightyear Rollback client input delay (ticks).
+pub const LIGHTYEAR_DEFAULT_INPUT_DELAY_TICKS: u16 = 1;
+/// KP-5 approved Lightyear Rollback client prediction window (ticks).
+pub const LIGHTYEAR_DEFAULT_PREDICTION_WINDOW_TICKS: u16 = 8;
+/// KP-5 approved Lightyear Rollback client state/input history window (ticks).
+pub const LIGHTYEAR_DEFAULT_HISTORY_WINDOW_TICKS: u16 = 32;
+
+/// Networking backend provider selected explicitly for the game arena.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetProvider {
+    /// Phase 1 / 1.5 reference State Sync (`ArenaNetSession` + `ArenaSim`).
+    #[default]
+    Reference,
+    /// Phase 1.6 deterministic Lightyear + Avian 3D P2P session (`LightyearAvianSession`).
+    Lightyear,
+}
+
+impl NetProvider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reference => "reference",
+            Self::Lightyear => "lightyear",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Reference => "Reference",
+            Self::Lightyear => "Lightyear",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "reference" | "ref" => Ok(Self::Reference),
+            "lightyear" | "ly" => Ok(Self::Lightyear),
+            other => Err(format!(
+                "unknown network provider '{other}' (expected 'reference' or 'lightyear')"
+            )),
+        }
+    }
+}
+
+/// Serializable networking synchronization mode for client configuration and HUD telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetSyncMode {
+    #[default]
+    StateSync,
+    Lockstep,
+    Rollback,
+}
+
+impl NetSyncMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StateSync => "state-sync",
+            Self::Lockstep => "lockstep",
+            Self::Rollback => "rollback",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::StateSync => "StateSync",
+            Self::Lockstep => "Lockstep",
+            Self::Rollback => "Rollback",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "state-sync" | "state_sync" | "statesync" => Ok(Self::StateSync),
+            "lockstep" => Ok(Self::Lockstep),
+            "rollback" => Ok(Self::Rollback),
+            other => Err(format!(
+                "unknown sync mode '{other}' (expected 'state-sync', 'lockstep', or 'rollback')"
+            )),
+        }
+    }
+}
+
+impl From<NetSyncMode> for session::SyncMode {
+    fn from(value: NetSyncMode) -> Self {
+        match value {
+            NetSyncMode::StateSync => Self::StateSync,
+            NetSyncMode::Lockstep => Self::Lockstep,
+            NetSyncMode::Rollback => Self::Rollback,
+        }
+    }
+}
+
+impl From<session::SyncMode> for NetSyncMode {
+    fn from(value: session::SyncMode) -> Self {
+        match value {
+            session::SyncMode::StateSync => Self::StateSync,
+            session::SyncMode::Lockstep => Self::Lockstep,
+            session::SyncMode::Rollback => Self::Rollback,
+        }
+    }
+}
 
 /// Distinct RGB colors assigned to player cubes (cycles cleanly if > 8 players connect).
 pub const PLAYER_COLOR_PALETTE: [[f32; 3]; 8] = [
@@ -314,9 +418,27 @@ pub struct PlatformConfig {
     pub initial_room_id: Option<String>,
     /// Matchbox WebRTC signaling server WebSocket URL.
     pub signaling_url: String,
+    /// Networking provider for the Arena scene (`Reference` by default until Task 1.6.7 acceptance).
+    pub net_provider: NetProvider,
+    /// Synchronization mode for the Arena scene (`StateSync` for Reference, `Rollback`/`Lockstep` for Lightyear).
+    pub net_sync_mode: NetSyncMode,
+    /// Local input delay in simulation ticks (Lightyear only; 0 for Reference).
+    pub input_delay_ticks: u16,
+    /// Maximum prediction window in ticks (Lightyear Rollback >= 1; Lockstep/Reference == 0).
+    pub prediction_window_ticks: u16,
+    /// Rollback/ledger state history horizon in ticks (Lightyear default 32).
+    pub history_window_ticks: u16,
+    /// Optional explicit room seed override (defaults to room-derived `fnv1a_64`).
+    pub room_seed_override: Option<u64>,
+    /// Opt-in telemetry capture flag for diagnostic / verification runs (no test-hooks needed).
+    pub enable_telemetry_capture: bool,
+    /// Optional native output path for opt-in client JSONL telemetry (`--telemetry-jsonl`).
+    pub telemetry_jsonl_path: Option<String>,
+    /// Optional native input path for opt-in JSONL `UiCommand` control stream (`--control-jsonl`).
+    pub control_jsonl_path: Option<String>,
     /// Number of dynamic cubes spawned in the Phase 0 benchmark scene.
     pub cube_count: u32,
-    /// Fixed simulation tick rate (Hz), e.g. 15 or 60.
+    /// Fixed simulation tick rate (Hz), e.g. 15, 30, or 60.
     pub tick_rate_hz: u32,
     /// Whether Rapier3D physics stepping is active (disable with `--no-physics` to isolate render).
     pub enable_physics: bool,
@@ -341,6 +463,15 @@ impl Default for PlatformConfig {
             scene_mode: AppSceneMode::Arena,
             initial_room_id: None,
             signaling_url: DEFAULT_SIGNALING_URL.to_string(),
+            net_provider: NetProvider::Reference,
+            net_sync_mode: NetSyncMode::StateSync,
+            input_delay_ticks: 0,
+            prediction_window_ticks: 0,
+            history_window_ticks: LIGHTYEAR_DEFAULT_HISTORY_WINDOW_TICKS,
+            room_seed_override: None,
+            enable_telemetry_capture: false,
+            telemetry_jsonl_path: None,
+            control_jsonl_path: None,
             cube_count: 300,
             tick_rate_hz: 15,
             enable_physics: true,
@@ -353,8 +484,92 @@ impl Default for PlatformConfig {
     }
 }
 
+impl PlatformConfig {
+    /// Applies KP-5 approved defaults when selecting the Lightyear Rollback provider explicitly.
+    pub fn apply_lightyear_rollback_defaults(&mut self) {
+        self.net_provider = NetProvider::Lightyear;
+        self.net_sync_mode = NetSyncMode::Rollback;
+        self.tick_rate_hz = LIGHTYEAR_DEFAULT_TICK_RATE_HZ;
+        self.input_delay_ticks = LIGHTYEAR_DEFAULT_INPUT_DELAY_TICKS;
+        self.prediction_window_ticks = LIGHTYEAR_DEFAULT_PREDICTION_WINDOW_TICKS;
+        self.history_window_ticks = LIGHTYEAR_DEFAULT_HISTORY_WINDOW_TICKS;
+    }
+
+    /// Strictly validates provider / sync mode / tick / window compatibility before startup.
+    /// Never silently substitutes a fallback provider or incompatible parameter.
+    pub fn validate_network_config(&self) -> Result<(), String> {
+        if self.tick_rate_hz == 0 || self.tick_rate_hz > 240 {
+            return Err(format!(
+                "invalid tick_rate_hz={} (expected 1..=240)",
+                self.tick_rate_hz
+            ));
+        }
+        match self.net_provider {
+            NetProvider::Reference => {
+                if self.net_sync_mode != NetSyncMode::StateSync {
+                    return Err(format!(
+                        "provider 'reference' supports only sync mode 'state-sync', got '{}'",
+                        self.net_sync_mode.as_str()
+                    ));
+                }
+                if self.input_delay_ticks != 0 {
+                    return Err(format!(
+                        "provider 'reference' does not support input_delay_ticks={} (must be 0)",
+                        self.input_delay_ticks
+                    ));
+                }
+                if self.prediction_window_ticks != 0 {
+                    return Err(format!(
+                        "provider 'reference' does not support prediction_window_ticks={} (must be 0)",
+                        self.prediction_window_ticks
+                    ));
+                }
+            }
+            NetProvider::Lightyear => match self.net_sync_mode {
+                NetSyncMode::StateSync => {
+                    return Err(
+                        "provider 'lightyear' does not support sync mode 'state-sync' (use 'rollback' or 'lockstep')"
+                            .to_string(),
+                    );
+                }
+                NetSyncMode::Lockstep => {
+                    if self.prediction_window_ticks != 0 {
+                        return Err(format!(
+                            "lightyear 'lockstep' requires prediction_window_ticks == 0, got {}",
+                            self.prediction_window_ticks
+                        ));
+                    }
+                }
+                NetSyncMode::Rollback => {
+                    if self.prediction_window_ticks == 0 {
+                        return Err(
+                            "lightyear 'rollback' requires prediction_window_ticks >= 1, got 0"
+                                .to_string(),
+                        );
+                    }
+                }
+            },
+        }
+        if self.net_provider == NetProvider::Lightyear {
+            if self.history_window_ticks < 16 {
+                return Err(format!(
+                    "lightyear history_window_ticks must be >= 16, got {}",
+                    self.history_window_ticks
+                ));
+            }
+            if self.history_window_ticks < self.prediction_window_ticks {
+                return Err(format!(
+                    "lightyear history_window_ticks ({}) must be >= prediction_window_ticks ({})",
+                    self.history_window_ticks, self.prediction_window_ticks
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Commands sent from any UI layer (`bevy_ui` or thin Web bridge) into the game.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UiCommand {
     SetPaused { paused: bool },
@@ -368,6 +583,10 @@ pub enum UiCommand {
     LeaveRoom,
     ToggleCameraMode,
     SetCameraMode { mode: CameraMode },
+    /// Issues a one-shot RTS MoveTo order for the local cube to world XZ coordinates.
+    IssueMoveOrder { target: [f32; 2] },
+    /// Overrides held manual movement input (cleared when `input` is `None`, returning control to keyboard).
+    SetInputOverride { input: Option<MoveInput> },
 }
 
 /// Compact HUD telemetry snapshot emitted from the game at 5-10 Hz.
@@ -417,6 +636,39 @@ pub struct HudSnapshot {
     pub sync_last_checked_tick: Option<u64>,
     #[serde(default)]
     pub players: Vec<PlayerHudInfo>,
+    #[serde(default)]
+    pub net_provider: NetProvider,
+    #[serde(default)]
+    pub net_sync_mode: NetSyncMode,
+    #[serde(default)]
+    pub input_delay_ticks: u16,
+    #[serde(default)]
+    pub prediction_window_ticks: u16,
+    #[serde(default)]
+    pub history_window_ticks: u16,
+    #[serde(default)]
+    pub session_epoch: u64,
+    #[serde(default)]
+    pub calculated_tick: u64,
+    /// `None` when unknown or for `reference/state-sync` (never synthesized).
+    #[serde(default)]
+    pub confirmed_tick: Option<u64>,
+    #[serde(default)]
+    pub extended_state_hash: Option<String>,
+    #[serde(default)]
+    pub rollback_count: u64,
+    #[serde(default)]
+    pub orders_applied_count: u64,
+    /// Rendered Bevy frames observed in the graphical client (separate from simulation ticks).
+    #[serde(default)]
+    pub frame_count: u64,
+    /// Milliseconds from scene startup to first visible rendered frame.
+    #[serde(default)]
+    pub ttff_ms: Option<f32>,
+    #[serde(default)]
+    pub local_player_id_str: Option<String>,
+    #[serde(default)]
+    pub host_player_id_str: Option<String>,
 }
 
 impl Default for HudSnapshot {
@@ -449,6 +701,21 @@ impl Default for HudSnapshot {
             sync_status: SyncStatus::Unknown,
             sync_last_checked_tick: None,
             players: Vec::new(),
+            net_provider: NetProvider::Reference,
+            net_sync_mode: NetSyncMode::StateSync,
+            input_delay_ticks: 0,
+            prediction_window_ticks: 0,
+            history_window_ticks: LIGHTYEAR_DEFAULT_HISTORY_WINDOW_TICKS,
+            session_epoch: 0,
+            calculated_tick: 0,
+            confirmed_tick: None,
+            extended_state_hash: None,
+            rollback_count: 0,
+            orders_applied_count: 0,
+            frame_count: 0,
+            ttff_ms: None,
+            local_player_id_str: None,
+            host_player_id_str: None,
         }
     }
 }
@@ -526,6 +793,18 @@ mod tests {
             UiCommand::SetCameraMode {
                 mode: CameraMode::FirstPerson,
             },
+            UiCommand::IssueMoveOrder {
+                target: [4.5, -3.25],
+            },
+            UiCommand::SetInputOverride {
+                input: Some(MoveInput {
+                    forward: 1,
+                    strafe: 0,
+                    turn: 0,
+                    world_relative: true,
+                }),
+            },
+            UiCommand::SetInputOverride { input: None },
         ];
 
         for cmd in commands {
@@ -533,6 +812,32 @@ mod tests {
             let decoded: UiCommand = serde_json::from_str(&json).expect("deserialize UiCommand");
             assert_eq!(decoded, cmd);
         }
+    }
+
+    #[test]
+    fn platform_config_network_validation_enforces_compatibility() {
+        let mut cfg = PlatformConfig::default();
+        assert!(cfg.validate_network_config().is_ok());
+
+        cfg.net_sync_mode = NetSyncMode::Rollback;
+        assert!(cfg.validate_network_config().is_err());
+
+        cfg.apply_lightyear_rollback_defaults();
+        assert_eq!(cfg.net_provider, NetProvider::Lightyear);
+        assert_eq!(cfg.net_sync_mode, NetSyncMode::Rollback);
+        assert_eq!(cfg.tick_rate_hz, 30);
+        assert_eq!(cfg.input_delay_ticks, 1);
+        assert_eq!(cfg.prediction_window_ticks, 8);
+        assert_eq!(cfg.history_window_ticks, 32);
+        assert!(cfg.validate_network_config().is_ok());
+
+        cfg.prediction_window_ticks = 0;
+        assert!(cfg.validate_network_config().is_err());
+
+        cfg.net_sync_mode = NetSyncMode::Lockstep;
+        assert!(cfg.validate_network_config().is_ok());
+        cfg.prediction_window_ticks = 4;
+        assert!(cfg.validate_network_config().is_err());
     }
 
     #[test]
@@ -631,6 +936,21 @@ mod tests {
                 is_local: true,
                 is_host: true,
             }],
+            net_provider: NetProvider::Lightyear,
+            net_sync_mode: NetSyncMode::Rollback,
+            input_delay_ticks: 1,
+            prediction_window_ticks: 8,
+            history_window_ticks: 32,
+            session_epoch: 2,
+            calculated_tick: 1000,
+            confirmed_tick: Some(998),
+            extended_state_hash: Some("cafebabe".to_string()),
+            rollback_count: 3,
+            orders_applied_count: 4,
+            frame_count: 1800,
+            ttff_ms: Some(42.5),
+            local_player_id_str: Some("1001".to_string()),
+            host_player_id_str: Some("1001".to_string()),
         };
         let json = serde_json::to_string(&snap).expect("serialize HudSnapshot");
         let decoded: HudSnapshot = serde_json::from_str(&json).expect("deserialize HudSnapshot");
@@ -640,6 +960,11 @@ mod tests {
         assert_eq!(decoded.camera_mode, CameraMode::FirstPerson);
         assert_eq!(decoded.net_state, NetConnectionState::Connected);
         assert_eq!(decoded.players.len(), 1);
+        assert_eq!(decoded.net_provider, NetProvider::Lightyear);
+        assert_eq!(decoded.net_sync_mode, NetSyncMode::Rollback);
+        assert_eq!(decoded.calculated_tick, 1000);
+        assert_eq!(decoded.confirmed_tick, Some(998));
+        assert_eq!(decoded.frame_count, 1800);
     }
 
     #[test]
