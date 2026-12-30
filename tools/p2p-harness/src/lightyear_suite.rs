@@ -4156,12 +4156,17 @@ fn evaluate_rollback_01(input: &Rollback01VerificationInput<'_>) -> Rollback01Ev
 
     // 3. Verify tick T was genuinely held AND delivered/released ONLY AFTER Peer A calculated T+2.
     let mut delivery_failures = Vec::new();
+    // A NACK names the missing tick in the opposite direction. It contains no
+    // gameplay input and cannot satisfy (or violate) the B -> A delivery gate.
+    let carries_target = |e: &FaultDeliveryEvent| {
+        matches!(e.msg_kind.as_str(), "input_batch" | "input_repair") && e.ticks.contains(&rollback_tick)
+    };
     let saw_delayed = delivery_a
         .iter()
-        .any(|e| e.action == "delayed" && e.ticks.contains(&rollback_tick));
+        .any(|e| e.action == "delayed" && carries_target(e));
     let saw_released = delivery_a
         .iter()
-        .any(|e| e.action == "released" && e.ticks.contains(&rollback_tick));
+        .any(|e| e.action == "released" && carries_target(e));
     if !saw_delayed || !saw_released {
         delivery_failures.push(format!(
             "expected delivery timeline delayed+released for tick {rollback_tick} on Peer A (delayed={saw_delayed}, released={saw_released})"
@@ -4175,7 +4180,7 @@ fn evaluate_rollback_01(input: &Rollback01VerificationInput<'_>) -> Rollback01Ev
             matches!(
                 e.action.as_str(),
                 "delivered" | "released" | "reordered_released"
-            ) && e.ticks.contains(&rollback_tick)
+            ) && carries_target(e)
         })
         .collect();
     if delivery_events_for_t.is_empty() {
@@ -4717,8 +4722,11 @@ fn run_rollback_01(
 
     let tick_rate_hz = opts.tick_rate_hz;
     let input_delay_ticks = opts.input_delay_ticks;
-    let rollback_tick = 63u64;
-    let end_tick = 120u64;
+    // Give the approach three seconds to settle before B's lunge. With two
+    // seconds (seed 54321 at 30 Hz), residual approach velocity caused a real
+    // contact even on the evade branch. Keep the same delay and post-T checks.
+    let rollback_tick = 3 * u64::from(tick_rate_hz) + 3;
+    let end_tick = rollback_tick + 57;
     let duration_ms = ((end_tick * 1000) / u64::from(tick_rate_hz.max(1))) + 12_000;
     let wait_budget = Duration::from_millis(duration_ms) + CHILD_WAIT_GRACE;
 
@@ -6244,6 +6252,18 @@ mod tests {
         let res_steps = fake_steps.eval("ROLLBACK-01");
         assert!(!res_steps.normal_passed);
         assert!(!res_steps.replay_verified);
+    }
+
+    #[test]
+    fn rollback01_repair_request_is_not_early_input_delivery() {
+        let mut fixture = SyntheticRollback01Fixture::valid();
+        let mut event = fixture.delivery_a[0].clone();
+        event.action = "delivered".into();
+        event.msg_kind = "input_nack".into();
+        fixture.delivery_a.push(event);
+        assert!(fixture.eval("ROLLBACK-01").normal_passed);
+        fixture.delivery_a.last_mut().unwrap().msg_kind = "input_repair".into();
+        assert!(!fixture.eval("ROLLBACK-01").delivery_gated_after_t_plus_2);
     }
 
     #[test]
