@@ -16,10 +16,23 @@
 - `--no-msaa` — отключает сглаживание `Msaa::Sample4` → `Msaa::Off` на 3D-камере.
 - `--no-vsync` — запрашивает `PresentMode::AutoNoVsync` вместо `AutoVsync` *(снимает лимит 60 Гц на Vulkan; на Wayland OpenGL `wgpu-hal::gles` поддерживает только `Fifo`/60 Гц)*.
 
+### Арена и сетевой режим P2P
+- `--room <ID>` — автоматический вход в WebRTC P2P-комнату при старте (динамический состав `1 → 2…6`). Без флага клиент запускается в автономном Solo-режиме без сигналинг-сервера.
+- `--signaling <URL>` — адрес Matchbox-совместимого сигналинга *(по умолчанию `ws://127.0.0.1:3536`)*.
+- `--provider <reference|lightyear>` — выбор сетевого провайдера (по умолчанию `lightyear`, исходный режим доступен через `--provider reference --sync state-sync`).
+- `--sync <state-sync|lockstep|rollback>` — режим синхронизации. При `--provider lightyear` без явного переопределения применяются утверждённые в КП-5 параметры: `rollback`, `30 Гц`, `d=1`, `W=8`, `H=32`. Несовместимые сочетания (например, `--provider lightyear --sync state-sync` или провайдер без скомпилированной фичи) завершаются с ошибкой без скрытого отката.
+- `--input-delay <T>` — задержка ввода в тиках для `lightyear` *(по умолчанию `1`)*.
+- `--prediction-window <W>` — окно прогноза в тиках *(для `rollback` по умолчанию `8`, для `lockstep` `0`)*.
+- `--history-window <H>` — глубина истории отката (по умолчанию `32` тика). Для позднего входа отдельно хранится ограниченный журнал подтверждённых команд.
+- `--room-seed <SEED>` — явный seed арены для воспроизводимых сессий.
+- `--telemetry-jsonl <PATH>` — опциональная запись телеметрии клиента (тики с повторными расчётами, коррекции, смены эпох, события приказов и задержка до обновления сцены) в JSONL.
+- `--control-jsonl <PATH>` — опциональный неблокирующий поток `UiCommand` в JSONL для автоматизированных сценариев проверки.
+
 ### Сцена и физика
-- `--cubes <N>` *(по умолчанию `300`)* — количество динамических кубов в сцене.
-- `--tick-rate <HZ>` *(по умолчанию `15`)* — частота фиксированного тика симуляции (например `15` или `60`).
-- `--no-physics` — отключает шаги Rapier3D (кубы статичны; удобно изолировать чистую стоимость рендера).
+- `--bench-cubes` — запуск legacy-сцены Phase 0 с 300 падающими кубами.
+- `--cubes <N>` *(по умолчанию `300`)* — количество динамических кубов в режиме `--bench-cubes`.
+- `--tick-rate <HZ>` *(по умолчанию `15` для `reference`, `30` для `lightyear`)* — частота фиксированного тика симуляции.
+- `--no-physics` — отключает шаги Rapier3D в `--bench-cubes` (кубы статичны; удобно изолировать чистую стоимость рендера).
 
 ### Бенчмарки и проверки
 - `--bench-frames <N>` — прогоняет `warmup + N` кадров, выводит JSON-строку `BENCH_REPORT_JSON:{...}` (`TTFF`, `avg FPS`, `1% Low FPS`, `p50/p95/p99/max ms`, `sim_tick_ms`) и завершает работу.
@@ -30,17 +43,22 @@
   - `--tick-rate <HZ>` — частота тика.
 - `-h` / `--help` — показать встроенную справку.
 
-### Управление в нативном окне
-- `WASD` / стрелки / зажатая ЛКМ или ПКМ — вращение орбитальной камеры.
-- Колесо мыши — приближение/отдаление.
-- `Space` — пауза / продолжение симуляции.
-- `R` — респавн кубов со следующим seed.
+### Управление в окне арены (Linux и Web)
+- `WASD` / стрелки — прямое движение локального куба (при активном RTS-приказе `MoveTo` немедленно отменяет приказ).
+- `ЛКМ` по полу арены в стратегическом виде (`Cam: RTS`) — отдать разовый RTS-приказ `MoveTo` к точке клика (не перехватывается при наведении на HUD и не конфликтует с орбитой камеры).
+- `Space` — локальное переключение камеры `Strategic (RTS)` ↔ `First-Person` (не влияет на симуляцию и не передаётся по сети).
+- `ПКМ` / `СКМ` + перетаскивание — вращение орбитальной камеры; колесо мыши — зум.
+- Панель `SR2 ARENA | P2P`: ввод имени комнаты, `Join`, `Solo` (выход в автономный режим), кнопка камеры и отображение режима, эпохи, рассчитанного и подтверждённого тиков (`Calc` и `Conf`), локального хэша, числа откатов и применённых приказов.
+
+*(В legacy-сцене `--bench-cubes`: `WASD`/мышь — орбита камеры, `Space` — пауза, `R` — респавн кубов.)*
 
 ### Примеры запуска
 ```bash
-just desktop                                            # Vulkan (по умолчанию)
+just desktop                                            # Vulkan, автономная арена Avian
+just desktop --room arena-1                             # Lightyear+Avian Rollback (30 Гц, d=1, W=8, H=32)
+just desktop --room arena-1 --provider reference --sync state-sync
 just desktop -gl                                        # OpenGL / EGL
-just desktop -gl --no-shadows --no-msaa                 # Плавные 60 FPS на OpenGL
+just desktop -gl --no-shadows --no-msaa                 # OpenGL без теней и MSAA
 just desktop -vk --no-shadows --no-msaa --no-vsync      # Потолок FPS на Vulkan
 just desktop -gl --cubes 1 --no-physics --bench-frames 120
 just desktop --smoke-check --ticks 1000 --cubes 300 --tick-rate 60
@@ -50,7 +68,18 @@ just desktop --smoke-check --ticks 1000 --cubes 300 --tick-rate 60
 
 ## 2. Web-клиент (`just web-dev` / `just web-preview`)
 
-Поддерживаются URL query-параметры для автоматизированных замеров детерминизма (используются в [scripts/bench-cross-browser.mjs](../scripts/bench-cross-browser.mjs)):
+Для совместной игры на одной машине запустите `just signaling 127.0.0.1:3536` и `just desktop --room arena-1` в отдельных терминалах. Соберите Web через `just wasm`, запустите `just web-dev` и добавьте `?room=arena-1` к адресу Vite. После изменения Rust-кода пересоберите WASM. На обоих пирах выберите одинаковые параметры комнаты.
+
+Параметры игровой арены в URL query:
+- `?room=<ID>` — автоподключение к комнате при загрузке.
+- `&signaling=<URL>` — адрес сигналинг-сервера *(по умолчанию `ws://127.0.0.1:3536`)*.
+- `&provider=reference|lightyear` — выбор сетевого провайдера (по умолчанию `lightyear`, для исходного режима добавьте `&provider=reference&sync=state-sync`).
+- `&sync=state-sync|lockstep|rollback` — режим синхронизации *(для `lightyear` по умолчанию `rollback`, `30 Гц`, `d=1`, `W=8`, `H=32`)*.
+- `&hz=<HZ>&delay=<T>&window=<W>&history=<H>&seed=<SEED>` — явные параметры симуляции.
+- `&shadows=0&msaa=0` — опционально отключают тени/MSAA в WebGL (аналог `--no-shadows --no-msaa` на Linux, удобно для программного SwiftShader).
+- `&telemetry=1` — включает буфер структурированной телеметрии, доступный через `window.__SR2_DEBUG__.drainTelemetry()`.
+
+Параметры для автоматизированных замеров детерминизма Phase 0 (используются в [scripts/bench-cross-browser.mjs](../scripts/bench-cross-browser.mjs)):
 - `?bench=1` — запускает headless WASM-бенчмарк без старта 3D-рендера и записывает JSON-отчёт в `#bench-result`.
 - `&ticks=1000` — число фиксированных тиков *(по умолчанию `1000`)*.
 - `&cubes=300` — число кубов *(по умолчанию `300`)*.
@@ -71,12 +100,15 @@ just test-determinism       # Уровень 2: simulation tests + wasm32 check 
 just test-e2e [ticks] [n]   # Уровень 4: сверка SHA-256 Native Linux <-> Chrome <-> Firefox
 just bench-native [frames]  # Авто-матрица GPU-замеров (-vk vs -gl)
 just bench-wasm-size        # Релизный WASM (wasm-opt -Oz) + замер raw / gzip / brotli
-just wasm                   # Сборка Web WASM (dev)
+just wasm                   # Сборка Web WASM (dev, Lightyear + Avian Rollback по умолчанию)
 just wasm-release           # Сборка Web WASM (wasm-release + wasm-opt -Oz)
-just web-dev                # Vite dev-сервер (Web-клиент)
+just web-dev                # Vite dev-сервер (Web-клиент, default pkg)
+just test-game-web-linux    # Интеграционная проверка реальных графических клиентов Web (Chrome) <-> Linux (Xvfb)
 just web-build              # TypeScript typecheck + Vite production build
 just build-web              # Полная релизная сборка Web (wasm-release + web-build)
 ```
+
+Для `just test-game-web-linux` нужны Node.js 22+, Google Chrome, Xvfb и Vulkan. В Nix-окружении стенд использует Lavapipe через `SR2_TEST_VK_ICD`. Можно указать свой ICD через `VK_DRIVER_FILES`. Тест запускает отдельный дисплей и временный профиль браузера. Команды запуска, снимки, журналы и отчёт лежат в `target/test-artifacts/p2p/kp167-*/`. Для проверки анализатора без сборки запустите `node scripts/test-game-web-linux.mjs --self-test`.
 
 [Тесты контракта сессии](../tools/session-contract/README.md) входят в `just check` и выполняются без сети и графики. Для проверки реальных WebRTC-пиров используется отдельный стенд `just test-p2p --mode process`.
 
