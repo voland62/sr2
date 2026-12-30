@@ -117,8 +117,8 @@ wasm-lightyear:
 
 # Run real graphical clients Web (Chrome WASM) <-> Native Linux (Xvfb) Lightyear+Avian Rollback verification (Task 1.6.7)
 test-game-web-linux *args="": wasm
-    CARGO_INCREMENTAL=0 cargo build --locked -p sr2-networking --bin sr2-signaling
-    CARGO_INCREMENTAL=0 cargo build --locked -p sr2-app-desktop
+    cargo build --locked -p sr2-networking --bin sr2-signaling
+    cargo build --locked -p sr2-app-desktop
     node scripts/test-game-web-linux.mjs --rebuild-web {{args}}
 
 # Run real Browser WASM <-> Native Linux Lightyear+Avian verification (collision + background tab switch)
