@@ -8,7 +8,7 @@ license.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = ["net-reference"]
+default = ["net-reference", "net-lightyear"]
 net-reference = ["sr2-client-bevy/net-reference"]
 # Phase 1.6 Web WASM build containing the Lightyear + Avian 3D P2P backend (both real graphical client and headless verification peer).
 net-lightyear = ["sr2-client-bevy/net-lightyear", "dep:sr2-networking", "sr2-networking/net-lightyear"]

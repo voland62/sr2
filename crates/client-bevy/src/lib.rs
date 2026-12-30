@@ -24,6 +24,14 @@ use arena_scene::ArenaScenePlugin;
 use bench_scene::BenchCubesPlugin;
 pub use session_adapter::ArenaSessionAdapter;
 
+/// Default for interactive clients only. Benchmark and stand-alone reference
+/// configurations keep their own tick rates and settings.
+pub const DEFAULT_ARENA_PROVIDER: sr2_protocol::NetProvider = if cfg!(feature = "net-lightyear") {
+    sr2_protocol::NetProvider::Lightyear
+} else {
+    sr2_protocol::NetProvider::Reference
+};
+
 pub(crate) const TELEMETRY_INTERVAL_SECS: f32 = 0.1; // 10 Hz HUD snapshot rate
 pub(crate) const MAX_FRAME_DT_SECS: f32 = 0.1; // Spiral-of-death cap
 const TELEMETRY_RING_CAP: usize = 8192;

@@ -7,13 +7,14 @@ use sr2_protocol::{
 };
 
 fn print_usage() {
+    let default_provider = sr2_client_bevy::DEFAULT_ARENA_PROVIDER.as_str();
     println!(
         "SR2 Clone (Linux Native)\n\
          Usage: sr2-app-desktop [OPTIONS]\n\n\
          Arena & P2P Multiplayer Options:\n\
          \x20 --room <ID>               Auto-join WebRTC P2P room on startup\n\
          \x20 --signaling <URL>         Matchbox signaling server URL (default: {DEFAULT_SIGNALING_URL})\n\
-         \x20 --provider <NAME>         Network backend: reference (default) | lightyear\n\
+         \x20 --provider <NAME>         Network backend: reference | lightyear (default {default_provider})\n\
          \x20 --sync <MODE>             Sync mode: state-sync | lockstep | rollback\n\
          \x20                           (lightyear defaults: rollback, {LIGHTYEAR_DEFAULT_TICK_RATE_HZ}Hz, d={LIGHTYEAR_DEFAULT_INPUT_DELAY_TICKS}, W={LIGHTYEAR_DEFAULT_PREDICTION_WINDOW_TICKS}, H={LIGHTYEAR_DEFAULT_HISTORY_WINDOW_TICKS})\n\
          \x20 --input-delay <T>         Input delay ticks for lightyear (default: {LIGHTYEAR_DEFAULT_INPUT_DELAY_TICKS})\n\
@@ -122,6 +123,7 @@ fn main() {
 
     let mut smoke_check = false;
     let mut smoke_ticks: u32 = 120;
+    let mut provider_explicit = false;
     let mut sync_explicit = false;
     let mut tick_rate_explicit = false;
     let mut delay_explicit = false;
@@ -149,6 +151,7 @@ fn main() {
             "--provider" => {
                 let raw = parse_string_arg(&args, &mut idx, "--provider");
                 config.net_provider = parse_provider(&raw);
+                provider_explicit = true;
             }
             "--sync" => {
                 let raw = parse_string_arg(&args, &mut idx, "--sync");
@@ -211,7 +214,10 @@ fn main() {
         idx += 1;
     }
 
-    // Apply KP-5 approved Rollback integration defaults whenever `--provider lightyear` is chosen
+    if !provider_explicit && !smoke_check && config.scene_mode == AppSceneMode::Arena {
+        config.net_provider = sr2_client_bevy::DEFAULT_ARENA_PROVIDER;
+    }
+    // Apply the arena defaults for the selected backend
     // without overriding individual sync parameters.
     if config.net_provider == NetProvider::Lightyear {
         if !sync_explicit {

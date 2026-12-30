@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["net-reference"]
+default = ["net-reference", "net-lightyear"]
 net-reference = ["sr2-client-bevy/net-reference"]
 net-lightyear = ["sr2-client-bevy/net-lightyear"]
 

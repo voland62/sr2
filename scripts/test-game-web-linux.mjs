@@ -2,7 +2,7 @@
 // Phase 1.6 Task 1.6.7 — Real Graphical Game Clients Verification:
 //   Web (real Chrome + real apps/game-client HTML/canvas + Lightyear+Avian WASM)
 //   <->
-//   Native Linux (real sr2-app-desktop inside isolated Xvfb + software OpenGL)
+//   Native Linux (real sr2-app-desktop inside isolated Xvfb + software Vulkan)
 //   over loopback sr2-signaling + dual-channel Matchbox WebRTC (ch0 + ch1).
 //
 // Constraints enforced:
@@ -25,7 +25,7 @@ import { spawn, spawnSync } from "node:child_process";
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const signalingBin = path.resolve(repoRoot, "target/debug/sr2-signaling");
 const desktopBin = path.resolve(repoRoot, "target/debug/sr2-app-desktop");
-const wasmGamePkgDir = path.resolve(repoRoot, "target/wasm-game-lightyear-pkg");
+const wasmGamePkgDir = path.resolve(repoRoot, "crates/app-web/pkg");
 const webDistDir = path.resolve(repoRoot, "target/web-game-lightyear-dist");
 
 const MIME = {
@@ -183,7 +183,7 @@ function spawnSignalingServer() {
 function ensureWebDistBuilt(forceRebuild) {
   if (!fs.existsSync(path.join(wasmGamePkgDir, "sr2_app_web.js"))) {
     throw new Error(
-      `Missing WASM game package at ${wasmGamePkgDir}. Run 'just wasm-game-lightyear' first.`
+      `Missing WASM game package at ${wasmGamePkgDir}. Run 'just wasm' first.`
     );
   }
   const wasmMtime = fs.statSync(path.join(wasmGamePkgDir, "sr2_app_web_bg.wasm")).mtimeMs;
@@ -208,10 +208,6 @@ function ensureWebDistBuilt(forceRebuild) {
     ],
     {
       cwd: repoRoot,
-      env: {
-        ...process.env,
-        SR2_APP_WEB_PKG: wasmGamePkgDir,
-      },
       encoding: "utf8",
     }
   );
@@ -230,7 +226,7 @@ function startStaticDistServer(rootDir) {
       relPath = "/index.html";
     }
     const targetPath = path.resolve(rootDir, `.${relPath}`);
-    if (!targetPath.startsWith(rootDir) || !fs.existsSync(targetPath) || fs.statSync(targetPath).isDirectory()) {
+    if (!targetPath.startsWith(rootDir + path.sep) || !fs.existsSync(targetPath) || fs.statSync(targetPath).isDirectory()) {
       res.writeHead(404);
       res.end("Not found");
       return;
@@ -490,16 +486,12 @@ export function verifySharedEpochs(linuxEvents, webEvents) {
           maxConfirmed: 0,
           replayRecords: 0,
           playerCounts: new Set(),
-          maxContactTicks: 0,
         });
       }
       const bucket = byEpoch.get(epoch);
       if (rec.is_replay) bucket.replayRecords += 1;
       const players = rec.snapshot?.players ?? rec.players ?? [];
       if (Array.isArray(players)) bucket.playerCounts.add(players.length);
-      if (typeof rec.unit_contact_ticks === "number" && rec.unit_contact_ticks > bucket.maxContactTicks) {
-        bucket.maxContactTicks = rec.unit_contact_ticks;
-      }
       // Later emission for the same (epoch, tick) supersedes earlier provisional/pre-replay versions.
       bucket.finalByTick.set(tick, rec);
       if (typeof rec.confirmed_tick === "number" && rec.confirmed_tick > bucket.maxConfirmed) {
@@ -789,7 +781,21 @@ function runSelfTest() {
   const rDup = verifySharedEpochs(dupOrderLinux, dupOrderWeb);
   assert.equal(rDup.ok, false, "Expected duplicate OrderApplied to FAIL");
 
-  console.log("test-game-web-linux --self-test: PASS (4/4 verifier checks passed)");
+  const soloA = mkTick(3, 1, "solo-a", "ext-a");
+  const soloB = mkTick(3, 55, "solo-b", "ext-b");
+  soloA.record.players.pop();
+  soloB.record.players.shift();
+  assert.deepEqual(verifySharedEpochs([...goodLinux, soloA], [...goodWeb, soloB]).sharedEpochs, [2, 4]);
+  const speculative = mkTick(2, 2, "predicted", "predicted");
+  speculative.record.unit_contact_ticks = 1;
+  const replay = verifySharedEpochs([speculative, ...goodLinux], [speculative, ...goodWeb]);
+  assert.equal(replay.maxContactTicksLinux, 0);
+  assert.equal(replay.maxContactTicksWeb, 0);
+  const missingFirst = goodWeb.slice(1);
+  assert.equal(verifySharedEpochs(goodLinux, missingFirst).ok, false);
+  const missingExt = mkTick(2, 1, "same", "");
+  assert.equal(verifySharedEpochs([missingExt], [missingExt]).ok, false);
+  console.log("test-game-web-linux --self-test: PASS (8/8 verifier checks passed)");
 }
 
 async function waitForCondition(label, timeoutMs, fn, intervalMs = 100) {
@@ -892,9 +898,16 @@ async function main() {
     const webUrl =
       `http://127.0.0.1:${webServer.port}/?room=${encodeURIComponent(roomId)}` +
       `&signaling=${encodeURIComponent(signaling.url)}` +
-      `&provider=lightyear&sync=rollback&seed=${opts.seed}&telemetry=1&shadows=0&msaa=0`;
+      `&seed=${opts.seed}&telemetry=1&shadows=0&msaa=0`;
 
-    // 1. Launch real native Linux graphical client in isolated Xvfb (software OpenGL)
+    const desktopArgs = [
+      "-vk", "--no-shadows", "--no-msaa", "--room", roomId, "--signaling", signaling.url,
+      "--room-seed", String(opts.seed), "--telemetry-jsonl", linuxTelemetryPath, "--control-jsonl", linuxControlPath,
+    ];
+    fs.writeFileSync(path.join(runDir, "launch.json"), JSON.stringify({
+      argv: process.argv.slice(1), url: webUrl, roomId, seed: opts.seed, desktop: [desktopBin, ...desktopArgs],
+    }, null, 2));
+    // 1. Launch real native Linux graphical client in isolated Xvfb (software Vulkan)
     const linuxEnv = {
       ...process.env,
       DISPLAY: xvfb.display,
@@ -905,34 +918,15 @@ async function main() {
     };
     delete linuxEnv.WAYLAND_DISPLAY;
     delete linuxEnv.WAYLAND_SOCKET;
-    linuxEnv.LP_NUM_THREADS="2";
+    linuxEnv.LP_NUM_THREADS = "2";
+    if (!linuxEnv.VK_DRIVER_FILES && process.env.SR2_TEST_VK_ICD) {
+      linuxEnv.VK_DRIVER_FILES = process.env.SR2_TEST_VK_ICD;
+    }
 
-    linuxChild = spawn(
-      desktopBin,
-      [
-        "-vk",
-        "--no-shadows",
-        "--no-msaa",
-        "--provider",
-        "lightyear",
-        "--sync",
-        "rollback",
-        "--room",
-        roomId,
-        "--signaling",
-        signaling.url,
-        "--room-seed",
-        String(opts.seed),
-        "--telemetry-jsonl",
-        linuxTelemetryPath,
-        "--control-jsonl",
-        linuxControlPath,
-      ],
-      {
-        env: linuxEnv,
-        stdio: ["ignore", "pipe", "pipe"],
-      }
-    );
+    linuxChild = spawn(desktopBin, desktopArgs, {
+      env: linuxEnv,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
 
     linuxChild.stdout.on("data", (c) => {
       linuxStdout += c.toString("utf8");
@@ -1129,18 +1123,19 @@ async function main() {
         await drainWebTelemetry();
         const recs = extractTickRecords(webEvents).filter((r) => r.epoch === initialSharedEpoch);
         if (recs.length === 0) return null;
-        for (let i = recs.length - 1; i >= Math.max(0, recs.length - 30); i -= 1) {
-          const ps = recs[i].snapshot?.players ?? recs[i].players ?? [];
-          if (ps.length === 2) {
-            const dist = Math.hypot(ps[0].position[0] - ps[1].position[0], ps[0].position[2] - ps[1].position[2]);
-            if ((recs[i].unit_contact_ticks ?? 0) > 0 && dist < 2.2) {
-              return {
-                tick: recs[i].gameplay_tick ?? recs[i].tick,
-                dist,
-                unit_contact_ticks: recs[i].unit_contact_ticks ?? 0,
-              };
-            }
-          }
+        // An apparent contact can disappear during replay. Wait for Avian on BOTH
+        // final, confirmed timelines before releasing movement keys.
+        const linux = readJsonlEvents(linuxTelemetryPath);
+        const confirmed = Math.min(latestHudFromEvents(linux)?.confirmed_tick ?? 0,
+          latestHudFromEvents(webEvents)?.confirmed_tick ?? 0);
+        const remote = new Map(extractTickRecords(linux).filter(r => r.epoch === initialSharedEpoch)
+          .map(r => [r.gameplay_tick, r]));
+        for (const [tick, rec] of new Map(recs.map(r => [r.gameplay_tick, r]))) {
+          if (tick > confirmed || !(rec.unit_contact_ticks > 0) ||
+              remote.get(tick)?.unit_contact_ticks !== rec.unit_contact_ticks) continue;
+          const [a, b] = rec.snapshot.players;
+          const dist = Math.hypot(a.position[0] - b.position[0], a.position[2] - b.position[2]);
+          if (dist < 2.2) return { tick, dist, unit_contact_ticks: rec.unit_contact_ticks };
         }
         const curPlayers = recs[recs.length - 1].snapshot?.players ?? recs[recs.length - 1].players ?? [];
         if (curPlayers.length === 2) {
@@ -1370,17 +1365,9 @@ async function main() {
 
     const finalWebHud = await pageCdp.evalJson(`window.__SR2_DEBUG__.getSnapshot()`);
 
-    // Gracefully stop Linux client so its BufWriter flushes all JSONL lines
+    // Each Linux record is flushed synchronously before the next update.
     await stopChild(linuxChild, false);
-    fs.writeFileSync(linuxStdoutPath, linuxStdout, "utf8");
-    fs.writeFileSync(linuxStderrPath, linuxStderr, "utf8");
 
-    // Persist Chrome telemetry as JSONL
-    fs.writeFileSync(
-      webTelemetryPath,
-      webEvents.map((e) => JSON.stringify(e)).join("\n") + "\n",
-      "utf8"
-    );
 
     const linuxEvents = readJsonlEvents(linuxTelemetryPath);
     const finalLinuxHud = latestHudFromEvents(linuxEvents);
@@ -1479,7 +1466,7 @@ async function main() {
   } finally {
     fs.writeFileSync(linuxStdoutPath, linuxStdout);
     fs.writeFileSync(linuxStderrPath, linuxStderr);
-    fs.writeFileSync(webTelemetryPath,webEvents.map(e=>JSON.stringify(e)).join("\n")+"\n");
+    fs.writeFileSync(webTelemetryPath, webEvents.map(e => JSON.stringify(e)).join("\n") + "\n");
     if (pageCdp) pageCdp.close();
     if (browserCdp) browserCdp.close();
     if (chrome) await chrome.cleanup();

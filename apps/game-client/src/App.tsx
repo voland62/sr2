@@ -230,7 +230,7 @@ function bootEngineOnce(): Promise<void> {
           appWebExt.start_web_app_with_config(JSON.stringify(launchConfig));
         } else if (provider || sync) {
           throw new Error(
-            "This WASM build does not export start_web_app_with_config; rebuild WASM with `just wasm` or `just wasm-game-lightyear`."
+            "This WASM build does not export start_web_app_with_config; rebuild WASM with `just wasm`."
           );
         } else {
           appWeb.start_web_app("#game-canvas", initialRoom, signalingUrl);

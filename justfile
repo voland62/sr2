@@ -95,10 +95,6 @@ desktop-smoke ticks="120":
 desktop *args="":
     cargo run -p sr2-app-desktop -- {{args}}
 
-# Run native Linux graphical Bevy client with Lightyear + Avian Rollback enabled (30 Hz, d=1, W=8, H=32)
-desktop-lightyear *args="":
-    CARGO_INCREMENTAL=0 cargo run --locked -p sr2-app-desktop --features net-reference,net-lightyear -- --provider lightyear {{args}}
-
 # --- P2P WebRTC Signaling ---
 
 # Start local Matchbox-compatible signaling server for WebRTC P2P rooms (default ws://127.0.0.1:3536)
@@ -119,19 +115,11 @@ wasm:
 wasm-lightyear:
     CARGO_INCREMENTAL=0 wasm-pack build crates/app-web --target web --dev --out-dir ../../target/wasm-lightyear-pkg --out-name sr2_app_web_lightyear -- --locked --features net-lightyear
 
-# Build Web WASM game-client package with both Reference and Lightyear+Avian backends into target/wasm-game-lightyear-pkg
-wasm-game-lightyear:
-    CARGO_INCREMENTAL=0 wasm-pack build crates/app-web --target web --dev --out-dir ../../target/wasm-game-lightyear-pkg --out-name sr2_app_web -- --locked --features net-reference,net-lightyear
-
-# Start Vite dev server for Web game client pointed at target/wasm-game-lightyear-pkg
-web-dev-lightyear:
-    SR2_APP_WEB_PKG=target/wasm-game-lightyear-pkg pnpm --filter @sr2/game-client dev
-
 # Run real graphical clients Web (Chrome WASM) <-> Native Linux (Xvfb) Lightyear+Avian Rollback verification (Task 1.6.7)
-test-game-web-linux *args="": wasm-game-lightyear
+test-game-web-linux *args="": wasm
     CARGO_INCREMENTAL=0 cargo build --locked -p sr2-networking --bin sr2-signaling
-    CARGO_INCREMENTAL=0 cargo build --locked -p sr2-app-desktop --features net-reference,net-lightyear
-    node scripts/test-game-web-linux.mjs {{args}}
+    CARGO_INCREMENTAL=0 cargo build --locked -p sr2-app-desktop
+    node scripts/test-game-web-linux.mjs --rebuild-web {{args}}
 
 # Run real Browser WASM <-> Native Linux Lightyear+Avian verification (collision + background tab switch)
 test-web-lightyear *args="": wasm-lightyear

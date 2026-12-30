@@ -41,6 +41,7 @@
           # --- VCS & Build ---
           git
           just
+          xorg-server  # Xvfb for the isolated graphical Web ↔ Linux test
           gnumake
           pkg-config
           clang
@@ -59,6 +60,8 @@
           bashInteractive
         ] ++ nativeLibs;
 
+        # Applied only to the isolated test process. The normal desktop keeps its own driver.
+        SR2_TEST_VK_ICD = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json";
         LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath nativeLibs;
 
         shellHook = ''

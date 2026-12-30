@@ -92,7 +92,7 @@ pub fn start_web_app(
     signaling_url: Option<String>,
 ) {
     let bridge = web_bridge().clone();
-    let config = PlatformConfig {
+    let mut config = PlatformConfig {
         title: "SR2 Clone (Web)".to_string(),
         canvas_selector: Some(canvas_selector),
         render_backend: RenderBackend::Auto,
@@ -103,6 +103,9 @@ pub fn start_web_app(
             .unwrap_or_else(|| DEFAULT_SIGNALING_URL.to_string()),
         ..PlatformConfig::default()
     };
+    if sr2_client_bevy::DEFAULT_ARENA_PROVIDER == NetProvider::Lightyear {
+        config.apply_lightyear_rollback_defaults();
+    }
     sr2_client_bevy::build_app(config, bridge).run();
 }
 
@@ -131,6 +134,7 @@ pub fn start_web_app_with_config(config_json: String) -> Result<(), JsValue> {
             .signaling_url
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_SIGNALING_URL.to_string()),
+        net_provider: sr2_client_bevy::DEFAULT_ARENA_PROVIDER,
         room_seed_override: launch.room_seed_override,
         enable_telemetry_capture: launch.enable_telemetry.unwrap_or(false),
         enable_shadows: launch.enable_shadows.unwrap_or(true),
