@@ -916,6 +916,8 @@ pub struct LightyearAvianSession {
     state: SessionState,
     room_id: String,
     epoch: u64,
+    is_offline_solo: bool,
+    last_step_ms: f32,
     last_error: Option<String>,
     transport: Option<MatchboxP2PTransport>,
     app: Option<App>,
@@ -1021,6 +1023,8 @@ impl LightyearAvianSession {
             state: SessionState::Idle,
             room_id: String::new(),
             epoch: 0,
+            is_offline_solo: false,
+            last_step_ms: 0.0,
             last_error: None,
             transport: None,
             app: None,
@@ -1109,6 +1113,97 @@ impl LightyearAvianSession {
 
     pub fn config(&self) -> &LightyearSessionConfig {
         &self.config
+    }
+
+    /// Returns `true` when running offline Solo mode (single Avian 3D world, no signaling/WebRTC).
+    pub fn is_offline_solo(&self) -> bool {
+        self.is_offline_solo
+    }
+
+    /// Active room identifier (empty when `Idle`).
+    pub fn room_id(&self) -> &str {
+        &self.room_id
+    }
+
+    /// Configured signaling server URL.
+    pub fn signaling_url(&self) -> &str {
+        &self.config.signaling_url
+    }
+
+    /// Updates signaling URL for the next `join()` call.
+    pub fn set_signaling_url(&mut self, signaling_url: impl Into<String>) {
+        let trimmed = signaling_url.into().trim().to_string();
+        if !trimmed.is_empty() {
+            self.config.signaling_url = trimmed;
+        }
+    }
+
+    /// Updates configured simulation tick rate (takes effect on next solo/room start).
+    pub fn set_tick_rate_hz(&mut self, tick_rate_hz: u32) {
+        self.config.tick_rate_hz = tick_rate_hz.clamp(1, 240);
+    }
+
+    /// Fractional fixed-step accumulator in `0.0..=1.0` for smooth visual interpolation.
+    pub fn render_alpha(&self) -> f32 {
+        let fixed = self.fixed_tick_duration().as_secs_f32();
+        if fixed <= f32::EPSILON {
+            0.0
+        } else {
+            (self.lockstep_accumulator.as_secs_f32() / fixed).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Last measured simulation step time in milliseconds.
+    pub fn last_step_ms(&self) -> f32 {
+        self.last_step_ms
+    }
+
+    /// Latest cached canonical state hash while `Ready`.
+    pub fn state_hash(&self) -> Option<&str> {
+        (self.state == SessionState::Ready)
+            .then_some(self.cached_state_hash.as_deref())
+            .flatten()
+    }
+
+    /// Latest cached extended canonical state hash while `Ready`.
+    pub fn extended_state_hash(&self) -> Option<&str> {
+        (self.state == SessionState::Ready)
+            .then_some(self.cached_extended_state_hash.as_deref())
+            .flatten()
+    }
+
+    /// Starts an offline Solo session on the single Avian 3D world without connecting to signaling.
+    ///
+    /// Used when launching the graphical client without `--room` or returning to Solo via `LeaveRoom`.
+    pub fn start_offline_solo(&mut self, room: &str) -> Result<(), SessionError> {
+        if self.state != SessionState::Idle {
+            self.leave();
+        }
+        self.config.validate()?;
+        self.reset_internal_state();
+        self.epoch += 1;
+        let trimmed = room.trim();
+        self.room_id = if trimmed.is_empty() {
+            sr2_protocol::DEFAULT_ROOM_ID.to_string()
+        } else {
+            trimmed.to_string()
+        };
+        self.is_offline_solo = true;
+        self.transport = None;
+        self.local_player_id = Some(self.config.player_id_override.unwrap_or(0x5010_0001));
+        let now = Instant::now();
+        self.connect_started_at = Some(now);
+        self.last_poll_at = Some(now);
+        self.start_solo_dynamic_epoch(
+            self.epoch,
+            None,
+            "offline_solo",
+            Vec::new(),
+            None,
+            Vec::new(),
+            now,
+        );
+        Ok(())
     }
 
     /// Fixed-roster comparison only. Submit at the original wall-clock instant,
@@ -1671,6 +1766,8 @@ impl LightyearAvianSession {
     }
 
     fn reset_internal_state(&mut self) {
+        self.is_offline_solo = false;
+        self.last_step_ms = 0.0;
         self.transport = None;
         self.app = None;
         self.connect_started_at = None;
@@ -2411,31 +2508,50 @@ impl LightyearAvianSession {
         if self.config.dynamic_membership && self.late_join_client.is_some() {
             return self.try_advance_late_join_client();
         }
-        // Dynamic solo start (e.g., NET-02 peer 1 starting with expected_peers == 1).
-        // Wait a discovery grace window (900ms after LocalAssigned) and ensure 0 peers are
-        // connected so a peer joining an already-running room has time to finish WebRTC ICE+DTLS
-        // and receive Hello(in_progress_epoch) instead of splitting into a solo epoch.
-        if self.config.dynamic_membership
-            && self.config.expected_peers == 1
-            && self.remote_hellos.is_empty()
-        {
-            if self.transport.as_ref().is_some_and(|t| t.peer_count() == 0)
-                && self
-                    .local_assigned_at
-                    .is_some_and(|at| Instant::now().saturating_duration_since(at) >= Duration::from_millis(900))
-            {
-                let started = self.connect_started_at.unwrap_or_else(Instant::now);
-                self.start_solo_dynamic_epoch(
-                    self.epoch,
-                    None,
-                    "initial_start",
-                    Vec::new(),
-                    None,
-                    Vec::new(),
-                    started,
-                );
+        // Dynamic open-room bootstrap (`expected_peers == 1`, e.g., game clients or NET-02).
+        // Wait a discovery grace window (900ms after LocalAssigned) so a newcomer joining an
+        // already-running room has time to complete WebRTC ICE+DTLS and receive
+        // `Hello(in_progress_epoch)` instead of splitting into a solo epoch.
+        // If multiple peers arrive simultaneously at room creation (all advertising
+        // `in_progress_epoch: None`), ONLY the deterministically unique minimum `PlayerId`
+        // bootstraps Epoch 1 via `start_solo_dynamic_epoch` and immediately announces
+        // `in_progress_epoch: Some(1)` so all peers converge smoothly into Epoch 2 without races.
+        if self.config.dynamic_membership && self.config.expected_peers == 1 {
+            let grace_elapsed = self.local_assigned_at.is_some_and(|at| {
+                Instant::now().saturating_duration_since(at) >= Duration::from_millis(900)
+            });
+            let transport_peers = self.transport.as_ref().map_or(0, |t| t.peer_count());
+            let any_active_room = self
+                .remote_hellos
+                .values()
+                .any(|h| h.in_progress_epoch.is_some());
+
+            if grace_elapsed && !any_active_room {
+                let solo_empty = transport_peers == 0 && self.remote_hellos.is_empty();
+                let simultaneous_leader = !self.remote_hellos.is_empty()
+                    && self.remote_hellos.len() >= transport_peers
+                    && self
+                        .remote_hellos
+                        .keys()
+                        .all(|&remote_id| local_id < remote_id);
+                if solo_empty || simultaneous_leader {
+                    let started = self.connect_started_at.unwrap_or_else(Instant::now);
+                    self.start_solo_dynamic_epoch(
+                        self.epoch,
+                        None,
+                        if solo_empty {
+                            "initial_start"
+                        } else {
+                            "simultaneous_dynamic_bootstrap"
+                        },
+                        Vec::new(),
+                        None,
+                        Vec::new(),
+                        started,
+                    );
+                }
             }
-            // Never fall through into multi-peer P2PStart with 0 remote links!
+            // Never fall through into fixed-roster multi-peer P2PStart with expected_peers == 1!
             return Ok(());
         }
 
@@ -3864,7 +3980,9 @@ impl GameSession for LightyearAvianSession {
                 if let Some(inputs_by_player) = maybe_inputs {
                     self.close_lockstep_pause(Instant::now());
                     self.lockstep_accumulator -= fixed_dt;
+                    let t_step = Instant::now();
                     self.execute_admitted_lockstep_tick(next_tick, inputs_by_player);
+                    self.last_step_ms = t_step.elapsed().as_secs_f32() * 1000.0;
                 } else {
                     let missing = self
                         .lockstep_ledger
@@ -3934,7 +4052,9 @@ impl GameSession for LightyearAvianSession {
 
             self.close_lockstep_pause(Instant::now());
             self.lockstep_accumulator -= fixed_dt;
+            let t_step = Instant::now();
             self.execute_forward_rollback_tick(next_tick)?;
+            self.last_step_ms = t_step.elapsed().as_secs_f32() * 1000.0;
         }
 
         self.refresh_ready_state()?;
@@ -6028,5 +6148,114 @@ mod tests {
             canonical_extended_snapshot_hash_hex(&project_extended_arena_snapshot(golden_keep.world_mut(), 10)),
             "case 2 extended_state_hash must match golden after cancelling speculative spawn+despawn"
         );
+    }
+
+    #[test]
+    fn offline_solo_and_simultaneous_dynamic_open_room_join_leave_rejoin() {
+        // 1. Offline Solo without signaling server (single Avian 3D world, WASD + RTS + cancel).
+        let mut solo = LightyearAvianSession::new(LightyearSessionConfig {
+            sync_mode: SyncMode::Rollback,
+            tick_rate_hz: 30,
+            expected_peers: 1,
+            input_delay_ticks: 1,
+            prediction_window_ticks: 8,
+            state_history_ticks: 32,
+            dynamic_membership: true,
+            ..Default::default()
+        });
+        solo.start_offline_solo("arena-solo").expect("start offline solo");
+        assert!(solo.is_offline_solo());
+        assert_eq!(solo.state(), SessionState::Ready);
+        let p0 = solo.snapshot().expect("solo snapshot").players[0].position;
+
+        solo.submit(Command::MoveOrder {
+            id: 11,
+            target: [10.0, 0.0],
+        })
+        .expect("submit solo MoveOrder");
+        for _ in 0..8 {
+            solo.poll().expect("solo poll");
+            solo.advance(Duration::from_millis(34)).expect("solo advance");
+        }
+        let p1 = solo.snapshot().expect("solo snapshot after rts").players[0].clone();
+        assert_eq!(p1.move_target, Some([10.0, 0.0]));
+        assert!(
+            ((p1.position[0] - p0[0]).hypot(p1.position[2] - p0[2])) > 0.05,
+            "solo Avian cube must move toward RTS target"
+        );
+        let evs = solo.drain_events();
+        assert_eq!(evs.len(), 1);
+        assert!(matches!(evs[0], GameEvent::OrderApplied { id: 11, .. }));
+
+        // Cancel RTS via manual WASD input.
+        solo.submit(Command::Input(MoveInput {
+            forward: -1,
+            strafe: 0,
+            turn: 0,
+            world_relative: true,
+        }))
+        .expect("cancel rts with WASD");
+        for _ in 0..4 {
+            solo.advance(Duration::from_millis(34)).expect("advance cancel");
+        }
+        assert_eq!(
+            solo.snapshot().expect("after cancel").players[0].move_target,
+            None,
+            "manual WASD input must cancel RTS MoveTo in offline solo"
+        );
+        let prog = solo.progress().expect("solo progress");
+        assert_eq!(prog.confirmed, Some(prog.calculated));
+
+        // 2. Simultaneous dynamic open-room join (both peers expected_peers == 1, no fixed wait).
+        let addr = spawn_signaling_server("127.0.0.1:0").expect("spawn signaling");
+        let url = format!("ws://{addr}");
+        let make_cfg = || LightyearSessionConfig {
+            signaling_url: url.clone(),
+            sync_mode: SyncMode::Rollback,
+            tick_rate_hz: 30,
+            expected_peers: 1,
+            input_delay_ticks: 1,
+            prediction_window_ticks: 8,
+            state_history_ticks: 32,
+            dynamic_membership: true,
+            handshake_timeout: Duration::from_secs(12),
+            ..Default::default()
+        };
+        let mut a = LightyearAvianSession::new(make_cfg());
+        let mut b = LightyearAvianSession::new(make_cfg());
+        a.join("open-room-167").expect("a join");
+        b.join("open-room-167").expect("b join");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
+        let mut both_two_players = false;
+        while std::time::Instant::now() < deadline {
+            a.poll().expect("a poll");
+            b.poll().expect("b poll");
+            if a.state() == SessionState::Ready {
+                a.advance(Duration::from_millis(33)).expect("a adv");
+            }
+            if b.state() == SessionState::Ready {
+                b.advance(Duration::from_millis(33)).expect("b adv");
+            }
+            if a.state() == SessionState::Ready
+                && b.state() == SessionState::Ready
+                && a.snapshot().is_some_and(|s| s.players.len() == 2)
+                && b.snapshot().is_some_and(|s| s.players.len() == 2)
+                && a.progress().and_then(|p| p.confirmed).unwrap_or(0) >= 10
+                && b.progress().and_then(|p| p.confirmed).unwrap_or(0) >= 10
+            {
+                both_two_players = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            both_two_players,
+            "simultaneous dynamic open-room peers must converge to 2-player roster (a={:?}, b={:?})",
+            a.diagnostics(),
+            b.diagnostics()
+        );
+        a.leave();
+        b.leave();
     }
 }

@@ -1,9 +1,13 @@
 #[cfg(any(test, feature = "test-hooks"))]
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 #[cfg(any(test, feature = "test-hooks"))]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
+use sr2_protocol::session::{
+    Capabilities, Command, GameEvent, GameSession, Progress, SessionError, SessionState, SyncMode,
+};
 use sr2_protocol::{
     ArenaSnapshot, DEFAULT_ROOM_ID, MoveInput, NetConnectionState, NetMessage, PlayerCubeState,
     PlayerId, SignalingStatus, SyncDiagnostics, SyncStatus,
@@ -268,6 +272,9 @@ pub struct ArenaNetSession {
     net_heartbeat_timer: f32,
     last_sent_input: MoveInput,
     last_hash_check_tick: u64,
+    cached_snapshot: ArenaSnapshot,
+    pending_game_events: Vec<GameEvent>,
+    contract_idle: bool,
     #[cfg(any(test, feature = "test-hooks"))]
     test_impairment: Option<ReferenceAppImpairment>,
 }
@@ -288,6 +295,7 @@ impl ArenaNetSession {
         let mut sim = ArenaSim::for_room(tick_rate_hz, &clean_room);
         sim.spawn_player(SOLO_PLAYER_ID);
         let prev_players = sim.players().clone();
+        let cached_snapshot = sim.to_snapshot();
 
         Self {
             sim,
@@ -322,6 +330,9 @@ impl ArenaNetSession {
             net_heartbeat_timer: 0.0,
             last_sent_input: MoveInput::default(),
             last_hash_check_tick: 0,
+            cached_snapshot,
+            pending_game_events: Vec::new(),
+            contract_idle: false,
             #[cfg(any(test, feature = "test-hooks"))]
             test_impairment: None,
         }
@@ -422,6 +433,9 @@ impl ArenaNetSession {
         self.last_tick_ms = 0.0;
         self.net_heartbeat_timer = 0.0;
         self.last_sent_input = MoveInput::default();
+        self.pending_game_events.clear();
+        self.contract_idle = false;
+        self.cached_snapshot = self.sim.to_snapshot();
         self.net = Some(NetRoomClient::connect(&clean_sig, &clean_room));
         self.reset_sync_state_for_session();
     }
@@ -443,7 +457,23 @@ impl ArenaNetSession {
         self.last_tick_ms = 0.0;
         self.net_heartbeat_timer = 0.0;
         self.last_sent_input = MoveInput::default();
+        self.pending_game_events.clear();
+        self.contract_idle = false;
+        self.cached_snapshot = self.sim.to_snapshot();
         self.reset_sync_state_for_session();
+    }
+
+    /// Updates the signaling URL used for future room joins.
+    pub fn set_signaling_url(&mut self, signaling_url: impl Into<String>) {
+        let trimmed = signaling_url.into().trim().to_string();
+        if !trimmed.is_empty() {
+            self.signaling_url = trimmed;
+        }
+    }
+
+    /// Last measured simulation step time in milliseconds.
+    pub fn last_tick_ms(&self) -> f32 {
+        self.last_tick_ms
     }
 
     /// Updates the simulation tick rate (Hz) and resets the fixed-step accumulator.
@@ -478,7 +508,9 @@ impl ArenaNetSession {
         } else {
             events
         };
-        self.apply_net_events(prev_host, events)
+        let res = self.apply_net_events(prev_host, events);
+        self.cached_snapshot = self.sim.to_snapshot();
+        res
     }
 
     fn apply_net_events(
@@ -1137,6 +1169,7 @@ impl ArenaNetSession {
 
         let tick = self.sim.tick;
         let state_hash = self.sim.state_hash_hex();
+        self.cached_snapshot = self.sim.to_snapshot();
         self.record_local_hash(tick, state_hash.clone());
 
         let mut events = self.drain_pending_checks_at_current_tick();
@@ -1488,8 +1521,183 @@ impl ArenaNetSession {
     }
 }
 
+impl GameSession for ArenaNetSession {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            mode: SyncMode::StateSync,
+            late_join: true,
+            host_migration: true,
+        }
+    }
+
+    fn state(&self) -> SessionState {
+        if self.contract_idle {
+            return SessionState::Idle;
+        }
+        match self.net_state() {
+            NetConnectionState::Solo => {
+                if self.local_player_id.is_some() {
+                    SessionState::Ready
+                } else {
+                    SessionState::Idle
+                }
+            }
+            NetConnectionState::Connecting => SessionState::Connecting,
+            NetConnectionState::Connected => {
+                if self.local_player_id.is_some() {
+                    SessionState::Ready
+                } else {
+                    SessionState::Connecting
+                }
+            }
+            NetConnectionState::Error => SessionState::Failed,
+        }
+    }
+
+    fn join(&mut self, room: &str) -> Result<(), SessionError> {
+        if self.state() != SessionState::Idle && self.state() != SessionState::Failed {
+            return Err(SessionError::AlreadyJoined);
+        }
+        let sig = self.signaling_url.clone();
+        self.join_room(room, sig);
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        if let (Some(net), Some(local_id)) = (self.net.as_mut(), self.local_player_id) {
+            net.broadcast(&NetMessage::PlayerLeft {
+                player_id: local_id,
+            });
+        }
+        self.net = None;
+        self.local_player_id = None;
+        self.prev_players.clear();
+        self.pending_game_events.clear();
+        self.accumulator = 0.0;
+        self.last_tick_ms = 0.0;
+        self.net_heartbeat_timer = 0.0;
+        self.last_sent_input = MoveInput::default();
+        self.contract_idle = true;
+    }
+
+    fn poll(&mut self) -> Result<(), SessionError> {
+        if self.contract_idle {
+            return Ok(());
+        }
+        let _ = self.poll_network();
+        if self.net_state() == NetConnectionState::Error {
+            return Err(SessionError::Connection(
+                self.net_error()
+                    .unwrap_or("reference WebRTC connection failed")
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn submit(&mut self, command: Command) -> Result<(), SessionError> {
+        if self.state() != SessionState::Ready {
+            return Err(SessionError::NotReady);
+        }
+        match command {
+            Command::Input(mv) => {
+                self.set_local_input(mv, 0.0);
+                self.cached_snapshot = self.sim.to_snapshot();
+            }
+            Command::MoveOrder { id, target } => {
+                let Some(local_id) = self.local_player_id else {
+                    return Err(SessionError::NotReady);
+                };
+                self.issue_local_move_order(target[0], target[1]);
+                self.cached_snapshot = self.sim.to_snapshot();
+                self.pending_game_events.push(GameEvent::OrderApplied {
+                    epoch: self.sync_epoch.max(1),
+                    tick: self.sim.tick,
+                    player: local_id,
+                    id,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn advance(&mut self, elapsed: Duration) -> Result<(), SessionError> {
+        if self.state() != SessionState::Ready {
+            return Err(SessionError::NotReady);
+        }
+        let dt_secs = elapsed.as_secs_f32();
+        if self.net.is_some() {
+            self.set_local_input(self.last_sent_input, dt_secs);
+        }
+        let _ = self.step_fixed(dt_secs, dt_secs);
+        self.cached_snapshot = self.sim.to_snapshot();
+        Ok(())
+    }
+
+    fn local_player_id(&self) -> Option<PlayerId> {
+        (self.state() == SessionState::Ready)
+            .then_some(self.local_player_id)
+            .flatten()
+    }
+
+    fn progress(&self) -> Option<Progress> {
+        (self.state() == SessionState::Ready).then_some(Progress {
+            epoch: self.sync_epoch.max(1),
+            calculated: self.sim.tick,
+            confirmed: None,
+        })
+    }
+
+    fn snapshot(&self) -> Option<&ArenaSnapshot> {
+        (self.state() == SessionState::Ready).then_some(&self.cached_snapshot)
+    }
+
+    fn drain_events(&mut self) -> Vec<GameEvent> {
+        std::mem::take(&mut self.pending_game_events)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn arena_net_session_game_session_contract_and_no_fake_confirmations() {
+        use super::*;
+        let mut s = ArenaNetSession::new_solo(15, "arena-1", sr2_protocol::DEFAULT_SIGNALING_URL);
+        assert_eq!(s.capabilities().mode, SyncMode::StateSync);
+        assert_eq!(s.state(), SessionState::Ready);
+        assert_eq!(s.local_player_id(), Some(SOLO_PLAYER_ID));
+        let p0 = s.progress().expect("progress while Ready");
+        assert_eq!(p0.confirmed, None, "StateSync must never invent confirmed ticks");
+
+        s.submit(Command::MoveOrder {
+            id: 77,
+            target: [6.0, -4.0],
+        })
+        .expect("submit MoveOrder");
+        s.advance(Duration::from_millis(200)).expect("advance");
+        let p1 = s.progress().expect("progress after advance");
+        assert!(p1.calculated >= 2);
+        assert_eq!(p1.confirmed, None);
+
+        let evs = s.drain_events();
+        assert_eq!(evs.len(), 1);
+        assert!(matches!(evs[0], GameEvent::OrderApplied { id: 77, .. }));
+        assert!(s.drain_events().is_empty());
+
+        let snap = s.snapshot().expect("snapshot");
+        assert_eq!(snap.players.len(), 1);
+        assert_eq!(snap.players[0].move_target, Some([6.0, -4.0]));
+
+        s.leave();
+        assert_eq!(s.state(), SessionState::Idle);
+        assert_eq!(s.local_player_id(), None);
+        assert_eq!(s.progress(), None);
+        assert_eq!(s.snapshot(), None);
+        assert_eq!(
+            s.advance(Duration::from_millis(66)),
+            Err(SessionError::NotReady)
+        );
+    }
     use super::*;
     use sr2_protocol::DEFAULT_SIGNALING_URL;
 
