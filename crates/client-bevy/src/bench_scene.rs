@@ -283,7 +283,9 @@ fn handle_ui_commands(
             UiCommand::JoinRoom { .. }
             | UiCommand::LeaveRoom
             | UiCommand::ToggleCameraMode
-            | UiCommand::SetCameraMode { .. } => {}
+            | UiCommand::SetCameraMode { .. }
+            | UiCommand::IssueMoveOrder { .. }
+            | UiCommand::SetInputOverride { .. } => {}
         }
     }
 }

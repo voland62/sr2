@@ -322,7 +322,7 @@ fn setup_hud(mut commands: Commands, config: Res<HudUiConfig>) {
 
             // Controls hint
             panel.spawn((
-                Text::new("WASD: move | Space: RTS / 1st-Person | Drag/Wheel: cam"),
+                Text::new("WASD: move | LClick: MoveTo | Space: Cam | RDrag/Wheel: orbit"),
                 TextFont::from_font_size(10.5),
                 TextColor(TEXT_MUTED),
             ));
@@ -565,15 +565,44 @@ fn sync_hud_text_and_roster(
             "--"
         };
         let sync_tag = snap.sync_status.label();
+        let conf_str = snap
+            .confirmed_tick
+            .map_or_else(|| "--".to_string(), |c| c.to_string());
+        let mode_line = match snap.net_provider {
+            sr2_protocol::NetProvider::Lightyear => format!(
+                "{}/{} ({}Hz d={} W={} H={})",
+                snap.net_provider.label(),
+                snap.net_sync_mode.label(),
+                snap.tick_rate_hz,
+                snap.input_delay_ticks,
+                snap.prediction_window_ticks,
+                snap.history_window_ticks,
+            ),
+            sr2_protocol::NetProvider::Reference => format!(
+                "{}/{} ({}Hz)",
+                snap.net_provider.label(),
+                snap.net_sync_mode.label(),
+                snap.tick_rate_hz,
+            ),
+        };
         telemetry.0 = format!(
-            "FPS: {:.0} | Tick: {} ({}Hz) | Peers: {}\nHash: {}... [{}]",
-            snap.fps, snap.tick, snap.tick_rate_hz, snap.peer_count, hash_short, sync_tag
+            "Mode: {mode_line}\nFPS: {:.0} | Frame: {} | Peers: {}\nEpoch: {} | Calc: {} | Conf: {}\nHash: {}... [{}] | RB: {} | Ord: {}",
+            snap.fps,
+            snap.frame_count,
+            snap.peer_count,
+            snap.session_epoch,
+            snap.calculated_tick,
+            conf_str,
+            hash_short,
+            sync_tag,
+            snap.rollback_count,
+            snap.orders_applied_count,
         );
     }
 
     if let Ok((mut err_text, mut err_node)) = error_q.single_mut() {
         if let Some(err) = &snap.net_error {
-            err_text.0 = format!("Net: {err} (run `just signaling`)");
+            err_text.0 = format!("Error: {err}");
             err_node.display = Display::Flex;
         } else if snap.signaling_status == sr2_protocol::SignalingStatus::Lost {
             err_text.0 = "Signaling lost (active P2P continues; new joins unavailable)".to_string();

@@ -1,16 +1,39 @@
 use std::collections::BTreeMap;
+use std::f32::consts::PI;
+use std::time::Duration;
 
 use bevy::input::mouse::{MouseMotion, MouseScrollUnit, MouseWheel};
+use bevy::platform::time::Instant;
 use bevy::prelude::*;
-use sr2_networking::ArenaNetSession;
+use serde_json::json;
+use sr2_protocol::session::{Command, GameEvent, GameSession, SessionState};
 use sr2_protocol::{
-    AppSceneMode, CameraMode, DEFAULT_ROOM_ID, HudSnapshot, MoveInput, PLAYER_COLOR_PALETTE,
-    PlatformConfig, PlayerCubeState, PlayerHudInfo, PlayerId, UiCommand, player_color_rgb,
+    AppSceneMode, ArenaSnapshot, CameraMode, DEFAULT_ROOM_ID, HudSnapshot, MoveInput,
+    PLAYER_COLOR_PALETTE, PlatformConfig, PlayerCubeState, PlayerHudInfo, PlayerId, UiCommand,
+    player_color_rgb,
 };
-use sr2_simulation::{ARENA_HALF_EXTENT, PLAYER_CUBE_HALF_EXTENT, wrap_angle};
 use sr2_ui_bevy::{HudInputCapture, HudUiCommands, HudUiConfig, HudUiState, Sr2HudPlugin};
 
-use crate::{BridgeHandle, MAX_FRAME_DT_SECS, SceneOptions, TELEMETRY_INTERVAL_SECS, WindowTitleMeta};
+use crate::session_adapter::ArenaSessionAdapter;
+use crate::{
+    BridgeHandle, MAX_FRAME_DT_SECS, SceneOptions, TELEMETRY_INTERVAL_SECS, WindowTitleMeta,
+};
+
+const ARENA_HALF_EXTENT: f32 = 24.0;
+const PLAYER_CUBE_HALF_EXTENT: f32 = 0.6;
+const VISUAL_CORRECTION_DECAY_RATE: f32 = 18.0;
+const VISUAL_CORRECTION_MIN_DELTA_M: f32 = 0.05;
+const VISUAL_CORRECTION_MAX_DELTA_M: f32 = 3.0;
+
+fn wrap_angle(mut rad: f32) -> f32 {
+    while rad > PI {
+        rad -= 2.0 * PI;
+    }
+    while rad < -PI {
+        rad += 2.0 * PI;
+    }
+    rad
+}
 
 pub struct ArenaScenePlugin {
     pub config: PlatformConfig,
@@ -24,11 +47,11 @@ impl Plugin for ArenaScenePlugin {
             .clone()
             .unwrap_or_else(|| DEFAULT_ROOM_ID.to_string());
 
-        let mut runner = ArenaRunner::new(&self.config);
+        let mut runner = ArenaRunner::new(&self.config).unwrap_or_else(|err| {
+            panic!("Invalid SR2 Arena network configuration: {err}");
+        });
         if let Some(auto_room) = self.config.initial_room_id.clone() {
-            runner
-                .session
-                .join_room(auto_room, self.config.signaling_url.clone());
+            runner.join_room(auto_room, self.config.signaling_url.clone());
         }
 
         app.insert_resource(HudUiConfig {
@@ -37,11 +60,15 @@ impl Plugin for ArenaScenePlugin {
             enabled: true,
         })
         .add_plugins(Sr2HudPlugin)
-        .insert_resource(runner)
+        // Store the session runner as a NonSend resource so nested headless Bevy `App`
+        // (Avian 3D + Lightyear) and `!Send` WebRTC JS handles on wasm32 stay strictly
+        // on the main thread with zero `unsafe` Send/Sync shims.
+        .insert_non_send(runner)
         .add_systems(Startup, setup_arena_scene)
         .add_systems(
             Update,
             (
+                poll_native_control_file,
                 process_ui_commands,
                 poll_network_events,
                 gather_local_input_and_hotkeys,
@@ -55,37 +82,195 @@ impl Plugin for ArenaScenePlugin {
     }
 }
 
-#[derive(Resource)]
+struct PendingVisualLatencyProbe {
+    command_kind: &'static str,
+    order_id: Option<u64>,
+    submitted_at: Instant,
+    submit_calc_tick: u64,
+    submit_pos: Option<Vec3>,
+    submit_camera: CameraMode,
+}
+
 struct ArenaRunner {
-    session: ArenaNetSession,
+    session: ArenaSessionAdapter,
     camera_mode: CameraMode,
     last_sim_tick_ms: f32,
     fps_ema: f32,
     telemetry_timer: f32,
     external_ui_capture: bool,
+    enable_telemetry_capture: bool,
+    started_at: Instant,
+    frame_count: u64,
+    ttff_ms: Option<f32>,
+    next_order_id: u64,
+    orders_applied_count: u64,
+    last_submitted_input: Option<MoveInput>,
+    input_override: Option<MoveInput>,
+    last_observed_epoch: u64,
+    last_observed_calc_tick: u64,
+    prev_players: BTreeMap<PlayerId, PlayerCubeState>,
+    curr_players: BTreeMap<PlayerId, PlayerCubeState>,
+    last_visual_positions: BTreeMap<PlayerId, Vec3>,
+    visual_correction_offsets: BTreeMap<PlayerId, Vec3>,
+    pending_visual_probes: Vec<PendingVisualLatencyProbe>,
+    #[cfg(not(target_arch = "wasm32"))]
+    telemetry_file: Option<std::io::BufWriter<std::fs::File>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    control_file_path: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    control_file_offset: u64,
 }
 
 impl ArenaRunner {
-    fn new(config: &PlatformConfig) -> Self {
-        let room_id = config
-            .initial_room_id
-            .clone()
-            .unwrap_or_else(|| DEFAULT_ROOM_ID.to_string());
-        let session = ArenaNetSession::new_solo(
-            config.tick_rate_hz,
-            room_id,
-            config.signaling_url.clone(),
-        );
+    fn new(config: &PlatformConfig) -> Result<Self, String> {
+        let session = ArenaSessionAdapter::from_config(config)?;
+        let init_players = snapshot_player_map(session.snapshot());
+        let enable_telemetry_capture =
+            config.enable_telemetry_capture || config.telemetry_jsonl_path.is_some();
 
-        Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        let telemetry_file = if let Some(path) = &config.telemetry_jsonl_path {
+            if let Some(parent) = std::path::Path::new(path).parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let file = std::fs::File::create(path)
+                .map_err(|err| format!("failed to create telemetry JSONL '{path}': {err}"))?;
+            Some(std::io::BufWriter::new(file))
+        } else {
+            None
+        };
+
+        Ok(Self {
             session,
             camera_mode: CameraMode::Strategic,
             last_sim_tick_ms: 0.0,
             fps_ema: 60.0,
             telemetry_timer: TELEMETRY_INTERVAL_SECS,
             external_ui_capture: false,
+            enable_telemetry_capture,
+            started_at: Instant::now(),
+            frame_count: 0,
+            ttff_ms: None,
+            next_order_id: 1,
+            orders_applied_count: 0,
+            last_submitted_input: None,
+            input_override: None,
+            last_observed_epoch: 0,
+            last_observed_calc_tick: 0,
+            prev_players: init_players.clone(),
+            curr_players: init_players,
+            last_visual_positions: BTreeMap::new(),
+            visual_correction_offsets: BTreeMap::new(),
+            pending_visual_probes: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            telemetry_file,
+            #[cfg(not(target_arch = "wasm32"))]
+            control_file_path: config.control_jsonl_path.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            control_file_offset: 0,
+        })
+    }
+
+    fn reset_visual_and_command_state(&mut self) {
+        self.last_submitted_input = None;
+        self.last_observed_epoch = 0;
+        self.last_observed_calc_tick = 0;
+        let fresh = snapshot_player_map(self.session.snapshot());
+        self.prev_players = fresh.clone();
+        self.curr_players = fresh;
+        self.last_visual_positions.clear();
+        self.visual_correction_offsets.clear();
+        self.pending_visual_probes.clear();
+    }
+
+    fn join_room(&mut self, room_id: String, signaling_url: String) {
+        self.session.join_room(room_id, signaling_url);
+        self.next_order_id = 1;
+        self.orders_applied_count = 0;
+        self.reset_visual_and_command_state();
+        self.telemetry_timer = TELEMETRY_INTERVAL_SECS;
+    }
+
+    fn leave_to_solo(&mut self) {
+        self.session.leave_to_solo();
+        self.next_order_id = 1;
+        self.orders_applied_count = 0;
+        self.reset_visual_and_command_state();
+        self.telemetry_timer = TELEMETRY_INTERVAL_SECS;
+    }
+
+    fn issue_move_order(&mut self, raw_target: [f32; 2]) {
+        if self.session.state() != SessionState::Ready {
+            return;
+        }
+        let max_coord = ARENA_HALF_EXTENT - PLAYER_CUBE_HALF_EXTENT;
+        let target = [
+            raw_target[0].clamp(-max_coord, max_coord),
+            raw_target[1].clamp(-max_coord, max_coord),
+        ];
+        if !target[0].is_finite() || !target[1].is_finite() {
+            return;
+        }
+        let order_id = self.next_order_id;
+        self.next_order_id = self.next_order_id.saturating_add(1);
+        let submit_calc_tick = self.session.progress().map_or(0, |p| p.calculated);
+        let submit_pos = self
+            .session
+            .local_player_id()
+            .and_then(|id| self.last_visual_positions.get(&id).copied());
+
+        // Clear any stuck manual input before issuing RTS MoveOrder so held WASD doesn't cancel it.
+        let zero = MoveInput {
+            world_relative: self.camera_mode == CameraMode::Strategic,
+            ..MoveInput::default()
+        };
+        if self.last_submitted_input != Some(zero) {
+            let _ = self.session.submit(Command::Input(zero));
+            self.last_submitted_input = Some(zero);
+        }
+
+        if self
+            .session
+            .submit(Command::MoveOrder {
+                id: order_id,
+                target,
+            })
+            .is_ok()
+            && self.enable_telemetry_capture
+        {
+            self.pending_visual_probes.push(PendingVisualLatencyProbe {
+                command_kind: "rts_order",
+                order_id: Some(order_id),
+                submitted_at: Instant::now(),
+                submit_calc_tick,
+                submit_pos,
+                submit_camera: self.camera_mode,
+            });
+        }
+        self.telemetry_timer = TELEMETRY_INTERVAL_SECS;
+    }
+
+    fn emit_telemetry(&mut self, bridge: &BridgeHandle, record: serde_json::Value) {
+        if !self.enable_telemetry_capture {
+            return;
+        }
+        bridge.push_telemetry(record.clone());
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(writer) = self.telemetry_file.as_mut() {
+            use std::io::Write;
+            let _ = serde_json::to_writer(&mut *writer, &record);
+            let _ = writeln!(writer);
+            let _ = writer.flush();
         }
     }
+}
+
+fn snapshot_player_map(snapshot: Option<&ArenaSnapshot>) -> BTreeMap<PlayerId, PlayerCubeState> {
+    snapshot
+        .map(|s| s.players.iter().map(|p| (p.id, p.clone())).collect())
+        .unwrap_or_default()
 }
 
 #[derive(Resource)]
@@ -104,6 +289,9 @@ struct PlayerCubeVisual {
     color_index: u8,
     is_local: bool,
 }
+
+#[derive(Component)]
+struct RtsTargetMarkerVisual;
 
 #[derive(Component)]
 struct ArenaCameraRig {
@@ -228,6 +416,22 @@ fn setup_arena_scene(
     };
     commands.spawn((Camera3d::default(), msaa, cam_transform, rig));
 
+    // Purely local visual destination pad for the local player's active RTS MoveTo target.
+    let target_marker_mesh = meshes.add(Cuboid::new(1.3, 0.05, 1.3));
+    let target_marker_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.24, 0.95, 0.62),
+        emissive: LinearRgba::rgb(0.10, 0.55, 0.34),
+        unlit: true,
+        ..default()
+    });
+    commands.spawn((
+        Mesh3d(target_marker_mesh),
+        MeshMaterial3d(target_marker_mat),
+        Transform::from_xyz(0.0, 0.04, 0.0),
+        Visibility::Hidden,
+        RtsTargetMarkerVisual,
+    ));
+
     // Shared player cube meshes & color palette materials
     let cube_side = PLAYER_CUBE_HALF_EXTENT * 2.0;
     let cube_mesh = meshes.add(Cuboid::new(cube_side, cube_side, cube_side));
@@ -271,10 +475,54 @@ fn setup_arena_scene(
     });
 }
 
+/// Optional native non-blocking JSONL command reader (`--control-jsonl`) for scripted real-client verification.
+fn poll_native_control_file(bridge: Res<BridgeHandle>, mut runner: NonSendMut<ArenaRunner>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let Some(path) = runner.control_file_path.clone() else {
+            return;
+        };
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            return;
+        };
+        let Ok(meta) = file.metadata() else {
+            return;
+        };
+        if meta.len() <= runner.control_file_offset {
+            return;
+        }
+        if file.seek(SeekFrom::Start(runner.control_file_offset)).is_err() {
+            return;
+        }
+        let mut buf = String::new();
+        if file.read_to_string(&mut buf).is_err() {
+            return;
+        }
+        if let Some(last_nl) = buf.rfind('\n') {
+            let complete = &buf[..=last_nl];
+            runner.control_file_offset += complete.len() as u64;
+            for line in complete.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(cmd) = serde_json::from_str::<UiCommand>(trimmed) {
+                    bridge.push_command(cmd);
+                }
+            }
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (bridge, runner);
+    }
+}
+
 fn process_ui_commands(
     bridge: Res<BridgeHandle>,
     mut hud_cmds: ResMut<HudUiCommands>,
-    mut runner: ResMut<ArenaRunner>,
+    mut runner: NonSendMut<ArenaRunner>,
 ) {
     let mut all_cmds = bridge.drain_commands();
     all_cmds.append(&mut hud_cmds.pending);
@@ -285,53 +533,135 @@ fn process_ui_commands(
                 room_id,
                 signaling_url,
             } => {
-                runner.session.join_room(room_id, signaling_url);
-                runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
+                runner.join_room(room_id, signaling_url);
             }
             UiCommand::LeaveRoom => {
-                runner.session.leave_room();
-                runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
+                runner.leave_to_solo();
             }
             UiCommand::ToggleCameraMode => {
+                let prev_cam = runner.camera_mode;
                 runner.camera_mode = runner.camera_mode.toggled();
+                if runner.enable_telemetry_capture {
+                    let submit_calc_tick = runner.session.progress().map_or(0, |p| p.calculated);
+                    runner.pending_visual_probes.push(PendingVisualLatencyProbe {
+                        command_kind: "camera_toggle",
+                        order_id: None,
+                        submitted_at: Instant::now(),
+                        submit_calc_tick,
+                        submit_pos: None,
+                        submit_camera: prev_cam,
+                    });
+                }
                 runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
             }
             UiCommand::SetCameraMode { mode } => {
+                let prev_cam = runner.camera_mode;
                 runner.camera_mode = mode;
+                if runner.enable_telemetry_capture && prev_cam != mode {
+                    let submit_calc_tick = runner.session.progress().map_or(0, |p| p.calculated);
+                    runner.pending_visual_probes.push(PendingVisualLatencyProbe {
+                        command_kind: "camera_toggle",
+                        order_id: None,
+                        submitted_at: Instant::now(),
+                        submit_calc_tick,
+                        submit_pos: None,
+                        submit_camera: prev_cam,
+                    });
+                }
                 runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
             }
             UiCommand::SetTickRate { tick_rate_hz } => {
-                runner.session.set_tick_rate(tick_rate_hz);
+                runner.session.set_tick_rate_hz(tick_rate_hz);
                 runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
             }
             UiCommand::SetUiCapturesInput { captured } => {
                 runner.external_ui_capture = captured;
+            }
+            UiCommand::IssueMoveOrder { target } => {
+                runner.input_override = None;
+                runner.issue_move_order(target);
+            }
+            UiCommand::SetInputOverride { input } => {
+                runner.input_override = input;
             }
             UiCommand::SetPaused { .. } | UiCommand::RespawnCubes { .. } => {}
         }
     }
 }
 
-fn poll_network_events(mut runner: ResMut<ArenaRunner>) {
-    if runner.session.poll_network() {
+fn poll_network_events(bridge: Res<BridgeHandle>, mut runner: NonSendMut<ArenaRunner>) {
+    let prev_state = runner.session.state();
+    let prev_peers = runner.session.peer_count();
+    let _ = runner.session.poll();
+    if runner.session.state() != prev_state || runner.session.peer_count() != prev_peers {
         runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
+    }
+
+    // Drain any epoch transitions & rollback corrections from the session cleanly.
+    let capture = runner.enable_telemetry_capture;
+    let transitions = runner.session.drain_epoch_transitions_json(capture);
+    for rec in transitions {
+        runner.emit_telemetry(&bridge, json!({ "kind": "epoch_transition", "record": rec }));
     }
 }
 
 fn gather_local_input_and_hotkeys(
-    time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
+    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    windows: Query<&Window>,
+    camera_q: Query<(&Camera, &GlobalTransform), With<ArenaCameraRig>>,
     hud_capture: Res<HudInputCapture>,
-    mut runner: ResMut<ArenaRunner>,
+    mut runner: NonSendMut<ArenaRunner>,
 ) {
     let keyboard_blocked = hud_capture.keyboard_captured || runner.external_ui_capture;
+    let pointer_blocked = hud_capture.pointer_captured || runner.external_ui_capture;
 
+    // Local-only camera toggle via Space (never transmitted over network, never mutates sim).
     if !keyboard_blocked && keys.just_pressed(KeyCode::Space) {
+        let prev_cam = runner.camera_mode;
         runner.camera_mode = runner.camera_mode.toggled();
+        if runner.enable_telemetry_capture {
+            let submit_calc_tick = runner.session.progress().map_or(0, |p| p.calculated);
+            runner.pending_visual_probes.push(PendingVisualLatencyProbe {
+                command_kind: "camera_toggle",
+                order_id: None,
+                submitted_at: Instant::now(),
+                submit_calc_tick,
+                submit_pos: None,
+                submit_camera: prev_cam,
+            });
+        }
         runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
     }
 
-    let input = if keyboard_blocked {
+    // Strategic RTS MoveTo gesture: Left-Click on arena floor (no conflict with Right/Middle camera drag,
+    // strictly blocked while hovering HUD or typing in Room input!).
+    if !pointer_blocked
+        && runner.camera_mode == CameraMode::Strategic
+        && mouse_buttons.just_pressed(MouseButton::Left)
+        && let Ok(window) = windows.single()
+        && let Some(cursor_pos) = window.cursor_position()
+        && let Ok((camera, cam_gt)) = camera_q.single()
+        && let Ok(ray) = camera.viewport_to_world(cam_gt, cursor_pos)
+        && ray.direction.y.abs() > 1e-4
+    {
+        let t = -ray.origin.y / ray.direction.y;
+        if t > 0.0 {
+            let hit = ray.origin + *ray.direction * t;
+            if hit.x.abs() <= ARENA_HALF_EXTENT + 1.0 && hit.z.abs() <= ARENA_HALF_EXTENT + 1.0 {
+                runner.input_override = None;
+                runner.issue_move_order([hit.x, hit.z]);
+            }
+        }
+    }
+
+    if runner.session.state() != SessionState::Ready {
+        return;
+    }
+
+    let input = if let Some(forced) = runner.input_override {
+        forced
+    } else if keyboard_blocked {
         MoveInput {
             world_relative: runner.camera_mode == CameraMode::Strategic,
             ..MoveInput::default()
@@ -386,15 +716,40 @@ fn gather_local_input_and_hotkeys(
         }
     };
 
-    runner.session.set_local_input(input, time.delta_secs());
+    if runner.last_submitted_input != Some(input) {
+        let submit_calc_tick = runner.session.progress().map_or(0, |p| p.calculated);
+        let submit_pos = runner
+            .session
+            .local_player_id()
+            .and_then(|id| runner.last_visual_positions.get(&id).copied());
+        if runner.session.submit(Command::Input(input)).is_ok() {
+            runner.last_submitted_input = Some(input);
+            if runner.enable_telemetry_capture && !input.is_zero() {
+                let submit_camera = runner.camera_mode;
+                runner.pending_visual_probes.push(PendingVisualLatencyProbe {
+                    command_kind: "direct",
+                    order_id: None,
+                    submitted_at: Instant::now(),
+                    submit_calc_tick,
+                    submit_pos,
+                    submit_camera,
+                });
+            }
+        }
+    }
 }
 
 fn step_arena_and_sync_visuals(
     mut commands: Commands,
     time: Res<Time>,
     assets: Res<ArenaAssets>,
-    mut runner: ResMut<ArenaRunner>,
+    bridge: Res<BridgeHandle>,
+    mut runner: NonSendMut<ArenaRunner>,
     mut visuals_q: Query<(Entity, &PlayerCubeVisual, &mut Transform, &mut Visibility)>,
+    mut target_marker_q: Query<
+        (&mut Transform, &mut Visibility),
+        (With<RtsTargetMarkerVisual>, Without<PlayerCubeVisual>),
+    >,
 ) {
     let raw_dt = time.delta_secs();
     if raw_dt > 0.0001 {
@@ -402,17 +757,123 @@ fn step_arena_and_sync_visuals(
         runner.fps_ema = runner.fps_ema * 0.9 + inst_fps * 0.1;
     }
 
-    let (alpha, last_tick_ms) = runner.session.step_fixed(raw_dt, MAX_FRAME_DT_SECS);
-    runner.last_sim_tick_ms = last_tick_ms;
+    runner.frame_count = runner.frame_count.saturating_add(1);
+    if runner.ttff_ms.is_none() {
+        runner.ttff_ms = Some(runner.started_at.elapsed().as_secs_f32() * 1000.0);
+    }
 
+    let clamped_dt = raw_dt.clamp(0.0, MAX_FRAME_DT_SECS);
+    if runner.session.state() == SessionState::Ready {
+        let prev_epoch = runner.last_observed_epoch;
+        let prev_calc = runner.last_observed_calc_tick;
+
+        let _ = runner.session.advance(Duration::from_secs_f32(clamped_dt));
+        runner.last_sim_tick_ms = runner.session.last_step_ms();
+
+        // Drain finalized GameEvent::OrderApplied events cleanly (exact-once per order).
+        let events = runner.session.drain_events();
+        for ev in events {
+            match ev {
+                GameEvent::OrderApplied {
+                    epoch,
+                    tick,
+                    player,
+                    id,
+                } => {
+                    runner.orders_applied_count = runner.orders_applied_count.saturating_add(1);
+                    runner.emit_telemetry(
+                        &bridge,
+                        json!({
+                            "kind": "order_applied",
+                            "epoch": epoch,
+                            "tick": tick,
+                            "player_id": player.to_string(),
+                            "id": id,
+                        }),
+                    );
+                }
+            }
+        }
+
+        // Drain finalized tick records & rollback corrections (bounded ring always drained!).
+        let capture = runner.enable_telemetry_capture;
+        let tick_records = runner.session.drain_tick_records_json(capture);
+        for rec in tick_records {
+            runner.emit_telemetry(&bridge, json!({ "kind": "tick", "record": rec }));
+        }
+        let corrections = runner.session.drain_rollback_corrections_json(capture);
+        let had_rollback = !corrections.is_empty();
+        for corr in corrections {
+            runner.emit_telemetry(
+                &bridge,
+                json!({ "kind": "rollback_correction", "record": corr }),
+            );
+        }
+
+        if let Some(prog) = runner.session.progress() {
+            let new_players = snapshot_player_map(runner.session.snapshot());
+            if prev_epoch != 0 && prog.epoch != prev_epoch {
+                // Clean visual reset on epoch transition (join/leave/migration).
+                runner.prev_players = new_players.clone();
+                runner.curr_players = new_players;
+                runner.visual_correction_offsets.clear();
+                runner.last_submitted_input = None;
+            } else if prog.calculated != prev_calc || had_rollback {
+                // Capture purely visual smoothing offsets if rollback corrected a cube's position
+                // discontinuously — NEVER feeds back into simulation state!
+                if had_rollback {
+                    let alpha_before = runner.session.render_alpha();
+                    for (pid, next_state) in &new_players {
+                        if let Some(old_curr) = runner.curr_players.get(pid) {
+                            let (vis_before, _) =
+                                interpolated_player_pose(&runner.prev_players, old_curr, alpha_before);
+                            let existing_offset = runner
+                                .visual_correction_offsets
+                                .get(pid)
+                                .copied()
+                                .unwrap_or(Vec3::ZERO);
+                            let old_rendered = vis_before + existing_offset;
+                            let new_target = Vec3::from_array(next_state.position);
+                            let delta = old_rendered - new_target;
+                            let dist = delta.length();
+                            if (VISUAL_CORRECTION_MIN_DELTA_M..=VISUAL_CORRECTION_MAX_DELTA_M)
+                                .contains(&dist)
+                            {
+                                runner.visual_correction_offsets.insert(*pid, delta);
+                            }
+                        }
+                    }
+                }
+                runner.prev_players = std::mem::replace(&mut runner.curr_players, new_players);
+            } else if runner.curr_players.is_empty() && !new_players.is_empty() {
+                runner.prev_players = new_players.clone();
+                runner.curr_players = new_players;
+            }
+            runner.last_observed_epoch = prog.epoch;
+            runner.last_observed_calc_tick = prog.calculated;
+        }
+    } else if !runner.curr_players.is_empty() {
+        runner.prev_players.clear();
+        runner.curr_players.clear();
+        runner.visual_correction_offsets.clear();
+    }
+
+    // Exponentially decay purely visual rollback smoothing offsets.
+    let decay = (-VISUAL_CORRECTION_DECAY_RATE * clamped_dt).exp();
+    runner.visual_correction_offsets.retain(|_, offset| {
+        *offset *= decay;
+        offset.length_squared() > 1e-6
+    });
+
+    let alpha = runner.session.render_alpha();
     let local_id = runner.session.local_player_id();
     let first_person = runner.camera_mode == CameraMode::FirstPerson;
-    let prev_players = runner.session.prev_players();
+    let mut rendered_visuals: Vec<serde_json::Value> = Vec::new();
 
-    // Track existing visual entities by PlayerId
+    // Update or despawn existing cube visuals.
     let mut existing: BTreeMap<PlayerId, Entity> = BTreeMap::new();
     for (entity, vis, mut transform, mut visibility) in &mut visuals_q {
-        let Some(curr) = runner.session.sim().player(vis.player_id) else {
+        let Some(curr) = runner.curr_players.get(&vis.player_id) else {
             commands.entity(entity).despawn();
             continue;
         };
@@ -424,58 +885,79 @@ fn step_arena_and_sync_visuals(
         }
 
         existing.insert(vis.player_id, entity);
-        let (pos, yaw) = interpolated_player_pose(prev_players, curr, alpha);
-        transform.translation = pos;
+        let (base_pos, yaw) = interpolated_player_pose(&runner.prev_players, curr, alpha);
+        let smooth_offset = runner
+            .visual_correction_offsets
+            .get(&vis.player_id)
+            .copied()
+            .unwrap_or(Vec3::ZERO);
+        let final_pos = base_pos + smooth_offset;
+        transform.translation = final_pos;
         transform.rotation = Quat::from_rotation_y(yaw);
 
-        // Hide own cube in First-Person mode so the camera has a clear view forward
-        *visibility = if first_person && is_local {
-            Visibility::Hidden
-        } else {
+        let visible = !(first_person && is_local);
+        *visibility = if visible {
             Visibility::Inherited
+        } else {
+            Visibility::Hidden
         };
+        runner.last_visual_positions.insert(vis.player_id, final_pos);
+
+        if runner.enable_telemetry_capture {
+            rendered_visuals.push(json!({
+                "id": vis.player_id.to_string(),
+                "pos": [final_pos.x, final_pos.y, final_pos.z],
+                "yaw": yaw,
+                "visible": visible,
+            }));
+        }
     }
 
-    // Spawn visuals for newly joined players
-    for (player_id, curr) in runner.session.players() {
-        if existing.contains_key(player_id) {
+    // Spawn visuals for newly joined players.
+    let curr_snapshot_players: Vec<(PlayerId, PlayerCubeState)> = runner
+        .curr_players
+        .iter()
+        .map(|(&id, st)| (id, st.clone()))
+        .collect();
+    for (player_id, curr) in curr_snapshot_players {
+        if existing.contains_key(&player_id) {
             continue;
         }
 
-        let is_local = Some(*player_id) == local_id;
+        let is_local = Some(player_id) == local_id;
         let mat_idx = (curr.color_index as usize) % assets.palette_materials.len();
-        let (pos, yaw) = interpolated_player_pose(prev_players, curr, alpha);
-        let initial_vis = if first_person && is_local {
-            Visibility::Hidden
-        } else {
+        let (base_pos, yaw) = interpolated_player_pose(&runner.prev_players, &curr, alpha);
+        let visible = !(first_person && is_local);
+        let initial_vis = if visible {
             Visibility::Inherited
+        } else {
+            Visibility::Hidden
         };
+        runner.last_visual_positions.insert(player_id, base_pos);
 
         commands
             .spawn((
                 Mesh3d(assets.cube_mesh.clone()),
                 MeshMaterial3d(assets.palette_materials[mat_idx].clone()),
                 Transform {
-                    translation: pos,
+                    translation: base_pos,
                     rotation: Quat::from_rotation_y(yaw),
                     scale: Vec3::ONE,
                 },
                 initial_vis,
                 PlayerCubeVisual {
-                    player_id: *player_id,
+                    player_id,
                     color_index: curr.color_index,
                     is_local,
                 },
             ))
             .with_children(|cube| {
-                // Bright front visor so cube heading is unmistakable
                 cube.spawn((
                     Mesh3d(assets.visor_mesh.clone()),
                     MeshMaterial3d(assets.visor_material.clone()),
                     Transform::from_xyz(0.0, 0.22, -(PLAYER_CUBE_HALF_EXTENT + 0.04)),
                 ));
 
-                // Ground highlight pad under the local player's cube
                 if is_local {
                     cube.spawn((
                         Mesh3d(assets.ring_mesh.clone()),
@@ -484,6 +966,99 @@ fn step_arena_and_sync_visuals(
                     ));
                 }
             });
+
+        if runner.enable_telemetry_capture {
+            rendered_visuals.push(json!({
+                "id": player_id.to_string(),
+                "pos": [base_pos.x, base_pos.y, base_pos.z],
+                "yaw": yaw,
+                "visible": visible,
+            }));
+        }
+    }
+
+    // Update purely local RTS destination floor marker from the local cube's active move_target.
+    if let Ok((mut marker_tf, mut marker_vis)) = target_marker_q.single_mut() {
+        let active_target = local_id
+            .and_then(|id| runner.curr_players.get(&id))
+            .and_then(|p| p.move_target);
+        if let Some([tx, tz]) = active_target {
+            marker_tf.translation = Vec3::new(tx, 0.04, tz);
+            *marker_vis = Visibility::Inherited;
+        } else {
+            *marker_vis = Visibility::Hidden;
+        }
+    }
+
+    // Resolve opt-in input-to-first-visible-frame latency probes (separate from sim response!).
+    if runner.enable_telemetry_capture && !runner.pending_visual_probes.is_empty() {
+        let curr_calc = runner.session.progress().map_or(0, |p| p.calculated);
+        let curr_cam = runner.camera_mode;
+        let curr_local_pos = local_id.and_then(|id| runner.last_visual_positions.get(&id).copied());
+        let curr_local_target = local_id
+            .and_then(|id| runner.curr_players.get(&id))
+            .and_then(|p| p.move_target);
+        let frame_now = runner.frame_count;
+
+        let mut remaining = Vec::new();
+        let mut resolved_records = Vec::new();
+        for probe in runner.pending_visual_probes.drain(..) {
+            let triggered = match probe.command_kind {
+                "camera_toggle" => curr_cam != probe.submit_camera,
+                "rts_order" => {
+                    curr_calc > probe.submit_calc_tick
+                        && (curr_local_target.is_some()
+                            || match (probe.submit_pos, curr_local_pos) {
+                                (Some(a), Some(b)) => a.distance(b) > 0.01,
+                                _ => false,
+                            })
+                }
+                _ => {
+                    curr_calc > probe.submit_calc_tick
+                        && match (probe.submit_pos, curr_local_pos) {
+                            (Some(a), Some(b)) => a.distance(b) > 0.005,
+                            _ => curr_calc >= probe.submit_calc_tick + 2,
+                        }
+                }
+            };
+            let expired = probe.submitted_at.elapsed() > Duration::from_secs(2);
+            if triggered {
+                resolved_records.push(json!({
+                    "kind": "input_to_visible_frame",
+                    "command_kind": probe.command_kind,
+                    "order_id": probe.order_id,
+                    "latency_ms": probe.submitted_at.elapsed().as_secs_f32() * 1000.0,
+                    "sim_tick": curr_calc,
+                    "frame": frame_now,
+                }));
+            } else if !expired {
+                remaining.push(probe);
+            }
+        }
+        runner.pending_visual_probes = remaining;
+        for rec in resolved_records {
+            runner.emit_telemetry(&bridge, rec);
+        }
+    }
+
+    if runner.enable_telemetry_capture && (runner.frame_count == 1 || runner.frame_count % 6 == 0) {
+        let prog = runner.session.progress();
+        let wall_ms = runner.started_at.elapsed().as_secs_f32() * 1000.0;
+        let frame_now = runner.frame_count;
+        let cam_label = runner.camera_mode;
+        runner.emit_telemetry(
+            &bridge,
+            json!({
+                "kind": "visible_frame",
+                "frame": frame_now,
+                "wall_ms": wall_ms,
+                "epoch": prog.map_or(0, |p| p.epoch),
+                "calculated": prog.map_or(0, |p| p.calculated),
+                "confirmed": prog.and_then(|p| p.confirmed),
+                "camera_mode": cam_label,
+                "visual_players": rendered_visuals,
+            }),
+        );
     }
 }
 
@@ -492,7 +1067,7 @@ fn update_arena_camera(
     mut mouse_motion: MessageReader<MouseMotion>,
     mut mouse_wheel: MessageReader<MouseWheel>,
     hud_capture: Res<HudInputCapture>,
-    runner: Res<ArenaRunner>,
+    runner: NonSend<ArenaRunner>,
     mut query: Query<(&mut ArenaCameraRig, &mut Transform)>,
 ) {
     let mut drag_delta = Vec2::ZERO;
@@ -512,7 +1087,7 @@ fn update_arena_camera(
         return;
     };
 
-    let alpha = runner.session.alpha();
+    let alpha = runner.session.render_alpha();
 
     match runner.camera_mode {
         CameraMode::Strategic => {
@@ -531,10 +1106,15 @@ fn update_arena_camera(
         }
         CameraMode::FirstPerson => {
             if let Some(local_id) = runner.session.local_player_id()
-                && let Some(curr) = runner.session.sim().player(local_id)
+                && let Some(curr) = runner.curr_players.get(&local_id)
             {
-                let (pos, yaw) =
-                    interpolated_player_pose(runner.session.prev_players(), curr, alpha);
+                let (base_pos, yaw) = interpolated_player_pose(&runner.prev_players, curr, alpha);
+                let smooth_offset = runner
+                    .visual_correction_offsets
+                    .get(&local_id)
+                    .copied()
+                    .unwrap_or(Vec3::ZERO);
+                let pos = base_pos + smooth_offset;
                 let eye = Vec3::new(pos.x, pos.y + 0.55, pos.z);
                 let forward = Vec3::new(-yaw.sin(), -0.08, -yaw.cos()).normalize();
                 *transform =
@@ -549,7 +1129,7 @@ fn publish_arena_telemetry(
     bridge: Res<BridgeHandle>,
     hud_capture: Res<HudInputCapture>,
     mut hud_state: ResMut<HudUiState>,
-    mut runner: ResMut<ArenaRunner>,
+    mut runner: NonSendMut<ArenaRunner>,
     camera_query: Query<&ArenaCameraRig>,
 ) {
     runner.telemetry_timer += time.delta_secs();
@@ -563,12 +1143,15 @@ fn publish_arena_telemetry(
         .map(|rig| (rig.distance, rig.yaw.to_degrees().rem_euclid(360.0)))
         .unwrap_or((0.0, 0.0));
 
-    let session = &runner.session;
-    let local_player_id = session.local_player_id();
-    let host_player_id = session.host_player_id();
+    let local_player_id = runner.session.local_player_id();
+    let host_player_id = runner.session.host_player_id();
+    let progress = runner.session.progress();
+    let calculated_tick = progress.map_or(0, |p| p.calculated);
+    let confirmed_tick = progress.and_then(|p| p.confirmed);
+    let session_epoch = progress.map_or(0, |p| p.epoch);
 
-    let players: Vec<PlayerHudInfo> = session
-        .players()
+    let players: Vec<PlayerHudInfo> = runner
+        .curr_players
         .values()
         .map(|p| PlayerHudInfo {
             id: p.id,
@@ -579,33 +1162,48 @@ fn publish_arena_telemetry(
         .collect();
 
     let snapshot = HudSnapshot {
-        tick: session.sim().tick,
-        tick_rate_hz: session.sim().tick_rate_hz,
+        tick: calculated_tick,
+        tick_rate_hz: runner.session.tick_rate_hz(),
         fps: runner.fps_ema,
         sim_tick_ms: runner.last_sim_tick_ms,
-        body_count: session.sim().player_count(),
+        body_count: runner.curr_players.len(),
         paused: false,
         ui_captures_input: hud_capture.any() || runner.external_ui_capture,
         camera_distance,
         camera_yaw_deg,
-        seed: session.sim().room_seed,
-        state_hash: session.sim().state_hash_hex(),
+        seed: runner.session.seed(),
+        state_hash: runner.session.state_hash(),
         scene_mode: AppSceneMode::Arena,
         camera_mode: runner.camera_mode,
-        room_id: session.room_id().to_string(),
-        signaling_url: session.signaling_url().to_string(),
-        net_state: session.net_state(),
-        net_error: session.net_error().map(str::to_string),
-        signaling_status: session.signaling_status(),
-        signaling_error: session.signaling_error().map(str::to_string),
+        room_id: runner.session.room_id().to_string(),
+        signaling_url: runner.session.signaling_url().to_string(),
+        net_state: runner.session.net_state(),
+        net_error: runner.session.net_error(),
+        signaling_status: runner.session.signaling_status(),
+        signaling_error: runner.session.signaling_error(),
         local_player_id,
         host_player_id,
-        is_host: session.is_host(),
-        peer_count: session.peer_count(),
-        sync_ok: session.sync_ok(),
-        sync_status: session.sync_status(),
-        sync_last_checked_tick: session.sync_diagnostics().last_checked_tick,
+        is_host: runner.session.is_host(),
+        peer_count: runner.session.peer_count(),
+        sync_ok: runner.session.sync_ok(),
+        sync_status: runner.session.sync_status(),
+        sync_last_checked_tick: runner.session.sync_last_checked_tick(),
         players,
+        net_provider: runner.session.provider(),
+        net_sync_mode: runner.session.sync_mode(),
+        input_delay_ticks: runner.session.input_delay_ticks(),
+        prediction_window_ticks: runner.session.prediction_window_ticks(),
+        history_window_ticks: runner.session.history_window_ticks(),
+        session_epoch,
+        calculated_tick,
+        confirmed_tick,
+        extended_state_hash: runner.session.extended_state_hash(),
+        rollback_count: runner.session.rollback_count(),
+        orders_applied_count: runner.orders_applied_count,
+        frame_count: runner.frame_count,
+        ttff_ms: runner.ttff_ms,
+        local_player_id_str: local_player_id.map(|id| id.to_string()),
+        host_player_id_str: host_player_id.map(|id| id.to_string()),
     };
 
     hud_state.snapshot = snapshot.clone();
@@ -614,7 +1212,7 @@ fn publish_arena_telemetry(
 
 fn update_arena_window_title(
     time: Res<Time>,
-    runner: Res<ArenaRunner>,
+    runner: NonSend<ArenaRunner>,
     mut meta: ResMut<WindowTitleMeta>,
     mut windows: Query<&mut Window>,
 ) {
@@ -629,14 +1227,23 @@ fn update_arena_window_title(
     meta.timer = 0.0;
 
     if let Ok(mut window) = windows.single_mut() {
+        let prog = runner.session.progress();
+        let calc = prog.map_or(0, |p| p.calculated);
+        let conf_str = prog
+            .and_then(|p| p.confirmed)
+            .map_or_else(|| "--".to_string(), |c| c.to_string());
         window.title = format!(
-            "{} [{} | {:.0} FPS | {} | Room: {} | Peers: {} | {}] — WASD | Space: Cam",
+            "{} [{} | {}/{} | {:.0} FPS | {} | Room: {} | Peers: {} | C:{}/{} | {}] — WASD | LClick: Move | Space: Cam",
             meta.base_title,
             meta.backend_label,
+            runner.session.provider().label(),
+            runner.session.sync_mode().label(),
             runner.fps_ema,
             runner.session.net_state().label(),
             runner.session.room_id(),
             runner.session.peer_count(),
+            calc,
+            conf_str,
             runner.camera_mode.label(),
         );
     }

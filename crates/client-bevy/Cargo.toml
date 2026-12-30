@@ -6,12 +6,18 @@ license.workspace = true
 
 # Pure library crate shared by Web (`app-web`), Desktop (`app-desktop`), and future Android (`app-android`).
 # No `cdylib` or `wasm-bindgen` here.
+[features]
+default = ["net-reference"]
+net-reference = ["sr2-networking/net-reference"]
+net-lightyear = ["sr2-networking/net-lightyear"]
+
 [dependencies]
 sr2-protocol = { path = "../protocol" }
 sr2-simulation = { path = "../simulation" }
-sr2-networking = { path = "../networking" }
+sr2-networking = { path = "../networking", default-features = false }
 sr2-ui-bevy = { path = "../ui-bevy" }
 bevy = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

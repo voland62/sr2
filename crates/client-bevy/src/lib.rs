@@ -1,5 +1,6 @@
 mod arena_scene;
 mod bench_scene;
+pub mod session_adapter;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -21,15 +22,19 @@ use sr2_simulation::SimWorld;
 
 use arena_scene::ArenaScenePlugin;
 use bench_scene::BenchCubesPlugin;
+pub use session_adapter::ArenaSessionAdapter;
 
 pub(crate) const TELEMETRY_INTERVAL_SECS: f32 = 0.1; // 10 Hz HUD snapshot rate
 pub(crate) const MAX_FRAME_DT_SECS: f32 = 0.1; // Spiral-of-death cap
+const TELEMETRY_RING_CAP: usize = 8192;
 
 #[derive(Default)]
 struct BridgeInner {
     pending_commands: VecDeque<UiCommand>,
     latest_snapshot: HudSnapshot,
     snapshot_seq: u64,
+    telemetry_events: VecDeque<serde_json::Value>,
+    telemetry_dropped: u64,
 }
 
 /// Platform-agnostic, thread-safe command/telemetry bridge between any UI layer and Bevy.
@@ -72,6 +77,37 @@ impl BridgeHandle {
         *last_seq = guard.snapshot_seq;
         Some(guard.latest_snapshot.clone())
     }
+
+    /// Appends an opt-in diagnostic telemetry record (bounded FIFO ring; zero cost when unused).
+    pub fn push_telemetry(&self, record: serde_json::Value) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if guard.telemetry_events.len() >= TELEMETRY_RING_CAP {
+                guard.telemetry_events.pop_front();
+                guard.telemetry_dropped = guard.telemetry_dropped.saturating_add(1);
+            }
+            guard.telemetry_events.push_back(record);
+        }
+    }
+
+    /// Drains all buffered opt-in telemetry records and returns `(records, dropped_count)`.
+    pub fn drain_telemetry(&self) -> (Vec<serde_json::Value>, u64) {
+        if let Ok(mut guard) = self.inner.lock() {
+            let events = guard.telemetry_events.drain(..).collect();
+            let dropped = guard.telemetry_dropped;
+            (events, dropped)
+        } else {
+            (Vec::new(), 0)
+        }
+    }
+}
+
+/// Validates platform network provider/sync configuration and compile-time feature availability
+/// BEFORE creating any graphical window or Bevy `App`.
+pub fn validate_platform_config(config: &PlatformConfig) -> Result<(), String> {
+    if config.scene_mode == AppSceneMode::Arena {
+        ArenaSessionAdapter::validate_config(config)?;
+    }
+    Ok(())
 }
 
 /// Runs a headless deterministic physics smoke check and returns a platform-tagged summary.
