@@ -21,10 +21,12 @@ use sr2_protocol::{
 };
 
 use crate::{
-    ArenaAvianConfig, ArenaCollisionStats, ArenaStepTick, ArenaUnitInput, ExtendedArenaSnapshot,
-    ExtendedPlayerState, PLAYER_CUBE_HALF_EXTENT, PlayerUnit, SpawnPose, UnitControlState,
-    canonical_extended_snapshot_hash_hex, canonical_snapshot_hash_hex, project_arena_snapshot,
-    project_extended_arena_snapshot, spawn_arena_static_geometry, wrap_angle,
+    ArenaAvianConfig, ArenaCollisionStats, ArenaStepTick, ExtendedArenaSnapshot,
+    ExtendedPlayerState, PLAYER_CUBE_HALF_EXTENT, PlayerUnit, RobotChassisParams, SpawnPose,
+    UnitControlState, build_robot_unit_bundle, canonical_extended_snapshot_hash_hex,
+    canonical_quat_xyzw, canonical_snapshot_hash_hex, heading_yaw_from_rotation,
+    project_arena_snapshot, project_extended_arena_snapshot, quat_from_yaw,
+    spawn_arena_static_geometry, wrap_angle,
 };
 
 /// Complete canonical per-player ECS + Avian 3D state needed for bit-exact epoch continuation.
@@ -38,6 +40,10 @@ pub struct CheckpointPlayerState {
     pub linear_velocity: [f32; 3],
     pub angular_velocity: [f32; 3],
     pub yaw: f32,
+    #[serde(default)]
+    pub body_yaw: f32,
+    #[serde(default)]
+    pub aim_target_yaw: f32,
     pub input: MoveInput,
     pub move_target: Option<[f32; 2]>,
     pub last_applied_order_id: Option<u64>,
@@ -99,6 +105,8 @@ impl ArenaWorldCheckpoint {
                 linear_velocity: p.linear_velocity,
                 angular_velocity: p.angular_velocity,
                 yaw: p.yaw,
+                body_yaw: p.body_yaw,
+                aim_target_yaw: p.aim_target_yaw,
                 input: p.input,
                 move_target: p.move_target,
                 last_applied_order_id: p.last_applied_order_id,
@@ -157,6 +165,8 @@ impl ArenaWorldCheckpoint {
                 && p.linear_velocity.iter().all(|v| v.is_finite())
                 && p.angular_velocity.iter().all(|v| v.is_finite())
                 && p.yaw.is_finite()
+                && p.body_yaw.is_finite()
+                && p.aim_target_yaw.is_finite()
                 && p.move_target
                     .is_none_or(|[x, z]| x.is_finite() && z.is_finite());
             if !all_finite {
@@ -205,6 +215,8 @@ pub fn capture_world_checkpoint(world: &mut World, tick: u64) -> ArenaWorldCheck
             linear_velocity: p.linear_velocity,
             angular_velocity: p.angular_velocity,
             yaw: p.yaw,
+            body_yaw: p.body_yaw,
+            aim_target_yaw: p.aim_target_yaw,
             input: p.input,
             move_target: p.move_target,
             last_applied_order_id: p.last_applied_order_id,
@@ -331,15 +343,18 @@ pub fn apply_roster_changes_to_checkpoint(
             new_id,
             &next.players,
         );
+        let spawn_rot = Rotation(quat_from_yaw(pose.yaw));
         next.players.push(CheckpointPlayerState {
             id: pose.id,
             slot: pose.slot,
             color_index: pose.color_index,
             position: pose.position,
-            rotation: [0.0, 0.0, 0.0, 1.0],
+            rotation: canonical_quat_xyzw(&spawn_rot),
             linear_velocity: [0.0, 0.0, 0.0],
             angular_velocity: [0.0, 0.0, 0.0],
             yaw: pose.yaw,
+            body_yaw: pose.yaw,
+            aim_target_yaw: pose.yaw,
             input: MoveInput::default(),
             move_target: None,
             last_applied_order_id: None,
@@ -352,9 +367,10 @@ pub fn apply_roster_changes_to_checkpoint(
     next
 }
 
-/// Builds the full Bevy ECS + Avian 3D player bundle restored from a [`CheckpointPlayerState`].
+/// Builds the full Bevy ECS + Avian 3D robot bundle restored from a [`CheckpointPlayerState`]
+/// using the exact same shared factory as initial spawn.
 pub fn player_unit_bundle_from_checkpoint(state: &CheckpointPlayerState) -> impl Bundle {
-    let cube_side = PLAYER_CUBE_HALF_EXTENT * 2.0;
+    let params = RobotChassisParams::default();
     let pos_vec = Vec3::from_array(state.position);
     let rot_quat = Quat::from_xyzw(
         state.rotation[0],
@@ -362,15 +378,21 @@ pub fn player_unit_bundle_from_checkpoint(state: &CheckpointPlayerState) -> impl
         state.rotation[2],
         state.rotation[3],
     );
-    let rot = if rot_quat.length_squared() > 1e-6 {
+    let len_sq = rot_quat.length_squared();
+    let rot = if (len_sq - 1.0).abs() < 1e-4 {
+        Rotation(rot_quat)
+    } else if len_sq > 1e-6 {
         Rotation(rot_quat.normalize())
     } else {
-        Rotation::default()
+        Rotation(quat_from_yaw(state.yaw))
     };
+    let physical_yaw = heading_yaw_from_rotation(&rot);
 
     let mut control = UnitControlState {
         input: state.input,
-        yaw: state.yaw,
+        yaw: physical_yaw,
+        body_yaw: wrap_angle(state.body_yaw),
+        aim_target_yaw: wrap_angle(state.aim_target_yaw),
         move_target: state.move_target,
         ..UnitControlState::default()
     };
@@ -381,24 +403,18 @@ pub fn player_unit_bundle_from_checkpoint(state: &CheckpointPlayerState) -> impl
         control.last_applied_order_id = Some(last_oid);
     }
 
-    (
+    build_robot_unit_bundle(
         PlayerUnit {
             id: state.id,
             slot: state.slot,
             color_index: state.color_index,
         },
         control,
-        ArenaUnitInput::default(),
-        RigidBody::Dynamic,
-        Collider::cuboid(cube_side, cube_side, cube_side),
-        Position(pos_vec),
+        pos_vec,
         rot,
-        bevy_transform::components::Transform::from_translation(pos_vec),
         LinearVelocity(Vec3::from_array(state.linear_velocity)),
         AngularVelocity(Vec3::from_array(state.angular_velocity)),
-        LockedAxes::ROTATION_LOCKED.lock_translation_y(),
-        Friction::new(0.0).with_combine_rule(CoefficientCombine::Min),
-        Restitution::new(0.35).with_combine_rule(CoefficientCombine::Max),
+        params,
     )
 }
 
@@ -444,7 +460,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        ArenaAvianPlugin, AppliedOrderLog, compute_spawn_poses, player_unit_bundle,
+        AppliedOrderLog, ArenaAvianPlugin, ArenaUnitInput, compute_spawn_poses, player_unit_bundle,
     };
 
     fn build_standalone_app(tick_rate_hz: u32, room_seed: u64) -> App {
@@ -599,6 +615,7 @@ mod tests {
                 strafe: 1,
                 turn: 0,
                 world_relative: true,
+                aim_yaw_q: None,
             },
             orders: Vec::new(),
         };

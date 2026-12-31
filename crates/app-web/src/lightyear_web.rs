@@ -213,6 +213,7 @@ impl WebLightyearSession {
                 strafe,
                 turn,
                 world_relative,
+                aim_yaw_q: None,
             }))
             .map_err(|err| JsValue::from_str(&format!("{err:?}")))
     }

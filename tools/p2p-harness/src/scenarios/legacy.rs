@@ -247,6 +247,7 @@ fn run_wasd_movement_and_convergence(ctx: &ScenarioContext) -> ScenarioOutcome {
                     strafe: 1,
                     turn: 0,
                     world_relative: true,
+                    aim_yaw_q: None,
                 },
             )?;
             cluster.set_input(
@@ -256,6 +257,7 @@ fn run_wasd_movement_and_convergence(ctx: &ScenarioContext) -> ScenarioOutcome {
                     strafe: 0,
                     turn: 1,
                     world_relative: false,
+                    aim_yaw_q: None,
                 },
             )?;
             cluster.wait_ticks_all(&names, 25, Duration::from_secs(10))?;
@@ -416,6 +418,7 @@ fn run_late_join_in_progress_3_peers(ctx: &ScenarioContext) -> ScenarioOutcome {
                     strafe: -1,
                     turn: 0,
                     world_relative: true,
+                    aim_yaw_q: None,
                 },
             )?;
             cluster.set_input(
@@ -425,6 +428,7 @@ fn run_late_join_in_progress_3_peers(ctx: &ScenarioContext) -> ScenarioOutcome {
                     strafe: 1,
                     turn: 0,
                     world_relative: true,
+                    aim_yaw_q: None,
                 },
             )?;
             cluster.wait_ticks_all(&ab, 30, Duration::from_secs(10))?;
@@ -503,6 +507,7 @@ fn run_six_peers_full_mesh(ctx: &ScenarioContext) -> ScenarioOutcome {
                     strafe: -1,
                     turn: 0,
                     world_relative: true,
+                    aim_yaw_q: None,
                 },
             )?;
             cluster.wait_ticks_all(&names, 20, Duration::from_secs(12))?;
@@ -611,6 +616,7 @@ fn run_peer_disconnect_and_host_migration(ctx: &ScenarioContext) -> ScenarioOutc
                     strafe: 1,
                     turn: 0,
                     world_relative: true,
+                    aim_yaw_q: None,
                 },
             )?;
             cluster.wait_ticks_all(&remaining, 20, Duration::from_secs(10))?;

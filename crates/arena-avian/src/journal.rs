@@ -307,6 +307,7 @@ mod tests {
                     strafe: 0,
                     turn: 0,
                     world_relative: true,
+                    aim_yaw_q: None,
                 },
                 orders: Vec::new(),
             },

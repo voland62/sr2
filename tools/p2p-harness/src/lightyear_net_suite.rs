@@ -410,6 +410,7 @@ pub fn run_lightyear_dyn_peer(args: &[String]) -> ExitCode {
                         strafe,
                         turn,
                         world_relative,
+                        aim_yaw_q: None,
                     }));
                 }
                 DynPeerCommand::MoveOrder { id, target } => {
@@ -3311,6 +3312,7 @@ mod tests {
                     strafe: 0,
                     turn: 0,
                     world_relative: true,
+                    aim_yaw_q: None,
                 },
                 orders: Vec::new(),
             },

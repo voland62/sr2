@@ -798,6 +798,7 @@ mod tests {
             strafe: 0,
             turn: 0,
             world_relative: true,
+            aim_yaw_q: None,
         };
         ledger.ingest_remote_entries(1002, false, vec![(18, conflicting)]);
         assert_eq!(ledger.stats().conflicting_inputs_rejected, 1);

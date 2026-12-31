@@ -578,12 +578,14 @@ fn run_net_04(ctx: &ScenarioContext) -> ScenarioOutcome {
             strafe: if pos_a0[0] >= 0.0 { -1 } else { 1 },
             turn: 0,
             world_relative: true,
+            aim_yaw_q: None,
         };
         let inp_b = MoveInput {
             forward: if pos_b0[2] >= 0.0 { 1 } else { -1 },
             strafe: if pos_b0[0] >= 0.0 { -1 } else { 1 },
             turn: 0,
             world_relative: true,
+            aim_yaw_q: None,
         };
         cluster.set_input("A", inp_a)?;
         cluster.set_input("B", inp_b)?;
@@ -835,6 +837,7 @@ fn run_net_06(ctx: &ScenarioContext) -> ScenarioOutcome {
                 strafe: -1,
                 turn: 0,
                 world_relative: true,
+                aim_yaw_q: None,
             },
             20,
             14,
@@ -931,6 +934,7 @@ fn run_net_07(ctx: &ScenarioContext) -> ScenarioOutcome {
                 strafe: 1,
                 turn: 0,
                 world_relative: true,
+                aim_yaw_q: None,
             },
             20,
             14,
@@ -1024,6 +1028,7 @@ fn run_net_08(ctx: &ScenarioContext) -> ScenarioOutcome {
                 strafe: 1,
                 turn: 0,
                 world_relative: true,
+                aim_yaw_q: None,
             },
             20,
             14,
@@ -1098,6 +1103,7 @@ fn run_net_09(ctx: &ScenarioContext) -> ScenarioOutcome {
                 strafe: 0,
                 turn: 0,
                 world_relative: true,
+                aim_yaw_q: None,
             },
         )?;
         cluster.wait_ticks_all(&abc, 20, Duration::from_secs(8))?;
@@ -1216,6 +1222,7 @@ fn run_net_10(ctx: &ScenarioContext) -> ScenarioOutcome {
                 strafe: 1,
                 turn: 0,
                 world_relative: true,
+                aim_yaw_q: None,
             },
         )?;
         cluster.move_to("A2", 6.0, -6.0)?;
@@ -1394,6 +1401,7 @@ fn run_net_11(ctx: &ScenarioContext) -> ScenarioOutcome {
                 strafe: -1,
                 turn: 0,
                 world_relative: true,
+                aim_yaw_q: None,
             },
             18,
             14,
@@ -1499,6 +1507,7 @@ fn run_net_12(ctx: &ScenarioContext) -> ScenarioOutcome {
                 strafe: -1,
                 turn: 0,
                 world_relative: true,
+                aim_yaw_q: None,
             },
         )?;
         // Note: use run_for_duration instead of wait_ticks_all so net_error on signaling doesn't abort

@@ -489,6 +489,13 @@ fn hash_arena_fields<'a>(
             player.input.turn as u8,
             u8::from(player.input.world_relative),
         ]);
+        match player.input.aim_yaw_q {
+            None => hasher.update([0u8]),
+            Some(q) => {
+                hasher.update([1u8]);
+                hasher.update(q.to_le_bytes());
+            }
+        }
         match player.move_target {
             None => hasher.update([0u8]),
             Some([tx, tz]) => {
@@ -564,6 +571,7 @@ mod tests {
                     strafe: 1,
                     turn: 0,
                     world_relative: true,
+                    aim_yaw_q: None,
                 },
             );
             sim.set_player_input(
@@ -573,6 +581,7 @@ mod tests {
                     strafe: 0,
                     turn: 1,
                     world_relative: false,
+                    aim_yaw_q: None,
                 },
             );
         }
@@ -601,6 +610,7 @@ mod tests {
                 strafe: 0,
                 turn: 0,
                 world_relative: true,
+                aim_yaw_q: None,
             },
         );
         for _ in 0..30 {
@@ -619,6 +629,7 @@ mod tests {
             strafe: 1,
             turn: 0,
             world_relative: true,
+            aim_yaw_q: None,
         };
         host.set_player_input(2, p2_input);
         late_joiner.set_player_input(2, p2_input);
@@ -641,6 +652,7 @@ mod tests {
                 strafe: 1,
                 turn: 0,
                 world_relative: true,
+                aim_yaw_q: None,
             },
         );
 

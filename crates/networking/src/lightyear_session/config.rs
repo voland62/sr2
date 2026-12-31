@@ -17,7 +17,9 @@ use super::ledger::{
 };
 
 /// Wire protocol version for SR2's `ch1` pre-game control handshake.
-pub const SR2_LIGHTYEAR_PROTOCOL_VERSION: u32 = 1;
+/// Bumped to `2` in Phase 2.2.1 (spherical robot chassis, quantized horizontal aim target,
+/// and independent upper-body yaw state in checkpoints/extended hashes).
+pub const SR2_LIGHTYEAR_PROTOCOL_VERSION: u32 = 2;
 
 /// Transport/networking provider identifier negotiated on `ch1`.
 pub const LIGHTYEAR_PROVIDER_NAME: &str = "lightyear";

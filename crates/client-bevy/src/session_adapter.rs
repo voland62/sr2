@@ -6,6 +6,7 @@
 //! - Explicit provider/sync selection with strict validation and NO automatic fallback on errors.
 //! - Zero Bevy types in `sr2_protocol::session`.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 #[cfg(feature = "net-reference")]
@@ -350,6 +351,21 @@ impl ArenaSessionAdapter {
             BackendSession::Reference(s) => s.host_player_id(),
             #[cfg(feature = "net-lightyear")]
             BackendSession::Lightyear(s) => s.host_player_id(),
+        }
+    }
+
+    /// Returns `(body_yaw, aim_target_yaw)` for each active player robot in the live session.
+    pub fn player_body_yaws(&mut self) -> BTreeMap<PlayerId, (f32, f32)> {
+        match &mut self.backend {
+            #[cfg(feature = "net-reference")]
+            BackendSession::Reference(s) => s
+                .sim()
+                .players()
+                .values()
+                .map(|p| (p.id, (p.yaw, p.yaw)))
+                .collect(),
+            #[cfg(feature = "net-lightyear")]
+            BackendSession::Lightyear(s) => s.player_body_yaws(),
         }
     }
 

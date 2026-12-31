@@ -399,6 +399,7 @@ mod tests {
                     strafe: -1,
                     turn: 0,
                     world_relative: true,
+                    aim_yaw_q: None,
                 },
             );
             sim.set_move_target(22, 6.0, -4.0);

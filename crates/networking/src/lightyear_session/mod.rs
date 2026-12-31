@@ -1172,6 +1172,22 @@ impl LightyearAvianSession {
             .flatten()
     }
 
+    /// Returns `(body_yaw, aim_target_yaw)` for each active robot in the live Avian ECS world.
+    pub fn player_body_yaws(&mut self) -> BTreeMap<PlayerId, (f32, f32)> {
+        let mut out = BTreeMap::new();
+        if self.state != SessionState::Ready {
+            return out;
+        }
+        if let Some(app) = self.app.as_mut() {
+            let world = app.world_mut();
+            let mut query = world.query::<(&PlayerUnit, &UnitControlState)>();
+            for (unit, control) in query.iter(world) {
+                out.insert(unit.id, (control.body_yaw, control.aim_target_yaw));
+            }
+        }
+        out
+    }
+
     /// Starts an offline Solo session on the single Avian 3D world without connecting to signaling.
     ///
     /// Used when launching the graphical client without `--room` or returning to Solo via `LeaveRoom`.
@@ -4342,6 +4358,7 @@ mod tests {
             strafe: 0,
             turn: 0,
             world_relative: true,
+            aim_yaw_q: None,
         }))
         .expect("submit input on b");
 
@@ -4780,6 +4797,7 @@ mod tests {
             strafe: 0,
             turn: 0,
             world_relative: true,
+            aim_yaw_q: None,
         }))
         .expect("submit input on a");
         let snap_a0 = a.snapshot().unwrap().clone();
@@ -5269,6 +5287,7 @@ mod tests {
             strafe: 0,
             turn: 1,
             world_relative: false,
+            aim_yaw_q: None,
         }))
         .expect("submit held on b");
 
@@ -6047,7 +6066,13 @@ mod tests {
                 .resource_mut::<SessionInputJournal>()
                 .reset_for_session(1, origin, 0, vec![1001, 2001, 2002]);
             let mv = TickInput {
-                held: MoveInput { forward: 1, strafe: 0, turn: 0, world_relative: true },
+                held: MoveInput {
+                    forward: 1,
+                    strafe: 0,
+                    turn: 0,
+                    world_relative: true,
+                    aim_yaw_q: None,
+                },
                 orders: Vec::new(),
             };
             {
@@ -6199,6 +6224,7 @@ mod tests {
             strafe: 0,
             turn: 0,
             world_relative: true,
+            aim_yaw_q: None,
         }))
         .expect("cancel rts with WASD");
         for _ in 0..4 {
@@ -6261,6 +6287,160 @@ mod tests {
             a.diagnostics(),
             b.diagnostics()
         );
+        a.leave();
+        b.leave();
+    }
+
+    #[test]
+    fn two_peers_pilot_aim_change_during_motion_rolls_back_and_converges_bit_exact() {
+        let addr = spawn_signaling_server("127.0.0.1:0").expect("spawn signaling");
+        let url = format!("ws://{addr}");
+        let seed = 2026_221u64;
+
+        // Delay B -> A inputs containing tick 12 until A has predicted through tick 15 so A
+        // mispredicts B's horizontal aim change + turn during motion and executes a real rollback.
+        let mut faults_a = TransportFaultConfig::default();
+        faults_a
+            .rules
+            .push(TransportFaultRule::HoldUntilLocalCalculated {
+                from_tick: 12,
+                to_tick: 12,
+                release_when_local_calc_ge: 15,
+            });
+
+        let cfg_a = LightyearSessionConfig {
+            signaling_url: url.clone(),
+            sync_mode: SyncMode::Rollback,
+            tick_rate_hz: 30,
+            expected_peers: 2,
+            input_delay_ticks: 1,
+            prediction_window_ticks: 8,
+            state_history_ticks: 32,
+            room_seed_override: Some(seed),
+            player_id_override: Some(1001),
+            handshake_timeout: Duration::from_secs(12),
+            test_fault_injector: Some(faults_a),
+            ..Default::default()
+        };
+        let cfg_b = LightyearSessionConfig {
+            signaling_url: url,
+            sync_mode: SyncMode::Rollback,
+            tick_rate_hz: 30,
+            expected_peers: 2,
+            input_delay_ticks: 1,
+            prediction_window_ticks: 8,
+            state_history_ticks: 32,
+            room_seed_override: Some(seed),
+            player_id_override: Some(2002),
+            handshake_timeout: Duration::from_secs(12),
+            ..Default::default()
+        };
+
+        let mut a = LightyearAvianSession::new(cfg_a);
+        let mut b = LightyearAvianSession::new(cfg_b);
+        a.join("pilot-aim-rollback-221").expect("join a");
+        b.join("pilot-aim-rollback-221").expect("join b");
+        drive_pair_until_ready(&mut a, &mut b, Duration::from_secs(12));
+
+        let aim_initial = sr2_protocol::quantize_aim_yaw(0.4);
+        let aim_shifted = sr2_protocol::quantize_aim_yaw(-2.1);
+
+        // Both start driving forward with initial horizontal aim targets.
+        a.submit(Command::Input(MoveInput {
+            forward: 1,
+            strafe: 0,
+            turn: 1,
+            world_relative: false,
+            aim_yaw_q: Some(sr2_protocol::quantize_aim_yaw(-0.9)),
+        }))
+        .expect("submit a initial");
+        b.submit(Command::Input(MoveInput {
+            forward: 1,
+            strafe: 0,
+            turn: 0,
+            world_relative: false,
+            aim_yaw_q: Some(aim_initial),
+        }))
+        .expect("submit b initial");
+
+        let fixed_dt = Duration::from_secs_f64(1.0 / 30.0);
+        let end_tick = 32u64;
+        let mut b_switched = false;
+        let mut a_final_by_tick: BTreeMap<u64, (String, String)> = BTreeMap::new();
+        let mut b_final_by_tick: BTreeMap<u64, (String, String)> = BTreeMap::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
+
+        while std::time::Instant::now() < deadline {
+            let calc_b = b.progress().map_or(0, |p| p.calculated);
+            if !b_switched && calc_b >= 10 {
+                // Next local input assigned by B with d=1 targets tick 12: change aim & turn during motion.
+                b.submit(Command::Input(MoveInput {
+                    forward: 1,
+                    strafe: 0,
+                    turn: -1,
+                    world_relative: false,
+                    aim_yaw_q: Some(aim_shifted),
+                }))
+                .expect("submit b aim shift");
+                b_switched = true;
+            }
+
+            a.poll().expect("poll a");
+            b.poll().expect("poll b");
+            if a.progress().map_or(0, |p| p.calculated) < end_tick {
+                a.advance(fixed_dt).expect("advance a");
+            }
+            if b.progress().map_or(0, |p| p.calculated) < end_tick {
+                b.advance(fixed_dt).expect("advance b");
+            }
+
+            for rec in a.drain_lockstep_tick_records() {
+                a_final_by_tick.insert(rec.gameplay_tick, (rec.state_hash, rec.extended_state_hash));
+            }
+            for rec in b.drain_lockstep_tick_records() {
+                b_final_by_tick.insert(rec.gameplay_tick, (rec.state_hash, rec.extended_state_hash));
+            }
+
+            let conf_a = a.progress().and_then(|p| p.confirmed).unwrap_or(0);
+            let conf_b = b.progress().and_then(|p| p.confirmed).unwrap_or(0);
+            if conf_a >= end_tick && conf_b >= end_tick {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+
+        let conf_a = a.progress().and_then(|p| p.confirmed).unwrap_or(0);
+        let conf_b = b.progress().and_then(|p| p.confirmed).unwrap_or(0);
+        assert!(
+            conf_a >= end_tick && conf_b >= end_tick,
+            "both peers must confirm through tick {end_tick}, got conf_a={conf_a} conf_b={conf_b}"
+        );
+        assert!(
+            a.rollback_count > 0,
+            "expected peer A to execute a real Lightyear rollback after delayed B aim+turn change"
+        );
+
+        for t in 1..=end_tick {
+            assert_eq!(
+                a_final_by_tick.get(&t),
+                b_final_by_tick.get(&t),
+                "confirmed tick {t} state_hash / extended_state_hash diverged after rollback"
+            );
+        }
+
+        let yaws_a = a.player_body_yaws();
+        let yaws_b = b.player_body_yaws();
+        assert_eq!(yaws_a, yaws_b, "final body_yaw / aim_target_yaw must match bit-for-bit");
+        let (b_body_yaw, b_aim_target) = yaws_a[&2002];
+        assert!(
+            (b_aim_target - sr2_protocol::dequantize_aim_yaw(aim_shifted)).abs() < 1e-5,
+            "expected B's aim_target_yaw to reflect shifted aim"
+        );
+        assert!(
+            (b_body_yaw - sr2_protocol::dequantize_aim_yaw(aim_initial)).abs() > 0.2,
+            "expected B's upper body to actually rotate toward shifted aim, got {b_body_yaw}"
+        );
+
         a.leave();
         b.leave();
     }

@@ -32,7 +32,7 @@ pub use avian3d::prelude::{
 };
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
-use bevy_math::Vec3;
+use bevy_math::{Quat, Vec3};
 use bevy_reflect::Reflect;
 use bevy_time::{Fixed, Time, TimePlugin};
 use bevy_transform::TransformPlugin;
@@ -44,23 +44,100 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sr2_protocol::{
     ArenaSnapshot, MoveInput, OneShotOrderKind, PLAYER_COLOR_PALETTE, PlayerCubeState, PlayerId,
-    TickInput, TickOrder, fnv1a_64,
+    TickInput, TickOrder, dequantize_aim_yaw, fnv1a_64,
 };
 
 /// Half-extent of the square test arena in meters (`48 x 48` m total).
 pub const ARENA_HALF_EXTENT: f32 = 24.0;
-/// Half-extent of each player cube (`1.2 x 1.2 x 1.2` m).
-pub const PLAYER_CUBE_HALF_EXTENT: f32 = 0.6;
-/// Maximum linear speed of a walking cube (m/s).
+/// Radius of the Phase 2.2.1 dynamic Avian robot sphere collider (m), center at `y = 0.60 m`.
+pub const ROBOT_SPHERE_RADIUS: f32 = 0.60;
+/// Compatibility alias for legacy callers (matches [`ROBOT_SPHERE_RADIUS`]).
+pub const PLAYER_CUBE_HALF_EXTENT: f32 = ROBOT_SPHERE_RADIUS;
+/// Maximum forward linear speed of a robot chassis (m/s).
 pub const PLAYER_MOVE_SPEED: f32 = 9.5;
-/// Linear acceleration toward desired velocity (m/s^2).
+/// Maximum reverse linear speed of a robot chassis (m/s).
+pub const ROBOT_MAX_REVERSE_SPEED: f32 = 5.5;
+/// Linear acceleration scale reference (m/s^2).
 pub const PLAYER_ACCEL: f32 = 42.0;
-/// Yaw turn speed in First-Person mode (rad/s).
+/// Maximum chassis yaw angular speed (rad/s).
 pub const PLAYER_TURN_SPEED: f32 = 2.6;
-/// Yaw alignment speed in Strategic / RTS move mode (rad/s).
+/// Maximum independent horizontal upper-body/hull rotation speed (rad/s).
+pub const ROBOT_BODY_TURN_SPEED: f32 = 4.8;
+/// Yaw alignment speed reference (rad/s).
 pub const PLAYER_AUTO_ALIGN_SPEED: f32 = 10.0;
 /// Stopping distance threshold for RTS click-to-move orders (m).
 pub const MOVE_TARGET_ARRIVAL_RADIUS: f32 = 0.35;
+
+/// Physical parameters for the Phase 2.2.1 spherical robot chassis (Task 2.2.1).
+#[derive(Component, Clone, Copy, Debug, PartialEq, Reflect, Serialize, Deserialize)]
+pub struct RobotChassisParams {
+    /// Dynamic Avian sphere collider radius (m) and resting center height.
+    pub radius: f32,
+    /// Chassis mass (kg).
+    pub mass: f32,
+    /// Principal Y-axis rotational inertia (kg*m^2).
+    pub yaw_inertia: f32,
+    /// Low restitution for deterministic sphere-sphere and wall contacts.
+    pub restitution: f32,
+    /// Maximum forward speed along chassis heading (m/s).
+    pub max_forward_speed: f32,
+    /// Maximum reverse speed along chassis heading (m/s).
+    pub max_reverse_speed: f32,
+    /// Bounded longitudinal drive thrust force (N).
+    pub drive_force: f32,
+    /// Bounded longitudinal braking force (N).
+    pub brake_force: f32,
+    /// Bounded lateral grip force resisting side slip while preserving collision impulses (N).
+    pub lateral_grip_force: f32,
+    /// Maximum chassis angular speed around Y (rad/s).
+    pub max_yaw_speed: f32,
+    /// Bounded yaw steering torque around Y (N*m).
+    pub yaw_torque: f32,
+    /// Bounded yaw braking torque around Y (N*m).
+    pub yaw_brake_torque: f32,
+    /// Maximum independent horizontal upper-body rotation speed (rad/s).
+    pub body_turn_speed: f32,
+}
+
+impl Default for RobotChassisParams {
+    fn default() -> Self {
+        Self {
+            radius: ROBOT_SPHERE_RADIUS,
+            mass: 100.0,
+            yaw_inertia: 36.0,
+            restitution: 0.12,
+            max_forward_speed: PLAYER_MOVE_SPEED,
+            max_reverse_speed: ROBOT_MAX_REVERSE_SPEED,
+            drive_force: 4200.0,
+            brake_force: 5200.0,
+            lateral_grip_force: 5600.0,
+            max_yaw_speed: PLAYER_TURN_SPEED,
+            yaw_torque: 620.0,
+            yaw_brake_torque: 720.0,
+            body_turn_speed: ROBOT_BODY_TURN_SPEED,
+        }
+    }
+}
+
+/// Deterministic Y-axis quaternion for heading `yaw` (radians, `0` faces `-Z`, `+PI/2` faces `-X`).
+pub fn quat_from_yaw(yaw: f32) -> Quat {
+    let half = wrap_angle(yaw) * 0.5;
+    let sy = libm::sinf(half);
+    let cy = libm::cosf(half);
+    Quat::from_xyzw(0.0, sy, 0.0, cy).normalize()
+}
+
+/// Extracts horizontal chassis heading `yaw` in `(-PI, PI]` from physical Avian [`Rotation`].
+pub fn heading_yaw_from_rotation(rot: &Rotation) -> f32 {
+    let nose = rot.0 * Vec3::NEG_Z;
+    let len_sq = nose.x * nose.x + nose.z * nose.z;
+    if len_sq > 1e-10 {
+        let yaw = wrap_angle(libm::atan2f(-nose.x, -nose.z));
+        if yaw == 0.0 { 0.0 } else { yaw }
+    } else {
+        0.0
+    }
+}
 
 /// Static arena configuration shared by all peers in a match.
 #[derive(Resource, Clone, Copy, Debug, PartialEq, Reflect, Serialize, Deserialize)]
@@ -198,11 +275,16 @@ impl ArenaUnitInput {
 /// Number of recent applied order IDs retained in [`UnitControlState`] for rollback-safe deduplication.
 pub const RECENT_ORDER_ID_RING_CAP: usize = 16;
 
-/// Authoritative per-unit control & navigation state (eligible for Lightyear rollback history).
+/// Authoritative per-unit control, upper-body aim, and navigation state (eligible for Lightyear rollback history).
 #[derive(Component, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UnitControlState {
     pub input: MoveInput,
+    /// Chassis horizontal heading synced from physical Avian [`Rotation`].
     pub yaw: f32,
+    /// Independent horizontal world-space yaw of the upper robot body/hull (rad, `(-PI, PI]`).
+    pub body_yaw: f32,
+    /// Desired horizontal world-space aim yaw for the upper robot body/hull (rad, `(-PI, PI]`).
+    pub aim_target_yaw: f32,
     pub move_target: Option<[f32; 2]>,
     pub last_applied_order_id: Option<u64>,
     pub recent_order_ids: [u64; RECENT_ORDER_ID_RING_CAP],
@@ -215,6 +297,8 @@ impl Default for UnitControlState {
         Self {
             input: MoveInput::default(),
             yaw: 0.0,
+            body_yaw: 0.0,
+            aim_target_yaw: 0.0,
             move_target: None,
             last_applied_order_id: None,
             recent_order_ids: [0; RECENT_ORDER_ID_RING_CAP],
@@ -401,6 +485,13 @@ impl Plugin for ArenaAvianPlugin {
                 recycle_distance: 0.0,
                 ..Default::default()
             });
+            // Canonicalize sphere-sphere contact normals/anchors by stable PlayerId inside
+            // PhysicsSchedule right after Avian narrow phase so rotated spheres never inherit
+            // entity-index-dependent `rot1 * (rot1^-1 * n)` 1-ULP rounding noise.
+            app.add_systems(
+                PhysicsSchedule,
+                canonicalize_robot_sphere_contacts.in_set(NarrowPhaseSystems::Last),
+            );
         }
 
         app.configure_sets(
@@ -425,7 +516,9 @@ impl Plugin for ArenaAvianPlugin {
         );
         app.add_systems(
             FixedPostUpdate,
-            record_unit_collisions.in_set(ArenaAvianSystems::RecordCollisions),
+            (sync_physical_heading, record_unit_collisions)
+                .chain()
+                .in_set(ArenaAvianSystems::RecordCollisions),
         );
     }
 }
@@ -575,35 +668,179 @@ pub fn spawn_arena_static_geometry(commands: &mut Commands, arena_half_extent: f
     }
 }
 
-/// Returns the Avian 3D dynamic body bundle + SR2 unit components for a spawned player cube.
-pub fn player_unit_bundle(pose: &SpawnPose) -> impl Bundle {
-    let cube_side = PLAYER_CUBE_HALF_EXTENT * 2.0;
-    let pos_vec = Vec3::from_array(pose.position);
+/// Shared single factory constructing a complete Phase 2.2.1 spherical-chassis robot entity
+/// for initial spawn, late join, and checkpoint restoration.
+pub(crate) fn build_robot_unit_bundle(
+    unit: PlayerUnit,
+    control: UnitControlState,
+    pos_vec: Vec3,
+    rot: Rotation,
+    lin_vel: LinearVelocity,
+    ang_vel: AngularVelocity,
+    params: RobotChassisParams,
+) -> impl Bundle {
+    let fixed_pos = Vec3::new(pos_vec.x, params.radius, pos_vec.z);
+    let inertia_vec = Vec3::splat(params.yaw_inertia);
     (
+        (unit, params, control, ArenaUnitInput::default()),
+        (
+            RigidBody::Dynamic,
+            Collider::sphere(params.radius),
+            Mass(params.mass),
+            AngularInertia::new(inertia_vec),
+            ComputedMass::new(params.mass),
+            ComputedAngularInertia::new(inertia_vec),
+            Position(fixed_pos),
+            rot,
+            bevy_transform::components::Transform::from_translation(fixed_pos).with_rotation(rot.0),
+            lin_vel,
+            ang_vel,
+        ),
+        (
+            LockedAxes::new()
+                .lock_translation_y()
+                .lock_rotation_x()
+                .lock_rotation_z(),
+            Friction::new(0.0).with_combine_rule(CoefficientCombine::Min),
+            Restitution::new(params.restitution).with_combine_rule(CoefficientCombine::Max),
+            LinearDamping(0.0),
+            AngularDamping(0.0),
+        ),
+    )
+}
+
+/// Returns the Avian 3D dynamic robot bundle + SR2 unit components for a spawned player.
+pub fn player_unit_bundle(pose: &SpawnPose) -> impl Bundle {
+    let params = RobotChassisParams::default();
+    let yaw = wrap_angle(pose.yaw);
+    let rot = Rotation(quat_from_yaw(yaw));
+    build_robot_unit_bundle(
         PlayerUnit {
             id: pose.id,
             slot: pose.slot,
             color_index: pose.color_index,
         },
         UnitControlState {
-            yaw: pose.yaw,
+            yaw,
+            body_yaw: yaw,
+            aim_target_yaw: yaw,
             ..UnitControlState::default()
         },
-        ArenaUnitInput::default(),
-        RigidBody::Dynamic,
-        Collider::cuboid(cube_side, cube_side, cube_side),
-        Position(pos_vec),
-        Rotation::default(),
-        bevy_transform::components::Transform::from_translation(pos_vec),
+        Vec3::from_array(pose.position),
+        rot,
         LinearVelocity::ZERO,
         AngularVelocity::ZERO,
-        LockedAxes::ROTATION_LOCKED.lock_translation_y(),
-        Friction::new(0.0).with_combine_rule(CoefficientCombine::Min),
-        Restitution::new(0.35).with_combine_rule(CoefficientCombine::Max),
+        params,
     )
 }
 
-/// Deterministic fixed-tick unit steering, RTS order application, and velocity update.
+/// Shared normalized chassis drive command produced identically by Pilot input and `MoveTo` autopilot.
+#[derive(Clone, Copy, Debug, Default)]
+struct ChassisDriveCommand {
+    /// Longitudinal throttle in `[-1.0, 1.0]` along chassis forward (`+1` forward, `-1` reverse, `0` brake).
+    throttle: f32,
+    /// Yaw steering in `[-1.0, 1.0]` around Y (`+1` left/CCW, `-1` right/CW, `0` angular brake).
+    steer: f32,
+}
+
+/// Shared bounded-force / bounded-torque drive controller applied through Avian `Forces`.
+/// Never overwrites `Position`, `Rotation`, `LinearVelocity`, or `AngularVelocity`.
+fn apply_shared_chassis_drive(
+    forces: &mut impl WriteRigidBodyForces,
+    params: &RobotChassisParams,
+    fwd: Vec3,
+    right: Vec3,
+    cmd: ChassisDriveCommand,
+    dt: f32,
+) {
+    let lin_vel = forces.linear_velocity();
+    let ang_vel_y = forces.angular_velocity().y;
+
+    let v_fwd = lin_vel.x * fwd.x + lin_vel.z * fwd.z;
+    let v_lat = lin_vel.x * right.x + lin_vel.z * right.z;
+
+    let throttle = cmd.throttle.clamp(-1.0, 1.0);
+    let steer = cmd.steer.clamp(-1.0, 1.0);
+
+    let v_target = if throttle > 0.0 {
+        throttle * params.max_forward_speed
+    } else if throttle < 0.0 {
+        throttle * params.max_reverse_speed
+    } else {
+        0.0
+    };
+
+    let f_needed = params.mass * (v_target - v_fwd) / dt;
+    let braking_lon = throttle.abs() <= 1e-5 || (throttle * v_fwd < 0.0);
+    let lon_limit = if braking_lon {
+        params.brake_force
+    } else {
+        params.drive_force
+    };
+    let f_fwd = f_needed.clamp(-lon_limit, lon_limit);
+
+    // Bounded lateral grip arrests sideways drift while preserving collision impulse response.
+    let f_lat = (params.mass * (-v_lat) / dt)
+        .clamp(-params.lateral_grip_force, params.lateral_grip_force);
+
+    let world_force = fwd * f_fwd + right * f_lat;
+    if world_force.length_squared() > 1e-12 {
+        forces.apply_force(Vec3::new(world_force.x, 0.0, world_force.z));
+    }
+
+    // Bounded yaw torque accelerates/brakes physical rotation around Y (preserving sign on reverse).
+    let omega_target = steer * params.max_yaw_speed;
+    let tau_needed = params.yaw_inertia * (omega_target - ang_vel_y) / dt;
+    let braking_ang = steer.abs() <= 1e-5 || (steer * ang_vel_y < 0.0);
+    let ang_limit = if braking_ang {
+        params.yaw_brake_torque
+    } else {
+        params.yaw_torque
+    };
+    let tau_y = tau_needed.clamp(-ang_limit, ang_limit);
+    if tau_y.abs() > 1e-9 {
+        forces.apply_torque(Vec3::new(0.0, tau_y, 0.0));
+    }
+}
+
+/// Computes a [`ChassisDriveCommand`] for RTS `MoveTo` navigation using the shared physical chassis drive.
+fn compute_move_to_drive(
+    pos: Vec3,
+    yaw: f32,
+    ang_vel_y: f32,
+    target: [f32; 2],
+    params: &RobotChassisParams,
+) -> (ChassisDriveCommand, bool) {
+    let dx = target[0] - pos.x;
+    let dz = target[1] - pos.z;
+    let dist = libm::sqrtf(dx * dx + dz * dz);
+    if dist <= MOVE_TARGET_ARRIVAL_RADIUS {
+        return (ChassisDriveCommand::default(), true);
+    }
+
+    let desired_yaw = libm::atan2f(-dx, -dz);
+    let err = wrap_angle(desired_yaw - yaw);
+
+    // PD steering damps angular rate before reaching target heading to prevent wobble.
+    let predicted_err = err - ang_vel_y * 0.14;
+    let steer = (predicted_err / 0.42).clamp(-1.0, 1.0);
+
+    // Pivot in place when facing strongly away; smoothly ramp throttle with alignment and braking distance.
+    let align = if err.abs() > 1.25 {
+        0.0
+    } else {
+        libm::cosf(err).max(0.0)
+    };
+    let decel_margin = (params.brake_force / params.mass) * 0.55;
+    let v_approach = libm::sqrtf(2.0 * decel_margin * dist);
+    let speed_ratio = (v_approach / params.max_forward_speed).clamp(0.08, 1.0);
+    let throttle = (align * speed_ratio).clamp(0.0, 1.0);
+
+    (ChassisDriveCommand { throttle, steer }, false)
+}
+
+/// Deterministic fixed-tick robot steering, RTS order application, bounded Avian forces/torques,
+/// and independent horizontal upper-body aiming.
 #[allow(clippy::too_many_arguments)]
 pub fn step_arena_units(
     config: Res<ArenaAvianConfig>,
@@ -615,11 +852,11 @@ pub fn step_arena_units(
     mut units: Query<(
         Entity,
         &PlayerUnit,
+        &RobotChassisParams,
         Option<&ExtraUnitOwner>,
         &ArenaUnitInput,
         &mut UnitControlState,
-        &Position,
-        &mut LinearVelocity,
+        Forces,
     )>,
 ) {
     if !gate.should_step() {
@@ -631,8 +868,7 @@ pub fn step_arena_units(
     }
     sim_counters.unit_steps += 1;
 
-    let max_delta_v = PLAYER_ACCEL * dt;
-    let target_limit = config.arena_half_extent - PLAYER_CUBE_HALF_EXTENT - 0.25;
+    let target_limit = config.arena_half_extent - ROBOT_SPHERE_RADIUS - 0.25;
 
     // Collect and sort by PlayerId so ECS entity allocation order never affects order logs or math.
     let mut ordered_entities: Vec<(PlayerId, Entity)> = units
@@ -642,7 +878,7 @@ pub fn step_arena_units(
     ordered_entities.sort_unstable_by_key(|(id, _)| *id);
 
     for (_player_id, entity) in ordered_entities {
-        let Ok((_, unit, extra_owner, unit_input, mut control, pos, mut lin_vel)) =
+        let Ok((_, unit, params, extra_owner, unit_input, mut control, mut forces)) =
             units.get_mut(entity)
         else {
             continue;
@@ -688,89 +924,167 @@ pub fn step_arena_units(
             }
         }
 
-        // 2. Apply held manual movement input (non-zero manual input cancels active move target).
+        // 2. Apply held input. Manual throttle/turn cancels MoveTo; horizontal aiming alone preserves MoveTo.
         let input = canonical_input.held.clamped();
         control.input = input;
-        if !input.is_zero() {
+        let has_manual_drive = input.has_manual_drive();
+        if has_manual_drive {
             control.move_target = None;
         }
 
-        // 3. Compute desired XZ velocity & yaw update using libm for cross-platform determinism.
-        let mut desired_vx = 0.0f32;
-        let mut desired_vz = 0.0f32;
-
-        if !input.is_zero() {
-            if input.world_relative {
-                let mut dx = input.strafe as f32;
-                let mut dz = -(input.forward as f32);
-                let len = libm::sqrtf(dx * dx + dz * dz);
-                if len > 1e-4 {
-                    dx /= len;
-                    dz /= len;
-                    desired_vx = dx * PLAYER_MOVE_SPEED;
-                    desired_vz = dz * PLAYER_MOVE_SPEED;
-
-                    let target_yaw = libm::atan2f(-dx, -dz);
-                    control.yaw =
-                        step_angle_toward(control.yaw, target_yaw, PLAYER_AUTO_ALIGN_SPEED * dt);
-                }
-            } else {
-                if input.turn != 0 {
-                    control.yaw =
-                        wrap_angle(control.yaw + (input.turn as f32) * PLAYER_TURN_SPEED * dt);
-                }
-                let sin_y = libm::sinf(control.yaw);
-                let cos_y = libm::cosf(control.yaw);
-                let fwd_x = -sin_y;
-                let fwd_z = -cos_y;
-                let right_x = cos_y;
-                let right_z = -sin_y;
-
-                let mut dx = fwd_x * (input.forward as f32) + right_x * (input.strafe as f32);
-                let mut dz = fwd_z * (input.forward as f32) + right_z * (input.strafe as f32);
-                let len = libm::sqrtf(dx * dx + dz * dz);
-                if len > 1e-4 {
-                    dx /= len;
-                    dz /= len;
-                    desired_vx = dx * PLAYER_MOVE_SPEED;
-                    desired_vz = dz * PLAYER_MOVE_SPEED;
-                }
-            }
-        } else if let Some([tx, tz]) = control.move_target {
-            let dx = tx - pos.0.x;
-            let dz = tz - pos.0.z;
-            let dist = libm::sqrtf(dx * dx + dz * dz);
-            if dist <= MOVE_TARGET_ARRIVAL_RADIUS {
-                control.move_target = None;
-            } else {
-                let nx = dx / dist;
-                let nz = dz / dist;
-                let speed = if dist < 1.5 {
-                    PLAYER_MOVE_SPEED * (dist / 1.5).max(0.25)
-                } else {
-                    PLAYER_MOVE_SPEED
-                };
-                desired_vx = nx * speed;
-                desired_vz = nz * speed;
-
-                let target_yaw = libm::atan2f(-nx, -nz);
-                control.yaw =
-                    step_angle_toward(control.yaw, target_yaw, PLAYER_AUTO_ALIGN_SPEED * dt);
-            }
+        // 3. Independent horizontal upper-body aiming along shortest arc with bounded angular speed.
+        if let Some(q) = input.aim_yaw_q {
+            control.aim_target_yaw = dequantize_aim_yaw(q);
         }
+        control.body_yaw = step_angle_toward(
+            control.body_yaw,
+            control.aim_target_yaw,
+            params.body_turn_speed * dt,
+        );
 
-        // 4. Deterministic velocity step on XZ (leave Y to Avian gravity & floor contact solver).
-        let dvx = desired_vx - lin_vel.0.x;
-        let dvz = desired_vz - lin_vel.0.z;
-        let dv_len = libm::sqrtf(dvx * dvx + dvz * dvz);
-        if dv_len <= max_delta_v || dv_len <= 1e-6 {
-            lin_vel.0.x = desired_vx;
-            lin_vel.0.z = desired_vz;
+        // 4. Derive current chassis heading strictly from physical Avian Rotation.
+        let pos = forces.position();
+        let rot = forces.rotation();
+        let yaw = heading_yaw_from_rotation(&Rotation(rot));
+        control.yaw = yaw;
+
+        let nose = rot * Vec3::NEG_Z;
+        let nose_len = libm::sqrtf(nose.x * nose.x + nose.z * nose.z);
+        let fwd = if nose_len > 1e-6 {
+            Vec3::new(nose.x / nose_len, 0.0, nose.z / nose_len)
         } else {
-            let scale = max_delta_v / dv_len;
-            lin_vel.0.x += dvx * scale;
-            lin_vel.0.z += dvz * scale;
+            Vec3::NEG_Z
+        };
+        let right = Vec3::new(-fwd.z, 0.0, fwd.x);
+
+        // 5. Apply bounded forces & yaw torque via Avian Forces (never overwrite velocities/poses).
+        if has_manual_drive && input.world_relative {
+            // Preserved world-relative harness drive (still via bounded forces & physical torque).
+            let mut dx = input.strafe as f32;
+            let mut dz = -(input.forward as f32);
+            let len = libm::sqrtf(dx * dx + dz * dz);
+            let lin_vel = forces.linear_velocity();
+            let ang_vel_y = forces.angular_velocity().y;
+            if len > 1e-4 {
+                dx /= len;
+                dz /= len;
+                let desired_vx = dx * params.max_forward_speed;
+                let desired_vz = dz * params.max_forward_speed;
+                let fx = params.mass * (desired_vx - lin_vel.x) / dt;
+                let fz = params.mass * (desired_vz - lin_vel.z) / dt;
+                let f_len = libm::sqrtf(fx * fx + fz * fz);
+                let (afx, afz) = if f_len > params.drive_force && f_len > 1e-6 {
+                    let s = params.drive_force / f_len;
+                    (fx * s, fz * s)
+                } else {
+                    (fx, fz)
+                };
+                forces.apply_force(Vec3::new(afx, 0.0, afz));
+
+                let target_yaw = libm::atan2f(-dx, -dz);
+                let err = wrap_angle(target_yaw - yaw);
+                let steer = ((err - ang_vel_y * 0.14) / 0.42).clamp(-1.0, 1.0);
+                let omega_target = steer * params.max_yaw_speed;
+                let tau_y = (params.yaw_inertia * (omega_target - ang_vel_y) / dt)
+                    .clamp(-params.yaw_torque, params.yaw_torque);
+                if tau_y.abs() > 1e-9 {
+                    forces.apply_torque(Vec3::new(0.0, tau_y, 0.0));
+                }
+            } else {
+                apply_shared_chassis_drive(
+                    &mut forces,
+                    params,
+                    fwd,
+                    right,
+                    ChassisDriveCommand::default(),
+                    dt,
+                );
+            }
+        } else if has_manual_drive {
+            // Pilot chassis drive: W/S throttle along chassis, A/D yaw turn (sign preserved on reverse, no strafe).
+            let cmd = ChassisDriveCommand {
+                throttle: f32::from(input.forward),
+                steer: f32::from(input.turn),
+            };
+            apply_shared_chassis_drive(&mut forces, params, fwd, right, cmd, dt);
+        } else if let Some(target) = control.move_target {
+            // MoveTo autopilot uses the exact same physical chassis drive controller.
+            let ang_vel_y = forces.angular_velocity().y;
+            let (cmd, arrived) = compute_move_to_drive(pos, yaw, ang_vel_y, target, params);
+            if arrived {
+                control.move_target = None;
+            }
+            apply_shared_chassis_drive(&mut forces, params, fwd, right, cmd, dt);
+        } else {
+            // Neutral input: apply bounded longitudinal, lateral, and angular braking to rest.
+            apply_shared_chassis_drive(
+                &mut forces,
+                params,
+                fwd,
+                right,
+                ChassisDriveCommand::default(),
+                dt,
+            );
         }
+    }
+}
+
+/// Removes `rot1 * (rot1^-1 * n)` floating-point asymmetry on Avian sphere-sphere robot contacts
+/// by expressing each robot-vs-robot manifold normal and radial anchors in canonical `PlayerId` order.
+fn canonicalize_robot_sphere_contacts(
+    mut contact_graph: ResMut<ContactGraph>,
+    units: Query<(&PlayerUnit, &Position, &RobotChassisParams)>,
+) {
+    for pair in contact_graph.iter_active_mut() {
+        let (Ok((u1, p1, c1)), Ok((u2, p2, c2))) =
+            (units.get(pair.collider1), units.get(pair.collider2))
+        else {
+            continue;
+        };
+        let (pa, ra, pb, rb, flipped) = if u1.id <= u2.id {
+            (p1.0, c1.radius, p2.0, c2.radius, false)
+        } else {
+            (p2.0, c2.radius, p1.0, c1.radius, true)
+        };
+        let dx = pb.x - pa.x;
+        let dz = pb.z - pa.z;
+        let dist = libm::sqrtf(dx * dx + dz * dz);
+        if dist <= 1e-6 {
+            continue;
+        }
+        let n_ab = Vec3::new(dx / dist, 0.0, dz / dist);
+        let signed_dist = dist - (ra + rb);
+        let anchor_a = n_ab * (ra + signed_dist * 0.5);
+        let anchor_b = -n_ab * (rb + signed_dist * 0.5);
+
+        let (normal, anchor1, anchor2) = if flipped {
+            (-n_ab, anchor_b, anchor_a)
+        } else {
+            (n_ab, anchor_a, anchor_b)
+        };
+        for manifold in &mut pair.manifolds {
+            manifold.normal = normal;
+            for pt in &mut manifold.points {
+                pt.anchor1 = anchor1;
+                pt.anchor2 = anchor2;
+                pt.penetration = -signed_dist;
+            }
+        }
+    }
+}
+
+/// Keeps `UnitControlState::yaw` synchronized with physical Avian [`Rotation`] right after
+/// `PhysicsSystems::StepSimulation` (before snapshots, hashes, and rollback history capture).
+pub fn sync_physical_heading(
+    gate: Res<LockstepTickGate>,
+    physics_time: Res<Time<Physics>>,
+    mut units: Query<(&Rotation, &mut UnitControlState), With<PlayerUnit>>,
+) {
+    if !gate.should_step() || physics_time.is_paused() || physics_time.delta_secs() <= 0.0 {
+        return;
+    }
+    for (rot, mut control) in &mut units {
+        control.yaw = heading_yaw_from_rotation(rot);
     }
 }
 
@@ -839,6 +1153,10 @@ pub struct ExtendedPlayerState {
     pub linear_velocity: [f32; 3],
     pub angular_velocity: [f32; 3],
     pub yaw: f32,
+    #[serde(default)]
+    pub body_yaw: f32,
+    #[serde(default)]
+    pub aim_target_yaw: f32,
     pub input: MoveInput,
     pub move_target: Option<[f32; 2]>,
     pub last_applied_order_id: Option<u64>,
@@ -864,7 +1182,7 @@ pub struct ExtendedArenaSnapshot {
 }
 
 #[inline]
-fn canonical_quat_xyzw(rot: &Rotation) -> [f32; 4] {
+pub(crate) fn canonical_quat_xyzw(rot: &Rotation) -> [f32; 4] {
     let q = rot.0;
     let mut xyzw = [q.x, q.y, q.z, q.w];
     // Normalize sign so q and -q represent the exact same 3D orientation canonically.
@@ -949,10 +1267,12 @@ pub fn project_extended_arena_snapshot(world: &mut World, tick: u64) -> Extended
                 slot: unit.slot,
                 color_index: unit.color_index,
                 position: [pos.0.x, pos.0.y, pos.0.z],
-                rotation: canonical_quat_xyzw(rot),
+                rotation: [rot.0.x, rot.0.y, rot.0.z, rot.0.w],
                 linear_velocity: [lin_vel.0.x, lin_vel.0.y, lin_vel.0.z],
                 angular_velocity: [ang_vel.0.x, ang_vel.0.y, ang_vel.0.z],
-                yaw: control.yaw,
+                yaw: heading_yaw_from_rotation(rot),
+                body_yaw: control.body_yaw,
+                aim_target_yaw: control.aim_target_yaw,
                 input: control.input,
                 move_target: control.move_target,
                 last_applied_order_id: control.last_applied_order_id,
@@ -1006,16 +1326,22 @@ pub fn canonical_extended_snapshot_hash_hex(snapshot: &ExtendedArenaSnapshot) ->
     hasher.update((ordered.len() as u32).to_le_bytes());
 
     for player in ordered.values() {
+        let canon_rot = canonical_quat_xyzw(&Rotation(Quat::from_xyzw(
+            player.rotation[0],
+            player.rotation[1],
+            player.rotation[2],
+            player.rotation[3],
+        )));
         hasher.update(player.id.to_le_bytes());
         hasher.update([player.slot, player.color_index]);
         for v in [
             player.position[0],
             player.position[1],
             player.position[2],
-            player.rotation[0],
-            player.rotation[1],
-            player.rotation[2],
-            player.rotation[3],
+            canon_rot[0],
+            canon_rot[1],
+            canon_rot[2],
+            canon_rot[3],
             player.linear_velocity[0],
             player.linear_velocity[1],
             player.linear_velocity[2],
@@ -1023,6 +1349,8 @@ pub fn canonical_extended_snapshot_hash_hex(snapshot: &ExtendedArenaSnapshot) ->
             player.angular_velocity[1],
             player.angular_velocity[2],
             player.yaw,
+            player.body_yaw,
+            player.aim_target_yaw,
         ] {
             hasher.update(canonical_f32_le_bytes(v));
         }
@@ -1032,6 +1360,13 @@ pub fn canonical_extended_snapshot_hash_hex(snapshot: &ExtendedArenaSnapshot) ->
             player.input.turn as u8,
             u8::from(player.input.world_relative),
         ]);
+        match player.input.aim_yaw_q {
+            None => hasher.update([0u8]),
+            Some(q) => {
+                hasher.update([1u8]);
+                hasher.update(q.to_le_bytes());
+            }
+        }
         match player.move_target {
             None => hasher.update([0u8]),
             Some([tx, tz]) => {
@@ -1070,15 +1405,21 @@ pub fn canonical_extended_snapshot_hash_hex(snapshot: &ExtendedArenaSnapshot) ->
 /// Players are always sorted by ascending `PlayerId`, excluding ECS `Entity` IDs and visual transforms.
 pub fn project_arena_snapshot(world: &mut World, tick: u64) -> ArenaSnapshot {
     let config = *world.resource::<ArenaAvianConfig>();
-    let mut query = world.query::<(&PlayerUnit, &Position, &LinearVelocity, &UnitControlState)>();
+    let mut query = world.query::<(
+        &PlayerUnit,
+        &Position,
+        &Rotation,
+        &LinearVelocity,
+        &UnitControlState,
+    )>();
     let mut players: Vec<PlayerCubeState> = query
         .iter(world)
-        .map(|(unit, pos, vel, control)| PlayerCubeState {
+        .map(|(unit, pos, rot, vel, control)| PlayerCubeState {
             id: unit.id,
             color_index: unit.color_index,
             position: [pos.0.x, pos.0.y, pos.0.z],
             velocity: [vel.0.x, vel.0.y, vel.0.z],
-            yaw: control.yaw,
+            yaw: heading_yaw_from_rotation(rot),
             input: control.input,
             move_target: control.move_target,
         })
@@ -1140,6 +1481,13 @@ pub fn canonical_snapshot_hash_hex(snapshot: &ArenaSnapshot) -> String {
             player.input.turn as u8,
             u8::from(player.input.world_relative),
         ]);
+        match player.input.aim_yaw_q {
+            None => hasher.update([0u8]),
+            Some(q) => {
+                hasher.update([1u8]);
+                hasher.update(q.to_le_bytes());
+            }
+        }
         match player.move_target {
             None => hasher.update([0u8]),
             Some([tx, tz]) => {
@@ -1211,6 +1559,7 @@ mod tests {
                         strafe: -1,
                         turn: 0,
                         world_relative: true,
+                        aim_yaw_q: Some(sr2_protocol::quantize_aim_yaw(1.1)),
                     },
                     move_target: Some([8.0, -6.0]),
                 },
@@ -1262,6 +1611,7 @@ mod tests {
             strafe: 1,
             turn: 0,
             world_relative: true,
+            aim_yaw_q: None,
         };
         app_a
             .world_mut()
@@ -1521,6 +1871,7 @@ mod tests {
             strafe: 0,
             turn: 0,
             world_relative: true,
+            aim_yaw_q: None,
         };
         let pos_before = app.world().get::<Position>(entities[&1001]).unwrap().0;
 
@@ -1567,5 +1918,342 @@ mod tests {
             app.world().get::<Position>(entities[&1001]).unwrap().0.distance(pos_before) > 0.5,
             "expected unit to move once ticks were admitted"
         );
+    }
+
+    #[test]
+    fn upper_body_aim_rotates_independently_of_chassis_along_shortest_arc_and_hashes() {
+        let mut app = build_standalone_app(30, 77);
+        let entities = spawn_world_with_poses(
+            &mut app,
+            &[SpawnPose {
+                id: 1,
+                slot: 0,
+                color_index: 0,
+                position: [0.0, ROBOT_SPHERE_RADIUS, 0.0],
+                yaw: 0.0,
+            }],
+        );
+        app.update(); // prime TimePlugin dt=0
+
+        let target_rad = 2.6_f32;
+        let target_q = sr2_protocol::quantize_aim_yaw(target_rad);
+        let expected_target = dequantize_aim_yaw(target_q);
+        let params = RobotChassisParams::default();
+        let max_step = params.body_turn_speed / 30.0 + 1e-4;
+
+        let mut prev_body = 0.0_f32;
+        for tick in 1..=24u64 {
+            let mut input = TickInput::empty();
+            input.held.world_relative = false;
+            input.held.forward = 1;
+            input.held.turn = -1; // turn chassis clockwise (negative yaw)
+            input.held.aim_yaw_q = Some(target_q);
+            app.world_mut()
+                .get_mut::<ArenaUnitInput>(entities[&1])
+                .unwrap()
+                .tick_input = input;
+            app.update();
+
+            let ext = project_extended_arena_snapshot(app.world_mut(), tick);
+            let p = &ext.players[0];
+            let delta = wrap_angle(p.body_yaw - prev_body);
+            assert!(
+                delta >= -1e-5 && delta <= max_step,
+                "tick {tick}: body_yaw must advance along positive shortest arc within speed cap, delta={delta}"
+            );
+            prev_body = p.body_yaw;
+        }
+
+        let cp = capture_world_checkpoint(app.world_mut(), 24);
+        let p = &cp.players[0];
+        assert!(
+            p.yaw < -0.5,
+            "expected chassis to rotate clockwise independently, yaw={}",
+            p.yaw
+        );
+        assert!(
+            wrap_angle(p.body_yaw - expected_target).abs() < 1e-3,
+            "expected upper body to converge to aimed target {expected_target}, got {}",
+            p.body_yaw
+        );
+        assert!(
+            (p.aim_target_yaw - expected_target).abs() < 1e-5,
+            "expected aim_target_yaw={expected_target}, got {}",
+            p.aim_target_yaw
+        );
+
+        // Changing body_yaw or aim_target_yaw must change extended_state_hash.
+        let mut altered = cp.clone();
+        altered.players[0].body_yaw = wrap_angle(altered.players[0].body_yaw + 0.25);
+        assert_ne!(
+            canonical_extended_snapshot_hash_hex(&altered.to_extended_snapshot()),
+            cp.extended_state_hash
+        );
+
+        // Restoring checkpoint preserves body_yaw & aim_target_yaw bit-exact on continuation.
+        let mut replay = build_standalone_app(30, 77);
+        restore_world_from_checkpoint(replay.world_mut(), &cp);
+        replay.update();
+        let next_q = sr2_protocol::quantize_aim_yaw(-2.4);
+        for tick in 25..=34u64 {
+            let mut input = TickInput::empty();
+            input.held.world_relative = false;
+            input.held.forward = 0;
+            input.held.turn = 1;
+            input.held.aim_yaw_q = Some(next_q);
+            app.world_mut()
+                .get_mut::<ArenaUnitInput>(entities[&1])
+                .unwrap()
+                .tick_input = input.clone();
+            let replay_e = replay
+                .world_mut()
+                .query_filtered::<Entity, With<PlayerUnit>>()
+                .single(replay.world())
+                .unwrap();
+            replay
+                .world_mut()
+                .get_mut::<ArenaUnitInput>(replay_e)
+                .unwrap()
+                .tick_input = input;
+            app.update();
+            replay.update();
+            assert_eq!(
+                capture_world_checkpoint(replay.world_mut(), tick).extended_state_hash,
+                capture_world_checkpoint(app.world_mut(), tick).extended_state_hash
+            );
+        }
+    }
+
+    #[test]
+    fn move_to_uses_shared_drive_preserves_on_aim_cancels_on_drive_and_stops_without_oscillation() {
+        let mut app = build_standalone_app(30, 88);
+        let entities = spawn_world_with_poses(
+            &mut app,
+            &[SpawnPose {
+                id: 1,
+                slot: 0,
+                color_index: 0,
+                position: [0.0, ROBOT_SPHERE_RADIUS, 0.0],
+                yaw: 0.0,
+            }],
+        );
+        app.update(); // prime dt=0
+
+        // Issue MoveTo order on tick 1 alongside independent horizontal aiming.
+        let aim_q = sr2_protocol::quantize_aim_yaw(1.8);
+        let mut first_input = TickInput::empty();
+        first_input.held.aim_yaw_q = Some(aim_q);
+        first_input.orders.push(TickOrder::move_primary(1, [5.0, -4.0]));
+        app.world_mut()
+            .get_mut::<ArenaUnitInput>(entities[&1])
+            .unwrap()
+            .tick_input = first_input;
+        app.update();
+
+        // Keep changing aim target while MoveTo executes (and send strafe=1 in pilot mode which must NOT cancel MoveTo).
+        let mut saw_physical_turn = false;
+        let mut arrived_tick = None;
+        for tick in 2..=120u64 {
+            let mut input = TickInput::empty();
+            input.held.world_relative = false;
+            input.held.strafe = if tick < 10 { 1 } else { 0 };
+            input.held.aim_yaw_q = Some(sr2_protocol::quantize_aim_yaw(if tick < 20 { 1.8 } else { -1.2 }));
+            app.world_mut()
+                .get_mut::<ArenaUnitInput>(entities[&1])
+                .unwrap()
+                .tick_input = input;
+            app.update();
+
+            let ext = project_extended_arena_snapshot(app.world_mut(), tick);
+            let p = &ext.players[0];
+            if p.angular_velocity[1].abs() > 0.1 {
+                saw_physical_turn = true;
+            }
+            if tick <= 10 {
+                assert_eq!(
+                    p.move_target,
+                    Some([5.0, -4.0]),
+                    "aiming (and unused pilot strafe) must preserve MoveTo on tick {tick}"
+                );
+            }
+            if p.move_target.is_none() && arrived_tick.is_none() {
+                arrived_tick = Some(tick);
+            }
+        }
+        assert!(saw_physical_turn, "MoveTo must steer via physical yaw torque");
+        let arrived = arrived_tick.expect("robot must arrive at MoveTo target");
+        assert!(arrived <= 100, "expected timely arrival, arrived at tick {arrived}");
+
+        // Continue 20 ticks after arrival: robot must brake cleanly without oscillation.
+        for _ in 0..20 {
+            app.world_mut()
+                .get_mut::<ArenaUnitInput>(entities[&1])
+                .unwrap()
+                .tick_input = TickInput::empty();
+            app.update();
+        }
+        let settled = project_extended_arena_snapshot(app.world_mut(), 140);
+        let p = &settled.players[0];
+        let dist = libm::sqrtf((p.position[0] - 5.0).powi(2) + (p.position[2] + 4.0).powi(2));
+        let speed = libm::sqrtf(p.linear_velocity[0].powi(2) + p.linear_velocity[2].powi(2));
+        assert!(dist <= MOVE_TARGET_ARRIVAL_RADIUS + 0.15, "settled dist={dist}");
+        assert!(speed < 0.05, "expected settled rest without oscillation, speed={speed}");
+        assert!(
+            wrap_angle(p.body_yaw - dequantize_aim_yaw(sr2_protocol::quantize_aim_yaw(-1.2))).abs() < 1e-2,
+            "body_yaw must track independent aim during MoveTo"
+        );
+
+        // Verify manual throttle, manual turn, and explicit Cancel each terminate MoveTo immediately.
+        for (order_id, cancel_kind) in [(10, "throttle"), (11, "turn"), (12, "cancel")] {
+            let mut order_in = TickInput::empty();
+            order_in.orders.push(TickOrder::move_primary(order_id, [-10.0, 10.0]));
+            app.world_mut()
+                .get_mut::<ArenaUnitInput>(entities[&1])
+                .unwrap()
+                .tick_input = order_in;
+            app.update();
+            assert!(
+                project_arena_snapshot(app.world_mut(), 1).players[0]
+                    .move_target
+                    .is_some()
+            );
+
+            let mut stop_in = TickInput::empty();
+            match cancel_kind {
+                "throttle" => stop_in.held.forward = -1,
+                "turn" => stop_in.held.turn = 1,
+                "cancel" => stop_in.orders.push(TickOrder::cancel_primary(order_id + 100)),
+                _ => unreachable!(),
+            }
+            app.world_mut()
+                .get_mut::<ArenaUnitInput>(entities[&1])
+                .unwrap()
+                .tick_input = stop_in;
+            app.update();
+            assert_eq!(
+                project_arena_snapshot(app.world_mut(), 2).players[0].move_target,
+                None,
+                "{cancel_kind} must cancel active MoveTo"
+            );
+        }
+    }
+
+    #[test]
+    fn braking_and_reverse_preserve_turn_sign_and_speed_caps() {
+        let params = RobotChassisParams::default();
+        let mut app = build_standalone_app(30, 99);
+        let entities = spawn_world_with_poses(
+            &mut app,
+            &[SpawnPose {
+                id: 1,
+                slot: 0,
+                color_index: 0,
+                position: [0.0, ROBOT_SPHERE_RADIUS, 0.0],
+                yaw: 0.0,
+            }],
+        );
+        app.update();
+
+        // Accelerate forward to steady cruise, verify forward speed cap.
+        for _ in 0..20 {
+            let mut input = TickInput::empty();
+            input.held.forward = 1;
+            app.world_mut()
+                .get_mut::<ArenaUnitInput>(entities[&1])
+                .unwrap()
+                .tick_input = input;
+            app.update();
+        }
+        let cruise = project_extended_arena_snapshot(app.world_mut(), 20).players[0].clone();
+        let cruise_speed = libm::sqrtf(
+            cruise.linear_velocity[0].powi(2) + cruise.linear_velocity[2].powi(2),
+        );
+        assert!(
+            cruise_speed > 7.5 && cruise_speed <= params.max_forward_speed + 0.05,
+            "cruise_speed={cruise_speed}"
+        );
+
+        // Release gas: bounded braking must stop cleanly without reversing direction.
+        for _ in 0..15 {
+            app.world_mut()
+                .get_mut::<ArenaUnitInput>(entities[&1])
+                .unwrap()
+                .tick_input = TickInput::empty();
+            app.update();
+        }
+        let stopped = project_extended_arena_snapshot(app.world_mut(), 35).players[0].clone();
+        let stop_speed = libm::sqrtf(
+            stopped.linear_velocity[0].powi(2) + stopped.linear_velocity[2].powi(2),
+        );
+        assert!(stop_speed < 0.05, "expected complete stop after braking, speed={stop_speed}");
+        assert!(stopped.linear_velocity[2] <= 0.01, "braking must not overshoot into reverse");
+
+        // Reverse with left/right turn: speed stays <= max_reverse_speed and turn sign is preserved.
+        for sign in [-1i8, 1i8] {
+            let mut rev_app = build_standalone_app(30, 100);
+            let ents = spawn_world_with_poses(
+                &mut rev_app,
+                &[SpawnPose {
+                    id: 1,
+                    slot: 0,
+                    color_index: 0,
+                    position: [0.0, ROBOT_SPHERE_RADIUS, 0.0],
+                    yaw: 0.0,
+                }],
+            );
+            rev_app.update();
+            for _ in 0..12 {
+                let mut input = TickInput::empty();
+                input.held.forward = -1;
+                input.held.turn = sign;
+                rev_app
+                    .world_mut()
+                    .get_mut::<ArenaUnitInput>(ents[&1])
+                    .unwrap()
+                    .tick_input = input;
+                rev_app.update();
+            }
+            let p = &project_extended_arena_snapshot(rev_app.world_mut(), 12).players[0];
+            let speed = libm::sqrtf(p.linear_velocity[0].powi(2) + p.linear_velocity[2].powi(2));
+            assert!(
+                speed > 1.0 && speed <= params.max_reverse_speed + 0.05,
+                "reverse speed={speed}"
+            );
+            assert!(
+                p.angular_velocity[1] * f32::from(sign) > 0.5,
+                "reverse turn sign must match forward turn sign: sign={sign} omega={}",
+                p.angular_velocity[1]
+            );
+        }
+    }
+
+    #[test]
+    fn late_join_checkpoint_spawns_with_matching_physical_rotation_and_body_heading() {
+        let mut app = build_standalone_app(30, 123);
+        let _ = spawn_world_with_poses(
+            &mut app,
+            &[SpawnPose {
+                id: 100,
+                slot: 0,
+                color_index: 0,
+                position: [-4.0, ROBOT_SPHERE_RADIUS, 2.0],
+                yaw: 0.5,
+            }],
+        );
+        app.update();
+        let base = capture_world_checkpoint(app.world_mut(), 0);
+        let next = apply_roster_changes_to_checkpoint(&base, 2, &[200], &[]);
+        next.verify_integrity().expect("valid late-join checkpoint");
+
+        let mut restored = build_standalone_app(30, 123);
+        restore_world_from_checkpoint(restored.world_mut(), &next);
+        restored.update();
+        let cp = capture_world_checkpoint(restored.world_mut(), 0);
+        let joiner = cp.players.iter().find(|p| p.id == 200).unwrap();
+        let nose = Quat::from_array(joiner.rotation) * Vec3::NEG_Z;
+        let expected = Vec3::new(-joiner.yaw.sin(), 0.0, -joiner.yaw.cos());
+        assert!((nose - expected).length() < 1e-5);
+        assert!((joiner.body_yaw - joiner.yaw).abs() < 1e-5);
+        assert!((joiner.aim_target_yaw - joiner.yaw).abs() < 1e-5);
     }
 }

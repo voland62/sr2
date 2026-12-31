@@ -1021,6 +1021,7 @@ impl Cluster {
                     strafe: 0,
                     turn: 0,
                     world_relative,
+                    aim_yaw_q: None,
                 };
                 p.session.set_local_input(p.current_input, 0.0);
                 p.session.sim().tick

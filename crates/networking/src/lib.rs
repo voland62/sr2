@@ -744,6 +744,7 @@ mod tests {
                 strafe: -1,
                 turn: 0,
                 world_relative: true,
+                aim_yaw_q: None,
             },
             position: [1.0, 0.6, -2.5],
             velocity: [3.0, 0.0, -4.0],

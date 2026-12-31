@@ -651,7 +651,7 @@ fn sync_hud_text_and_roster(
                 let rgb = player_color_rgb(player.color_index);
                 let swatch = Color::srgb(rgb[0], rgb[1], rgb[2]);
                 let short_id = format!("{:04X}", (player.id & 0xFFFF) as u16);
-                let mut label = format!("Cube #{short_id}");
+                let mut label = format!("Robot #{short_id}");
                 if player.is_local {
                     label.push_str(" (YOU)");
                 }

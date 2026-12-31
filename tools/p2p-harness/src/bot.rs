@@ -22,6 +22,7 @@ pub fn walk_pattern_input(elapsed_secs: f32) -> MoveInput {
         strafe,
         turn: 0,
         world_relative: true,
+        aim_yaw_q: None,
     }
 }
 

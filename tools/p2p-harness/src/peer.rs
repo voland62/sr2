@@ -765,6 +765,7 @@ pub fn run_peer(args: &[String]) -> ExitCode {
                                 strafe: 0,
                                 turn: 0,
                                 world_relative,
+                                aim_yaw_q: None,
                             };
                             session.set_local_input(current_input, 0.0);
                         }
@@ -912,6 +913,7 @@ mod tests {
                     strafe: -1,
                     turn: 0,
                     world_relative: true,
+                    aim_yaw_q: None,
                 },
             },
             PeerCommand::MoveTo { x: 4.5, z: -3.25 },

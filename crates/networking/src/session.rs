@@ -2053,6 +2053,7 @@ mod tests {
                             strafe: 0,
                             turn: 0,
                             world_relative: true,
+                            aim_yaw_q: None,
                         },
                         position: [1.0, 0.6, 2.0],
                         velocity: [9.5, 0.0, 0.0],

@@ -129,15 +129,16 @@ impl TickInput {
         }
     }
 
-    /// Returns `true` when held input is neutral and no one-shot orders are present.
+    /// Returns `true` when held input is neutral (no drive and no aim target) and no one-shot orders are present.
     pub fn is_empty(&self) -> bool {
-        self.held.is_zero() && self.orders.is_empty()
+        self.held.is_zero() && self.held.aim_yaw_q.is_none() && self.orders.is_empty()
     }
 
     /// Deterministic wire-size estimate in bytes (independent of JSON vs binary codec).
     pub fn estimated_wire_bytes(&self) -> usize {
-        // 4 bytes held input + 2 bytes order count
-        let mut bytes = 6usize;
+        // 4 bytes held axes + 1..3 bytes optional aim_yaw_q + 2 bytes order count
+        let aim_bytes = if self.held.aim_yaw_q.is_some() { 3 } else { 1 };
+        let mut bytes = 6usize + aim_bytes;
         for order in &self.orders {
             // 8 bytes id + 1 byte kind tag + 8 bytes payload + 2 bytes unit count + 8 bytes per UnitId
             let kind_bytes = match order.kind {
@@ -324,6 +325,7 @@ mod tests {
                     strafe: -1,
                     turn: 1,
                     world_relative: true,
+                    aim_yaw_q: Some(1234),
                 },
                 orders: vec![
                     TickOrder::move_units(20, units.clone(), [8.25, -6.5]),
@@ -384,6 +386,7 @@ mod tests {
                 strafe: -9,
                 turn: 0,
                 world_relative: false,
+                aim_yaw_q: Some(i16::MIN),
             },
             orders: vec![
                 TickOrder::move_units(50, vec![300, 100, 200, 100], [-0.0, 4.0]),
@@ -399,6 +402,7 @@ mod tests {
                 strafe: -1,
                 turn: 0,
                 world_relative: false,
+                aim_yaw_q: Some(crate::AIM_YAW_QUANT_MAX),
             }
         );
         assert_eq!(canon.orders.len(), 2);

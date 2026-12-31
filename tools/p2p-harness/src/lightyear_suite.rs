@@ -923,6 +923,7 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
                             strafe: 1,
                             turn: 0,
                             world_relative: true,
+                            aim_yaw_q: None,
                         }));
                     }
                     _ => {}
@@ -1325,6 +1326,7 @@ pub fn run_lightyear_peer(args: &[String]) -> ExitCode {
                                 strafe: 0,
                                 turn: 1,
                                 world_relative: false,
+                                aim_yaw_q: None,
                             }));
                         }
                         if !script_commands_sent && calc_now >= 12 {

@@ -11,7 +11,7 @@ use sr2_protocol::session::{Command, GameEvent, GameSession, SessionState};
 use sr2_protocol::{
     AppSceneMode, ArenaSnapshot, CameraMode, DEFAULT_ROOM_ID, HudSnapshot, MoveInput,
     PLAYER_COLOR_PALETTE, PlatformConfig, PlayerCubeState, PlayerHudInfo, PlayerId, UiCommand,
-    player_color_rgb,
+    player_color_rgb, quantize_aim_yaw,
 };
 use sr2_ui_bevy::{HudInputCapture, HudUiCommands, HudUiConfig, HudUiState, Sr2HudPlugin};
 
@@ -34,7 +34,7 @@ const PLAYER_CUBE_HALF_EXTENT: f32 = 0.6;
 const VISUAL_CORRECTION_DECAY_RATE: f32 = 18.0;
 const VISUAL_CORRECTION_MIN_DELTA_M: f32 = 0.05;
 const VISUAL_CORRECTION_MAX_DELTA_M: f32 = 3.0;
-const PILOT_YAW_ALIGN_DEADZONE_RAD: f32 = 0.06;
+const PILOT_AIM_PLANE_Y: f32 = 0.80;
 
 pub struct ArenaScenePlugin {
     pub config: PlatformConfig,
@@ -129,6 +129,9 @@ struct ArenaRunner {
     last_observed_calc_tick: u64,
     prev_players: BTreeMap<PlayerId, PlayerCubeState>,
     curr_players: BTreeMap<PlayerId, PlayerCubeState>,
+    prev_body_yaws: BTreeMap<PlayerId, f32>,
+    curr_body_yaws: BTreeMap<PlayerId, f32>,
+    latest_pilot_aim_point: Option<Vec3>,
     last_visual_positions: BTreeMap<PlayerId, Vec3>,
     visual_correction_offsets: BTreeMap<PlayerId, Vec3>,
     pending_visual_probes: Vec<PendingVisualLatencyProbe>,
@@ -142,8 +145,13 @@ struct ArenaRunner {
 
 impl ArenaRunner {
     fn new(config: &PlatformConfig) -> Result<Self, String> {
-        let session = ArenaSessionAdapter::from_config(config)?;
+        let mut session = ArenaSessionAdapter::from_config(config)?;
         let init_players = snapshot_player_map(session.snapshot());
+        let init_body_yaws: BTreeMap<PlayerId, f32> = session
+            .player_body_yaws()
+            .into_iter()
+            .map(|(id, (body_yaw, _))| (id, body_yaw))
+            .collect();
         let enable_telemetry_capture =
             config.enable_telemetry_capture || config.telemetry_jsonl_path.is_some();
 
@@ -180,6 +188,9 @@ impl ArenaRunner {
             last_observed_calc_tick: 0,
             prev_players: init_players.clone(),
             curr_players: init_players,
+            prev_body_yaws: init_body_yaws.clone(),
+            curr_body_yaws: init_body_yaws,
+            latest_pilot_aim_point: None,
             last_visual_positions: BTreeMap::new(),
             visual_correction_offsets: BTreeMap::new(),
             pending_visual_probes: Vec::new(),
@@ -197,8 +208,17 @@ impl ArenaRunner {
         self.last_observed_epoch = 0;
         self.last_observed_calc_tick = 0;
         let fresh = snapshot_player_map(self.session.snapshot());
+        let fresh_body_yaws: BTreeMap<PlayerId, f32> = self
+            .session
+            .player_body_yaws()
+            .into_iter()
+            .map(|(id, (body_yaw, _))| (id, body_yaw))
+            .collect();
         self.prev_players = fresh.clone();
         self.curr_players = fresh;
+        self.prev_body_yaws = fresh_body_yaws.clone();
+        self.curr_body_yaws = fresh_body_yaws;
+        self.latest_pilot_aim_point = None;
         self.last_visual_positions.clear();
         self.visual_correction_offsets.clear();
         self.pending_visual_probes.clear();
@@ -297,11 +317,13 @@ fn snapshot_player_map(snapshot: Option<&ArenaSnapshot>) -> BTreeMap<PlayerId, P
 
 #[derive(Resource)]
 struct ArenaAssets {
-    cube_mesh: Handle<Mesh>,
-    visor_mesh: Handle<Mesh>,
+    chassis_mesh: Handle<Mesh>,
+    body_mesh: Handle<Mesh>,
+    weapon_bar_mesh: Handle<Mesh>,
     ring_mesh: Handle<Mesh>,
-    palette_materials: Vec<Handle<StandardMaterial>>,
-    visor_material: Handle<StandardMaterial>,
+    chassis_materials: Vec<Handle<StandardMaterial>>,
+    body_materials: Vec<Handle<StandardMaterial>>,
+    weapon_bar_material: Handle<StandardMaterial>,
     local_ring_material: Handle<StandardMaterial>,
 }
 
@@ -310,6 +332,16 @@ struct PlayerCubeVisual {
     player_id: PlayerId,
     color_index: u8,
     is_local: bool,
+}
+
+#[derive(Component)]
+struct RobotChassisVisual {
+    player_id: PlayerId,
+}
+
+#[derive(Component)]
+struct RobotBodyVisual {
+    player_id: PlayerId,
 }
 
 #[derive(Component)]
@@ -463,56 +495,68 @@ fn setup_arena_scene(
         RtsOrderCursorVisual,
     ));
 
-    // Purely local primitive heading/aim direction marker shown in Pilot Third-Person mode.
-    let pilot_marker_stem_mesh = meshes.add(Cuboid::new(0.14, 0.05, 0.72));
-    let pilot_marker_tip_mesh = meshes.add(Cuboid::new(0.42, 0.05, 0.16));
+    // Purely local aim-point reticle marker placed at the camera ray intersection in Pilot mode.
+    let pilot_marker_x_mesh = meshes.add(Cuboid::new(0.85, 0.04, 0.12));
+    let pilot_marker_z_mesh = meshes.add(Cuboid::new(0.12, 0.04, 0.85));
     let pilot_marker_mat = materials.add(StandardMaterial {
         base_color: Color::srgb(0.32, 0.94, 1.0),
-        emissive: LinearRgba::rgb(0.14, 0.62, 0.78),
+        emissive: LinearRgba::rgb(0.18, 0.68, 0.84),
         unlit: true,
         ..default()
     });
     commands
         .spawn((
-            Transform::from_xyz(0.0, 0.18, 0.0),
+            Transform::from_xyz(0.0, 0.08, 0.0),
             Visibility::Hidden,
             PilotDirectionMarkerVisual,
         ))
         .with_children(|marker| {
             marker.spawn((
-                Mesh3d(pilot_marker_stem_mesh),
+                Mesh3d(pilot_marker_x_mesh),
                 MeshMaterial3d(pilot_marker_mat.clone()),
-                Transform::from_xyz(0.0, 0.0, -0.35),
+                Transform::IDENTITY,
             ));
             marker.spawn((
-                Mesh3d(pilot_marker_tip_mesh),
+                Mesh3d(pilot_marker_z_mesh),
                 MeshMaterial3d(pilot_marker_mat),
-                Transform::from_xyz(0.0, 0.0, -0.68),
+                Transform::IDENTITY,
             ));
         });
 
-    // Shared player cube meshes & color palette materials
-    let cube_side = PLAYER_CUBE_HALF_EXTENT * 2.0;
-    let cube_mesh = meshes.add(Cuboid::new(cube_side, cube_side, cube_side));
-    let visor_mesh = meshes.add(Cuboid::new(cube_side * 0.62, cube_side * 0.22, 0.16));
-    let ring_mesh = meshes.add(Cuboid::new(cube_side * 1.38, 0.05, cube_side * 1.38));
+    // Phase 2.2.1 modular robot meshes (4 boxes total per robot: chassis + body + 2 graphite bars).
+    let chassis_mesh = meshes.add(Cuboid::new(1.20, 0.60, 1.20));
+    let body_mesh = meshes.add(Cuboid::new(0.90, 0.40, 0.80));
+    let weapon_bar_mesh = meshes.add(Cuboid::new(0.18, 0.18, 0.85));
+    let ring_mesh = meshes.add(Cuboid::new(1.62, 0.04, 1.62));
 
-    let palette_materials = (0..PLAYER_COLOR_PALETTE.len())
+    let chassis_materials = (0..PLAYER_COLOR_PALETTE.len())
+        .map(|idx| {
+            let rgb = player_color_rgb(idx as u8);
+            materials.add(StandardMaterial {
+                base_color: Color::srgb(rgb[0] * 0.52, rgb[1] * 0.52, rgb[2] * 0.52),
+                perceptual_roughness: 0.58,
+                metallic: 0.28,
+                ..default()
+            })
+        })
+        .collect();
+
+    let body_materials = (0..PLAYER_COLOR_PALETTE.len())
         .map(|idx| {
             let rgb = player_color_rgb(idx as u8);
             materials.add(StandardMaterial {
                 base_color: Color::srgb(rgb[0], rgb[1], rgb[2]),
-                perceptual_roughness: 0.42,
+                perceptual_roughness: 0.40,
                 metallic: 0.18,
                 ..default()
             })
         })
         .collect();
 
-    let visor_material = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.95, 0.98, 1.0),
-        emissive: LinearRgba::rgb(0.45, 0.65, 0.85),
-        perceptual_roughness: 0.2,
+    let weapon_bar_material = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.18, 0.20, 0.24),
+        perceptual_roughness: 0.45,
+        metallic: 0.48,
         ..default()
     });
 
@@ -525,11 +569,13 @@ fn setup_arena_scene(
     });
 
     commands.insert_resource(ArenaAssets {
-        cube_mesh,
-        visor_mesh,
+        chassis_mesh,
+        body_mesh,
+        weapon_bar_mesh,
         ring_mesh,
-        palette_materials,
-        visor_material,
+        chassis_materials,
+        body_materials,
+        weapon_bar_material,
         local_ring_material,
     });
 }
@@ -842,6 +888,33 @@ fn quantize_axis_i8(v: f32) -> i8 {
     }
 }
 
+fn raycast_pilot_aim_point(
+    window: &Window,
+    camera: &Camera,
+    cam_gt: &GlobalTransform,
+    pointer_locked: bool,
+) -> Option<Vec3> {
+    let center = Vec2::new(window.width() * 0.5, window.height() * 0.5);
+    let screen_pos = if pointer_locked {
+        center
+    } else {
+        window.cursor_position().unwrap_or(center)
+    };
+    let ray = camera.viewport_to_world(cam_gt, screen_pos).ok()?;
+    let raw_pt = if ray.direction.y < -0.015 {
+        let t = ((PILOT_AIM_PLANE_Y - ray.origin.y) / ray.direction.y).clamp(1.5, 48.0);
+        ray.origin + *ray.direction * t
+    } else {
+        let projected = ray.origin + *ray.direction * 32.0;
+        Vec3::new(projected.x, PILOT_AIM_PLANE_Y, projected.z)
+    };
+    Some(Vec3::new(
+        raw_pt.x.clamp(-ARENA_HALF_EXTENT, ARENA_HALF_EXTENT),
+        PILOT_AIM_PLANE_Y,
+        raw_pt.z.clamp(-ARENA_HALF_EXTENT, ARENA_HALF_EXTENT),
+    ))
+}
+
 fn raycast_arena_floor(
     window: &Window,
     camera: &Camera,
@@ -1106,7 +1179,15 @@ fn update_input_context_and_actions(
         &mut controller,
     );
 
-    // Submit deterministic `MoveInput` to GameSession (unchanged protocol & physics).
+    // Compute Pilot camera-ray aim point (virtual center reticle when pointer locked, cursor when unlocked).
+    let pilot_aim_point = if final_context == InputContext::DirectControl {
+        raycast_pilot_aim_point(window, camera, cam_gt, controller.pilot.pointer_locked)
+    } else {
+        None
+    };
+    runner.latest_pilot_aim_point = pilot_aim_point;
+
+    // Submit deterministic `MoveInput` to GameSession (throttle, chassis turn, quantized horizontal aim).
     if runner.session.state() != SessionState::Ready {
         return;
     }
@@ -1114,43 +1195,37 @@ fn update_input_context_and_actions(
     let input = if let Some(forced) = runner.input_override {
         forced
     } else if final_context != InputContext::DirectControl {
-        // In RTS or UiCapture: zero manual MoveInput immediately so leaving Pilot never leaves
-        // stuck velocity, and active RTS MoveTo orders continue uninterrupted.
+        // In RTS or UiCapture: zero manual drive immediately so leaving Pilot never leaves
+        // stuck velocity, active RTS MoveTo continues, and upper-body aim target stays intact.
         MoveInput {
-            world_relative: true,
+            world_relative: false,
+            aim_yaw_q: None,
             ..MoveInput::default()
         }
     } else {
         let pilot_move = action_state.clamped_axis_pair(&ArenaAction::PilotMove);
+        // W/S = forward/reverse along chassis; A/D = turn left(+1)/right(-1) on Y (sign preserved in reverse; no strafe).
         let forward = quantize_axis_i8(pilot_move.y);
-        let strafe = quantize_axis_i8(pilot_move.x);
+        let turn = -quantize_axis_i8(pilot_move.x);
 
-        let local_state = runner
-            .session
-            .local_player_id()
-            .and_then(|id| runner.curr_players.get(&id));
-        let has_active_move_target = local_state.and_then(|p| p.move_target).is_some();
-        let cube_yaw = local_state.map_or(controller.pilot.yaw, |p| p.yaw);
-
-        // Steer cube facing toward pilot aim yaw unless riding an active RTS MoveTo without manual keys.
-        let turn = if forward != 0 || strafe != 0 || !has_active_move_target {
-            let diff = wrap_angle(controller.pilot.yaw - cube_yaw);
-            if diff > PILOT_YAW_ALIGN_DEADZONE_RAD {
-                1
-            } else if diff < -PILOT_YAW_ALIGN_DEADZONE_RAD {
-                -1
+        let aim_yaw_q = pilot_aim_point.map(|aim_pt| {
+            let robot_pos = local_smoothed_pose(&runner).map_or(Vec3::ZERO, |(pos, _)| pos);
+            let dx = aim_pt.x - robot_pos.x;
+            let dz = aim_pt.z - robot_pos.z;
+            let aim_yaw = if dx * dx + dz * dz > 0.09 {
+                wrap_angle((-dx).atan2(-dz))
             } else {
-                0
-            }
-        } else {
-            0
-        };
+                controller.pilot.yaw
+            };
+            quantize_aim_yaw(aim_yaw)
+        });
 
         MoveInput {
             forward,
-            strafe,
+            strafe: 0,
             turn,
             world_relative: false,
+            aim_yaw_q,
         }
     };
 
@@ -1190,7 +1265,31 @@ fn step_arena_and_sync_visuals(
     camera_q: Query<(&Camera, &GlobalTransform, &ArenaCameraController)>,
     mut visuals_q: Query<
         (Entity, &PlayerCubeVisual, &mut Transform, &mut Visibility),
-        Without<LocalSelectionRingVisual>,
+        (
+            Without<LocalSelectionRingVisual>,
+            Without<RobotChassisVisual>,
+            Without<RobotBodyVisual>,
+        ),
+    >,
+    mut chassis_q: Query<
+        (&RobotChassisVisual, &mut Transform),
+        (
+            Without<PlayerCubeVisual>,
+            Without<RobotBodyVisual>,
+            Without<RtsTargetMarkerVisual>,
+            Without<RtsOrderCursorVisual>,
+            Without<PilotDirectionMarkerVisual>,
+        ),
+    >,
+    mut body_q: Query<
+        (&RobotBodyVisual, &mut Transform),
+        (
+            Without<PlayerCubeVisual>,
+            Without<RobotChassisVisual>,
+            Without<RtsTargetMarkerVisual>,
+            Without<RtsOrderCursorVisual>,
+            Without<PilotDirectionMarkerVisual>,
+        ),
     >,
     mut local_ring_q: Query<
         &mut Visibility,
@@ -1207,6 +1306,8 @@ fn step_arena_and_sync_visuals(
         (
             With<RtsTargetMarkerVisual>,
             Without<PlayerCubeVisual>,
+            Without<RobotChassisVisual>,
+            Without<RobotBodyVisual>,
             Without<LocalSelectionRingVisual>,
             Without<RtsOrderCursorVisual>,
             Without<PilotDirectionMarkerVisual>,
@@ -1217,6 +1318,8 @@ fn step_arena_and_sync_visuals(
         (
             With<RtsOrderCursorVisual>,
             Without<PlayerCubeVisual>,
+            Without<RobotChassisVisual>,
+            Without<RobotBodyVisual>,
             Without<LocalSelectionRingVisual>,
             Without<RtsTargetMarkerVisual>,
             Without<PilotDirectionMarkerVisual>,
@@ -1227,6 +1330,8 @@ fn step_arena_and_sync_visuals(
         (
             With<PilotDirectionMarkerVisual>,
             Without<PlayerCubeVisual>,
+            Without<RobotChassisVisual>,
+            Without<RobotBodyVisual>,
             Without<LocalSelectionRingVisual>,
             Without<RtsTargetMarkerVisual>,
             Without<RtsOrderCursorVisual>,
@@ -1293,14 +1398,22 @@ fn step_arena_and_sync_visuals(
 
         if let Some(prog) = runner.session.progress() {
             let new_players = snapshot_player_map(runner.session.snapshot());
+            let new_body_yaws: BTreeMap<PlayerId, f32> = runner
+                .session
+                .player_body_yaws()
+                .into_iter()
+                .map(|(id, (body_yaw, _))| (id, body_yaw))
+                .collect();
             if prev_epoch != 0 && prog.epoch != prev_epoch {
                 // Clean visual reset on epoch transition (join/leave/migration).
                 runner.prev_players = new_players.clone();
                 runner.curr_players = new_players;
+                runner.prev_body_yaws = new_body_yaws.clone();
+                runner.curr_body_yaws = new_body_yaws;
                 runner.visual_correction_offsets.clear();
                 runner.last_submitted_input = None;
             } else if prog.calculated != prev_calc || had_rollback {
-                // Capture purely visual smoothing offsets if rollback corrected a cube's position
+                // Capture purely visual smoothing offsets if rollback corrected a robot's position
                 // discontinuously — NEVER feeds back into simulation state!
                 if had_rollback {
                     let alpha_before = runner.session.render_alpha();
@@ -1326,9 +1439,12 @@ fn step_arena_and_sync_visuals(
                     }
                 }
                 runner.prev_players = std::mem::replace(&mut runner.curr_players, new_players);
+                runner.prev_body_yaws = std::mem::replace(&mut runner.curr_body_yaws, new_body_yaws);
             } else if runner.curr_players.is_empty() && !new_players.is_empty() {
                 runner.prev_players = new_players.clone();
                 runner.curr_players = new_players;
+                runner.prev_body_yaws = new_body_yaws.clone();
+                runner.curr_body_yaws = new_body_yaws;
             }
             runner.last_observed_epoch = prog.epoch;
             runner.last_observed_calc_tick = prog.calculated;
@@ -1336,6 +1452,8 @@ fn step_arena_and_sync_visuals(
     } else if !runner.curr_players.is_empty() {
         runner.prev_players.clear();
         runner.curr_players.clear();
+        runner.prev_body_yaws.clear();
+        runner.curr_body_yaws.clear();
         runner.visual_correction_offsets.clear();
     }
 
@@ -1363,8 +1481,9 @@ fn step_arena_and_sync_visuals(
         selection.reset_for_session();
     }
 
-    // Update or despawn existing cube visuals.
+    // Update or despawn existing robot root visuals (root holds smoothed position & visibility).
     let mut existing: BTreeMap<PlayerId, Entity> = BTreeMap::new();
+    let mut rendered_yaws: BTreeMap<PlayerId, (f32, f32)> = BTreeMap::new();
     for (entity, vis, mut transform, mut visibility) in &mut visuals_q {
         let Some(curr) = runner.curr_players.get(&vis.player_id) else {
             commands.entity(entity).despawn();
@@ -1378,7 +1497,16 @@ fn step_arena_and_sync_visuals(
         }
 
         existing.insert(vis.player_id, entity);
-        let (base_pos, yaw) = interpolated_player_pose(&runner.prev_players, curr, alpha);
+        let (base_pos, chassis_yaw) = interpolated_player_pose(&runner.prev_players, curr, alpha);
+        let body_yaw = interpolated_body_yaw(
+            &runner.prev_body_yaws,
+            &runner.curr_body_yaws,
+            vis.player_id,
+            chassis_yaw,
+            alpha,
+        );
+        rendered_yaws.insert(vis.player_id, (chassis_yaw, body_yaw));
+
         let smooth_offset = runner
             .visual_correction_offsets
             .get(&vis.player_id)
@@ -1386,12 +1514,12 @@ fn step_arena_and_sync_visuals(
             .unwrap_or(Vec3::ZERO);
         let final_pos = base_pos + smooth_offset;
         transform.translation = final_pos;
-        transform.rotation = Quat::from_rotation_y(yaw);
+        transform.rotation = Quat::IDENTITY;
 
-        let hide_cube = is_local
+        let hide_own = is_local
             && cam_info
                 .is_some_and(|(_, cam_gt, c)| c.should_hide_local_cube(cam_gt.translation(), final_pos));
-        let visible = !hide_cube;
+        let visible = !hide_own;
         *visibility = if visible {
             Visibility::Inherited
         } else {
@@ -1403,13 +1531,26 @@ fn step_arena_and_sync_visuals(
             rendered_visuals.push(json!({
                 "id": vis.player_id.to_string(),
                 "pos": [final_pos.x, final_pos.y, final_pos.z],
-                "yaw": yaw,
+                "yaw": chassis_yaw,
+                "body_yaw": body_yaw,
                 "visible": visible,
             }));
         }
     }
 
-    // Spawn visuals for newly joined players.
+    // Rotate independent chassis and upper-body pivots on existing robots.
+    for (chassis, mut tf) in &mut chassis_q {
+        if let Some(&(chassis_yaw, _)) = rendered_yaws.get(&chassis.player_id) {
+            tf.rotation = Quat::from_rotation_y(chassis_yaw);
+        }
+    }
+    for (body, mut tf) in &mut body_q {
+        if let Some(&(_, body_yaw)) = rendered_yaws.get(&body.player_id) {
+            tf.rotation = Quat::from_rotation_y(body_yaw);
+        }
+    }
+
+    // Spawn 4-box modular robot visuals for newly joined players (chassis + body + 2 graphite bars, empty head mount).
     let curr_snapshot_players: Vec<(PlayerId, PlayerCubeState)> = runner
         .curr_players
         .iter()
@@ -1421,12 +1562,19 @@ fn step_arena_and_sync_visuals(
         }
 
         let is_local = Some(player_id) == local_id;
-        let mat_idx = (curr.color_index as usize) % assets.palette_materials.len();
-        let (base_pos, yaw) = interpolated_player_pose(&runner.prev_players, &curr, alpha);
-        let hide_cube = is_local
+        let mat_idx = (curr.color_index as usize) % assets.body_materials.len();
+        let (base_pos, chassis_yaw) = interpolated_player_pose(&runner.prev_players, &curr, alpha);
+        let body_yaw = interpolated_body_yaw(
+            &runner.prev_body_yaws,
+            &runner.curr_body_yaws,
+            player_id,
+            chassis_yaw,
+            alpha,
+        );
+        let hide_own = is_local
             && cam_info
                 .is_some_and(|(_, cam_gt, c)| c.should_hide_local_cube(cam_gt.translation(), base_pos));
-        let visible = !hide_cube;
+        let visible = !hide_own;
         let initial_vis = if visible {
             Visibility::Inherited
         } else {
@@ -1436,13 +1584,7 @@ fn step_arena_and_sync_visuals(
 
         commands
             .spawn((
-                Mesh3d(assets.cube_mesh.clone()),
-                MeshMaterial3d(assets.palette_materials[mat_idx].clone()),
-                Transform {
-                    translation: base_pos,
-                    rotation: Quat::from_rotation_y(yaw),
-                    scale: Vec3::ONE,
-                },
+                Transform::from_translation(base_pos),
                 initial_vis,
                 PlayerCubeVisual {
                     player_id,
@@ -1450,28 +1592,66 @@ fn step_arena_and_sync_visuals(
                     is_local,
                 },
             ))
-            .with_children(|cube| {
-                cube.spawn((
-                    Mesh3d(assets.visor_mesh.clone()),
-                    MeshMaterial3d(assets.visor_material.clone()),
-                    Transform::from_xyz(0.0, 0.22, -(PLAYER_CUBE_HALF_EXTENT + 0.04)),
-                ));
-
-                if is_local {
-                    cube.spawn((
-                        Mesh3d(assets.ring_mesh.clone()),
-                        MeshMaterial3d(assets.local_ring_material.clone()),
-                        Transform::from_xyz(0.0, -(PLAYER_CUBE_HALF_EXTENT - 0.03), 0.0),
-                        LocalSelectionRingVisual,
+            .with_children(|root| {
+                // 1. Chassis pivot (1.20 x 0.60 x 1.20 m darker player shade) + optional local selection ring.
+                root.spawn((
+                    Transform::from_rotation(Quat::from_rotation_y(chassis_yaw)),
+                    Visibility::Inherited,
+                    RobotChassisVisual { player_id },
+                ))
+                .with_children(|chassis| {
+                    chassis.spawn((
+                        Mesh3d(assets.chassis_mesh.clone()),
+                        MeshMaterial3d(assets.chassis_materials[mat_idx].clone()),
+                        Transform::from_xyz(0.0, -0.30, 0.0),
                     ));
-                }
+                    if is_local {
+                        chassis.spawn((
+                            Mesh3d(assets.ring_mesh.clone()),
+                            MeshMaterial3d(assets.local_ring_material.clone()),
+                            Transform::from_xyz(0.0, -(PLAYER_CUBE_HALF_EXTENT - 0.03), 0.0),
+                            LocalSelectionRingVisual,
+                        ));
+                    }
+                });
+
+                // 2. Upper body pivot (0.90 x 0.40 x 0.80 m player shade) with 3 local mounts:
+                //    left & right upper-side graphite weapon bars (0.18 x 0.18 x 0.85 m) + empty center head mount.
+                root.spawn((
+                    Transform::from_xyz(0.0, 0.20, 0.0)
+                        .with_rotation(Quat::from_rotation_y(body_yaw)),
+                    Visibility::Inherited,
+                    RobotBodyVisual { player_id },
+                ))
+                .with_children(|body| {
+                    body.spawn((
+                        Mesh3d(assets.body_mesh.clone()),
+                        MeshMaterial3d(assets.body_materials[mat_idx].clone()),
+                        Transform::IDENTITY,
+                    ));
+                    // Left upper-side mount (graphite bar)
+                    body.spawn((
+                        Mesh3d(assets.weapon_bar_mesh.clone()),
+                        MeshMaterial3d(assets.weapon_bar_material.clone()),
+                        Transform::from_xyz(-0.46, 0.14, -0.18),
+                    ));
+                    // Right upper-side mount (graphite bar)
+                    body.spawn((
+                        Mesh3d(assets.weapon_bar_mesh.clone()),
+                        MeshMaterial3d(assets.weapon_bar_material.clone()),
+                        Transform::from_xyz(0.46, 0.14, -0.18),
+                    ));
+                    // Center top head mount (empty placeholder for future head module)
+                    body.spawn(Transform::from_xyz(0.0, 0.20, 0.0));
+                });
             });
 
         if runner.enable_telemetry_capture {
             rendered_visuals.push(json!({
                 "id": player_id.to_string(),
                 "pos": [base_pos.x, base_pos.y, base_pos.z],
-                "yaw": yaw,
+                "yaw": chassis_yaw,
+                "body_yaw": body_yaw,
                 "visible": visible,
             }));
         }
@@ -1522,17 +1702,14 @@ fn step_arena_and_sync_visuals(
         }
     }
 
-    // Update purely local Pilot heading/aim direction primitive marker (Third-Person only, never occludes 1st-Person).
+    // Update purely local Pilot aim-point marker at the camera ray intersection (3rd & 1st person).
     if let Ok((mut pilot_tf, mut pilot_vis)) = pilot_marker_q.single_mut() {
         if let Some((_, _, ctrl)) = cam_info
             && ctrl.control_mode == ControlMode::Pilot
-            && ctrl.pilot.view == PilotView::ThirdPerson
-            && let Some((pos, _)) = local_smoothed_pose(&runner)
+            && let Some(aim_pt) = runner.latest_pilot_aim_point
         {
-            let yaw = ctrl.pilot.yaw;
-            let forward = Vec3::new(-yaw.sin(), 0.0, -yaw.cos());
-            pilot_tf.translation = Vec3::new(pos.x, 0.14, pos.z) + forward * 1.05;
-            pilot_tf.rotation = Quat::from_rotation_y(yaw);
+            pilot_tf.translation = Vec3::new(aim_pt.x, 0.08, aim_pt.z);
+            pilot_tf.rotation = Quat::from_rotation_y(ctrl.pilot.yaw);
             *pilot_vis = Visibility::Inherited;
         } else {
             *pilot_vis = Visibility::Hidden;
@@ -1974,6 +2151,21 @@ fn update_arena_window_title(
             order_tag,
         );
     }
+}
+
+fn interpolated_body_yaw(
+    prev_body_yaws: &BTreeMap<PlayerId, f32>,
+    curr_body_yaws: &BTreeMap<PlayerId, f32>,
+    player_id: PlayerId,
+    fallback_yaw: f32,
+    alpha: f32,
+) -> f32 {
+    let curr = curr_body_yaws.get(&player_id).copied().unwrap_or(fallback_yaw);
+    let Some(&prev) = prev_body_yaws.get(&player_id) else {
+        return curr;
+    };
+    let dyaw = wrap_angle(curr - prev);
+    wrap_angle(prev + dyaw * alpha)
 }
 
 fn interpolated_player_pose(

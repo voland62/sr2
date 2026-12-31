@@ -312,33 +312,102 @@ pub struct SyncDiagnostics {
     pub checks_ignored_stale_epoch: u64,
 }
 
-/// Deterministic discrete player movement input for a single simulation tick.
+/// Maximum absolute quantized value for [`MoveInput::aim_yaw_q`] (`-32767..=32767` maps to `(-PI, PI]`).
+pub const AIM_YAW_QUANT_MAX: i16 = 32_767;
+
+/// Quantizes a horizontal aim yaw angle in radians into a deterministic signed 16-bit integer.
+///
+/// Maps `(-PI, PI]` onto `-32767..=32767` (~0.0055° resolution) and collapses `-PI` to `+PI`
+/// (`+32767`) so equivalent angles produce identical wire payloads across platforms.
+pub fn quantize_aim_yaw(mut rad: f32) -> i16 {
+    if !rad.is_finite() {
+        return 0;
+    }
+    let pi = core::f32::consts::PI;
+    let tau = core::f32::consts::TAU;
+    while rad > pi {
+        rad -= tau;
+    }
+    while rad <= -pi {
+        rad += tau;
+    }
+    let scaled = (rad / pi) * f32::from(AIM_YAW_QUANT_MAX);
+    let rounded = if scaled >= 0.0 {
+        (scaled + 0.5) as i32
+    } else {
+        (scaled - 0.5) as i32
+    };
+    let clamped = rounded.clamp(-i32::from(AIM_YAW_QUANT_MAX), i32::from(AIM_YAW_QUANT_MAX));
+    if clamped == -i32::from(AIM_YAW_QUANT_MAX) {
+        AIM_YAW_QUANT_MAX
+    } else {
+        clamped as i16
+    }
+}
+
+/// Dequantizes a wire [`MoveInput::aim_yaw_q`] value back into radians in `(-PI, PI]`.
+pub fn dequantize_aim_yaw(q: i16) -> f32 {
+    let clamped = q.clamp(-AIM_YAW_QUANT_MAX, AIM_YAW_QUANT_MAX);
+    let normalized = if clamped == -AIM_YAW_QUANT_MAX {
+        AIM_YAW_QUANT_MAX
+    } else {
+        clamped
+    };
+    let rad = (f32::from(normalized) / f32::from(AIM_YAW_QUANT_MAX)) * core::f32::consts::PI;
+    if rad == 0.0 { 0.0 } else { rad }
+}
+
+/// Deterministic discrete player movement & aiming input for a single simulation tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct MoveInput {
-    /// Forward/backward axis (`-1`, `0`, `+1`).
+    /// Forward/backward throttle axis (`-1`, `0`, `+1`).
     pub forward: i8,
-    /// Left/right strafe axis (`-1`, `0`, `+1`).
+    /// Left/right axis (`-1`, `0`, `+1`); used only for legacy/harness `world_relative` commands.
     pub strafe: i8,
-    /// Yaw turn axis (`-1` right / `+1` left, or `0`).
+    /// Yaw steering axis (`-1` right / `+1` left, or `0`). Sign is preserved in reverse.
     pub turn: i8,
-    /// If `true` (Strategic mode), `forward`/`strafe` are world XZ axes and the cube faces movement.
-    /// If `false` (First-Person mode), `forward`/`strafe` are local to the cube's `yaw`.
+    /// If `true` (legacy/harness mode), `forward`/`strafe` are world XZ axes.
+    /// If `false` (Pilot chassis mode), `forward` is throttle along chassis and `turn` steers yaw (no strafe).
     #[serde(default)]
     pub world_relative: bool,
+    /// Optional quantized horizontal body/upper-hull aim target yaw (`(-PI, PI]` via [`quantize_aim_yaw`]).
+    /// Changing aim alone never cancels an active RTS `MoveTo` order.
+    #[serde(default)]
+    pub aim_yaw_q: Option<i16>,
 }
 
 impl MoveInput {
     pub fn clamped(self) -> Self {
+        let aim_yaw_q = self.aim_yaw_q.map(|q| {
+            let c = q.clamp(-AIM_YAW_QUANT_MAX, AIM_YAW_QUANT_MAX);
+            if c == -AIM_YAW_QUANT_MAX {
+                AIM_YAW_QUANT_MAX
+            } else {
+                c
+            }
+        });
         Self {
             forward: self.forward.clamp(-1, 1),
             strafe: self.strafe.clamp(-1, 1),
             turn: self.turn.clamp(-1, 1),
             world_relative: self.world_relative,
+            aim_yaw_q,
         }
     }
 
+    /// Returns `true` when all manual drive/steering axes are neutral (ignoring horizontal aim target).
     pub fn is_zero(self) -> bool {
         self.forward == 0 && self.strafe == 0 && self.turn == 0
+    }
+
+    /// Returns `true` when manual chassis drive or steering is active (cancels RTS `MoveTo`).
+    /// In Pilot mode (`world_relative == false`) strafe is ignored; horizontal aiming alone never cancels `MoveTo`.
+    pub fn has_manual_drive(self) -> bool {
+        if self.world_relative {
+            self.forward != 0 || self.strafe != 0 || self.turn != 0
+        } else {
+            self.forward != 0 || self.turn != 0
+        }
     }
 }
 
@@ -805,6 +874,7 @@ mod tests {
                     strafe: 0,
                     turn: 0,
                     world_relative: true,
+                    aim_yaw_q: None,
                 }),
             },
             UiCommand::SetInputOverride { input: None },
@@ -861,6 +931,7 @@ mod tests {
                     strafe: -1,
                     turn: 0,
                     world_relative: true,
+                    aim_yaw_q: Some(quantize_aim_yaw(1.25)),
                 },
                 move_target: Some([10.0, -5.0]),
             }],
@@ -881,6 +952,7 @@ mod tests {
                     strafe: 0,
                     turn: -1,
                     world_relative: false,
+                    aim_yaw_q: Some(quantize_aim_yaw(-0.75)),
                 },
                 position: [1.5, 0.5, -3.25],
                 velocity: [0.0, 0.0, 0.0],

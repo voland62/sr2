@@ -440,6 +440,7 @@ fn run_state_02(ctx: &ScenarioContext) -> ScenarioOutcome {
                 strafe,
                 turn: 0,
                 world_relative: true,
+                aim_yaw_q: None,
             },
         )?;
         cluster.wait_ticks_all(&names, 25, Duration::from_secs(10))?;
@@ -544,6 +545,7 @@ fn run_state_03(ctx: &ScenarioContext) -> ScenarioOutcome {
                     strafe,
                     turn: 0,
                     world_relative: true,
+                    aim_yaw_q: None,
                 },
             )?;
         }
@@ -654,6 +656,7 @@ fn run_state_04(ctx: &ScenarioContext) -> ScenarioOutcome {
                     strafe: if pos[0] >= 0.0 { -1 } else { 1 },
                     turn: 0,
                     world_relative: true,
+                    aim_yaw_q: None,
                 },
             )?;
         }
@@ -664,6 +667,7 @@ fn run_state_04(ctx: &ScenarioContext) -> ScenarioOutcome {
                 strafe: 0,
                 turn: 1,
                 world_relative: false,
+                aim_yaw_q: None,
             },
         )?;
         cluster.set_input(
@@ -673,6 +677,7 @@ fn run_state_04(ctx: &ScenarioContext) -> ScenarioOutcome {
                 strafe: 0,
                 turn: -1,
                 world_relative: false,
+                aim_yaw_q: None,
             },
         )?;
 
@@ -1043,6 +1048,7 @@ fn run_state_07(ctx: &ScenarioContext) -> ScenarioOutcome {
                     strafe: 1,
                     turn: 0,
                     world_relative: true,
+                    aim_yaw_q: None,
                 },
             )?;
         }
@@ -1112,6 +1118,7 @@ fn run_state_07(ctx: &ScenarioContext) -> ScenarioOutcome {
                     strafe: -1,
                     turn: 0,
                     world_relative: true,
+                    aim_yaw_q: None,
                 },
             )?;
         }
@@ -1355,6 +1362,7 @@ fn run_state_09(ctx: &ScenarioContext) -> ScenarioOutcome {
                 strafe: 0,
                 turn: 0,
                 world_relative: true,
+                aim_yaw_q: None,
             },
         )?;
         cluster.wait_ticks_all(&names, 15, Duration::from_secs(8))?;
@@ -1474,6 +1482,7 @@ fn run_state_10(ctx: &ScenarioContext) -> ScenarioOutcome {
                         strafe: strf,
                         turn: 0,
                         world_relative: true,
+                        aim_yaw_q: None,
                     },
                 )?;
             }
@@ -1496,6 +1505,7 @@ fn run_state_10(ctx: &ScenarioContext) -> ScenarioOutcome {
             strafe: -1,
             turn: 0,
             world_relative: true,
+            aim_yaw_q: None,
         };
         let mut custom = Vec::new();
         for &obs in &names {
@@ -1593,6 +1603,7 @@ fn run_state_11(ctx: &ScenarioContext) -> ScenarioOutcome {
                     strafe: strf,
                     turn: 0,
                     world_relative: true,
+                    aim_yaw_q: None,
                 },
             )?;
         }
@@ -1713,6 +1724,7 @@ fn run_state_12(ctx: &ScenarioContext) -> ScenarioOutcome {
                 strafe: 0,
                 turn: 0,
                 world_relative: true,
+                aim_yaw_q: None,
             },
         )?;
         cluster.set_input(
@@ -1722,6 +1734,7 @@ fn run_state_12(ctx: &ScenarioContext) -> ScenarioOutcome {
                 strafe: 0,
                 turn: 0,
                 world_relative: true,
+                aim_yaw_q: None,
             },
         )?;
 
