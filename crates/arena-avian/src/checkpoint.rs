@@ -434,6 +434,8 @@ pub fn restore_world_from_checkpoint(
 
 #[cfg(test)]
 mod tests {
+    mod chassis;
+
     use std::time::Duration;
 
     use bevy_app::App;
