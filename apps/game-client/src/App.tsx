@@ -3,9 +3,16 @@ import initWasm, * as appWeb from "@sr2/app-web";
 import wasmUrl from "@sr2/app-web-pkg/sr2_app_web_bg.wasm?url";
 import { type HudSnapshot, type UiCommand, useHudStore } from "./store/hudStore";
 
+const CONTROLS_STORAGE_KEY = "sr2.controls.v1";
+
 interface ExtendedAppWebBindings {
   start_web_app_with_config?: (configJson: string) => void;
   drain_client_telemetry_json?: () => string;
+  set_web_fullscreen?: (fullscreen: boolean) => void;
+  set_web_pointer_locked?: (locked: boolean) => void;
+  get_default_controls_json?: () => string;
+  get_active_controls_json?: () => string;
+  set_controls_profile_json?: (profileJson: string) => string;
 }
 
 const appWebExt = appWeb as typeof appWeb & ExtendedAppWebBindings;
@@ -25,6 +32,10 @@ declare global {
       sendCommand: (cmd: UiCommand) => void;
       getSnapshot: () => HudSnapshot;
       drainTelemetry: () => { events: unknown[]; dropped: number };
+      getDefaultControls: () => unknown;
+      getControlsProfile: () => unknown;
+      setControlsProfile: (profile: unknown) => unknown;
+      resetControlsProfile: () => unknown;
     };
   }
 }
@@ -145,6 +156,49 @@ function bootEngineOnce(): Promise<void> {
       const params = new URLSearchParams(window.location.search);
       const isBenchMode = params.get("bench") === "1";
 
+      const readStoredControlsJson = (): string | undefined => {
+        try {
+          return window.localStorage.getItem(CONTROLS_STORAGE_KEY) ?? undefined;
+        } catch {
+          return undefined;
+        }
+      };
+
+      const saveStoredControlsJson = (json: string | null) => {
+        try {
+          if (json === null) {
+            window.localStorage.removeItem(CONTROLS_STORAGE_KEY);
+          } else {
+            window.localStorage.setItem(CONTROLS_STORAGE_KEY, json);
+          }
+        } catch {
+          // Ignore storage quota / private-browsing errors cleanly.
+        }
+      };
+
+      const syncBrowserFullscreen = () => {
+        if (typeof appWebExt.set_web_fullscreen !== "function") {
+          return;
+        }
+        const fsEl = document.fullscreenElement;
+        const canvas = document.getElementById("game-canvas");
+        const active = Boolean(fsEl && canvas && (fsEl === canvas || fsEl.contains(canvas)));
+        appWebExt.set_web_fullscreen(active);
+      };
+
+      const syncBrowserPointerLock = () => {
+        if (typeof appWebExt.set_web_pointer_locked !== "function") {
+          return;
+        }
+        const canvas = document.getElementById("game-canvas");
+        appWebExt.set_web_pointer_locked(Boolean(canvas && document.pointerLockElement === canvas));
+      };
+
+      document.addEventListener("fullscreenchange", syncBrowserFullscreen);
+      document.addEventListener("pointerlockchange", syncBrowserPointerLock);
+      syncBrowserFullscreen();
+      syncBrowserPointerLock();
+
       window.__SR2_DEBUG__ = {
         runSmokeCheck: (ticks = 1000, cubeCount = 300) =>
           JSON.parse(appWeb.run_smoke_check(ticks, cubeCount)),
@@ -160,6 +214,43 @@ function bootEngineOnce(): Promise<void> {
             };
           }
           return { events: [], dropped: 0 };
+        },
+        getDefaultControls: () => {
+          if (typeof appWebExt.get_default_controls_json === "function") {
+            return JSON.parse(appWebExt.get_default_controls_json());
+          }
+          return null;
+        },
+        getControlsProfile: () => {
+          if (typeof appWebExt.get_active_controls_json === "function") {
+            return JSON.parse(appWebExt.get_active_controls_json());
+          }
+          return null;
+        },
+        setControlsProfile: (profile: unknown) => {
+          const serialized = typeof profile === "string" ? profile : JSON.stringify(profile);
+          if (typeof appWebExt.set_controls_profile_json === "function") {
+            const res = JSON.parse(appWebExt.set_controls_profile_json(serialized)) as {
+              profile: unknown;
+              warnings: string[];
+            };
+            saveStoredControlsJson(JSON.stringify(res.profile));
+            return res;
+          }
+          saveStoredControlsJson(serialized);
+          return { profile, warnings: [] };
+        },
+        resetControlsProfile: () => {
+          saveStoredControlsJson(null);
+          if (
+            typeof appWebExt.get_default_controls_json === "function" &&
+            typeof appWebExt.set_controls_profile_json === "function"
+          ) {
+            return JSON.parse(
+              appWebExt.set_controls_profile_json(appWebExt.get_default_controls_json())
+            );
+          }
+          return null;
         },
       };
 
@@ -209,6 +300,8 @@ function bootEngineOnce(): Promise<void> {
       const enableTelemetry = params.get("telemetry") === "1";
       const enableShadows = params.get("shadows") === "0" ? false : undefined;
       const enableMsaa = params.get("msaa") === "0" ? false : undefined;
+      const edgeScrollMode = params.get("edgeScroll") ?? undefined;
+      const controlsJson = readStoredControlsJson();
 
       try {
         if (typeof appWebExt.start_web_app_with_config === "function") {
@@ -226,6 +319,8 @@ function bootEngineOnce(): Promise<void> {
             enable_telemetry: enableTelemetry,
             enable_shadows: enableShadows,
             enable_msaa: enableMsaa,
+            controls_json: controlsJson,
+            edge_scroll_mode: edgeScrollMode,
           };
           appWebExt.start_web_app_with_config(JSON.stringify(launchConfig));
         } else if (provider || sync) {
@@ -311,7 +406,7 @@ export function App() {
 
   return (
     <div className="viewport">
-      <canvas id="game-canvas" />
+      <canvas id="game-canvas" onContextMenu={(e) => e.preventDefault()} />
       <pre id="bench-result" data-testid="bench-result" style={{ display: "none" }} />
 
       <div

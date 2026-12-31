@@ -1,6 +1,6 @@
 import { create } from "zustand";
 
-export type CameraMode = "strategic" | "first_person";
+export type CameraMode = "strategic" | "third_person" | "first_person";
 export type NetConnectionState = "solo" | "connecting" | "connected" | "error";
 export type SignalingStatus = "offline" | "connecting" | "connected" | "lost";
 export type SyncStatus = "unknown" | "synced" | "diverged" | "stale" | "recovering";

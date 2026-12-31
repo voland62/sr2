@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
-use std::f32::consts::PI;
 use std::time::Duration;
 
-use bevy::input::mouse::{MouseMotion, MouseScrollUnit, MouseWheel};
+use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::platform::time::Instant;
 use bevy::prelude::*;
+use bevy::window::CursorOptions;
+use leafwing_input_manager::prelude::*;
 use serde_json::json;
 use sr2_protocol::session::{Command, GameEvent, GameSession, SessionState};
 use sr2_protocol::{
@@ -14,6 +15,15 @@ use sr2_protocol::{
 };
 use sr2_ui_bevy::{HudInputCapture, HudUiCommands, HudUiConfig, HudUiState, Sr2HudPlugin};
 
+use crate::camera::{
+    ArenaCameraController, ControlMode, LocalSelectionRingVisual, PilotDirectionMarkerVisual,
+    PilotView, RtsOrderCursorVisual, RtsOrderMode, SelectionState, compute_edge_scroll_input,
+    ray_intersects_cube, sync_pointer_lock, wrap_angle,
+};
+use crate::input::{
+    ActiveControls, ArenaAction, ArenaInputController, ControlsProfile, InputContext,
+    InputContextGuard, InputDebugState, build_input_map,
+};
 use crate::session_adapter::ArenaSessionAdapter;
 use crate::{
     BridgeHandle, MAX_FRAME_DT_SECS, SceneOptions, TELEMETRY_INTERVAL_SECS, WindowTitleMeta,
@@ -24,16 +34,7 @@ const PLAYER_CUBE_HALF_EXTENT: f32 = 0.6;
 const VISUAL_CORRECTION_DECAY_RATE: f32 = 18.0;
 const VISUAL_CORRECTION_MIN_DELTA_M: f32 = 0.05;
 const VISUAL_CORRECTION_MAX_DELTA_M: f32 = 3.0;
-
-fn wrap_angle(mut rad: f32) -> f32 {
-    while rad > PI {
-        rad -= 2.0 * PI;
-    }
-    while rad < -PI {
-        rad += 2.0 * PI;
-    }
-    rad
-}
+const PILOT_YAW_ALIGN_DEADZONE_RAD: f32 = 0.06;
 
 pub struct ArenaScenePlugin {
     pub config: PlatformConfig,
@@ -54,12 +55,20 @@ impl Plugin for ArenaScenePlugin {
             runner.join_room(auto_room, self.config.signaling_url.clone());
         }
 
+        if !app.world().contains_resource::<ActiveControls>() {
+            app.init_resource::<ActiveControls>();
+        }
+
         app.insert_resource(HudUiConfig {
             initial_room_id: initial_room,
             signaling_url: self.config.signaling_url.clone(),
             enabled: true,
         })
-        .add_plugins(Sr2HudPlugin)
+        .init_resource::<InputContext>()
+        .init_resource::<InputContextGuard>()
+        .init_resource::<InputDebugState>()
+        .init_resource::<SelectionState>()
+        .add_plugins((Sr2HudPlugin, InputManagerPlugin::<ArenaAction>::default()))
         // Store the session runner as a NonSend resource so nested headless Bevy `App`
         // (Avian 3D + Lightyear) and `!Send` WebRTC JS handles on wasm32 stay strictly
         // on the main thread with zero `unsafe` Send/Sync shims.
@@ -69,10 +78,11 @@ impl Plugin for ArenaScenePlugin {
         .add_systems(
             Update,
             (
+                sync_runtime_controls_profile,
                 poll_native_control_file,
                 process_ui_commands,
                 poll_network_events,
-                gather_local_input_and_hotkeys,
+                update_input_context_and_actions,
                 step_arena_and_sync_visuals,
                 update_arena_camera,
                 publish_arena_telemetry,
@@ -305,33 +315,31 @@ struct PlayerCubeVisual {
 #[derive(Component)]
 struct RtsTargetMarkerVisual;
 
-#[derive(Component)]
-struct ArenaCameraRig {
-    yaw: f32,
-    pitch: f32,
-    distance: f32,
-    target: Vec3,
-}
-
-impl ArenaCameraRig {
-    fn compute_strategic_transform(&self) -> Transform {
-        let cos_pitch = self.pitch.cos();
-        let offset = Vec3::new(
-            self.distance * cos_pitch * self.yaw.sin(),
-            self.distance * self.pitch.sin(),
-            self.distance * cos_pitch * self.yaw.cos(),
-        );
-        Transform::from_translation(self.target + offset).looking_at(self.target, Vec3::Y)
-    }
-}
-
 fn setup_arena_scene(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     scene_options: Res<SceneOptions>,
+    mut active_controls: ResMut<ActiveControls>,
+    bridge: Res<BridgeHandle>,
 ) {
     let arena_size = ARENA_HALF_EXTENT * 2.0;
+
+    // Spawn singleton semantic input controller bound from the active user profile.
+    let (input_map, map_warnings) = build_input_map(&active_controls.profile);
+    active_controls.warnings.extend(map_warnings);
+    active_controls.dirty = false;
+    bridge.set_active_controls_json(active_controls.profile.to_pretty_json());
+    for warning in &active_controls.warnings {
+        warn!("Controls profile ({}): {}", active_controls.source_label, warning);
+    }
+    info!(
+        "Loaded controls profile '{}' from {} (edge_scroll={:?})",
+        active_controls.profile.profile_name,
+        active_controls.source_label,
+        active_controls.profile.edge_scroll.mode
+    );
+    commands.spawn((ArenaInputController, input_map));
 
     // Main square arena floor
     commands.spawn((
@@ -413,20 +421,15 @@ fn setup_arena_scene(
         Transform::from_xyz(20.0, 38.0, 22.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
 
-    // Strategic RTS camera (looks at arena center; Space toggles to First-Person)
-    let rig = ArenaCameraRig {
-        yaw: 0.0,
-        pitch: 0.92,
-        distance: 42.0,
-        target: Vec3::ZERO,
-    };
-    let cam_transform = rig.compute_strategic_transform();
+    // Separated RTS/Pilot camera controller (defaults to RTS; Space/Enter switches to Pilot 3rd-person).
+    let controller = ArenaCameraController::new(&active_controls.profile);
+    let cam_transform = controller.rts.compute_transform();
     let msaa = if scene_options.enable_msaa {
         Msaa::Sample4
     } else {
         Msaa::Off
     };
-    commands.spawn((Camera3d::default(), msaa, cam_transform, rig));
+    commands.spawn((Camera3d::default(), msaa, cam_transform, controller));
 
     // Purely local visual destination pad for the local player's active RTS MoveTo target.
     let target_marker_mesh = meshes.add(Cuboid::new(1.3, 0.05, 1.3));
@@ -443,6 +446,50 @@ fn setup_arena_scene(
         Visibility::Hidden,
         RtsTargetMarkerVisual,
     ));
+
+    // Purely local ground cursor preview when RTS MoveOrder mode (`M`) is armed.
+    let order_cursor_mesh = meshes.add(Cuboid::new(1.05, 0.04, 1.05));
+    let order_cursor_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.98, 0.84, 0.24),
+        emissive: LinearRgba::rgb(0.55, 0.44, 0.08),
+        unlit: true,
+        ..default()
+    });
+    commands.spawn((
+        Mesh3d(order_cursor_mesh),
+        MeshMaterial3d(order_cursor_mat),
+        Transform::from_xyz(0.0, 0.06, 0.0),
+        Visibility::Hidden,
+        RtsOrderCursorVisual,
+    ));
+
+    // Purely local primitive heading/aim direction marker shown in Pilot Third-Person mode.
+    let pilot_marker_stem_mesh = meshes.add(Cuboid::new(0.14, 0.05, 0.72));
+    let pilot_marker_tip_mesh = meshes.add(Cuboid::new(0.42, 0.05, 0.16));
+    let pilot_marker_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.32, 0.94, 1.0),
+        emissive: LinearRgba::rgb(0.14, 0.62, 0.78),
+        unlit: true,
+        ..default()
+    });
+    commands
+        .spawn((
+            Transform::from_xyz(0.0, 0.18, 0.0),
+            Visibility::Hidden,
+            PilotDirectionMarkerVisual,
+        ))
+        .with_children(|marker| {
+            marker.spawn((
+                Mesh3d(pilot_marker_stem_mesh),
+                MeshMaterial3d(pilot_marker_mat.clone()),
+                Transform::from_xyz(0.0, 0.0, -0.35),
+            ));
+            marker.spawn((
+                Mesh3d(pilot_marker_tip_mesh),
+                MeshMaterial3d(pilot_marker_mat),
+                Transform::from_xyz(0.0, 0.0, -0.68),
+            ));
+        });
 
     // Shared player cube meshes & color palette materials
     let cube_side = PLAYER_CUBE_HALF_EXTENT * 2.0;
@@ -485,6 +532,36 @@ fn setup_arena_scene(
         visor_material,
         local_ring_material,
     });
+}
+
+/// Hot-applies runtime JSON control profile updates queued from Web JS/debug hooks without restart.
+fn sync_runtime_controls_profile(
+    bridge: Res<BridgeHandle>,
+    mut active_controls: ResMut<ActiveControls>,
+    mut input_q: Query<&mut InputMap<ArenaAction>, With<ArenaInputController>>,
+    mut cam_q: Query<&mut ArenaCameraController>,
+) {
+    if let Some(raw_json) = bridge.take_pending_controls_json() {
+        let (profile, mut warnings) = ControlsProfile::from_json_with_fallback(&raw_json);
+        let (new_map, map_warnings) = build_input_map(&profile);
+        warnings.extend(map_warnings);
+        if let Ok(mut map) = input_q.single_mut() {
+            *map = new_map;
+        }
+        if let Ok(mut controller) = cam_q.single_mut() {
+            controller
+                .pilot
+                .set_default_distance(profile.sensitivity.pilot_third_person_distance);
+        }
+        for w in &warnings {
+            warn!("Controls profile update warning: {w}");
+        }
+        bridge.set_active_controls_json(profile.to_pretty_json());
+        active_controls.profile = profile;
+        active_controls.source_label = "runtime".to_string();
+        active_controls.warnings = warnings;
+        active_controls.dirty = false;
+    }
 }
 
 /// Optional native non-blocking JSONL command reader (`--control-jsonl`) for scripted real-client verification.
@@ -532,13 +609,86 @@ fn poll_native_control_file(bridge: Res<BridgeHandle>, mut runner: NonSendMut<Ar
     }
 }
 
+fn local_smoothed_pose(runner: &ArenaRunner) -> Option<(Vec3, f32)> {
+    let local_id = runner.session.local_player_id()?;
+    let curr = runner.curr_players.get(&local_id)?;
+    let alpha = runner.session.render_alpha();
+    let (base_pos, yaw) = interpolated_player_pose(&runner.prev_players, curr, alpha);
+    let smooth_offset = runner
+        .visual_correction_offsets
+        .get(&local_id)
+        .copied()
+        .unwrap_or(Vec3::ZERO);
+    Some((base_pos + smooth_offset, yaw))
+}
+
+fn switch_control_mode(
+    target_mode: ControlMode,
+    controller: &mut ArenaCameraController,
+    cam_transform: &Transform,
+    selection: &mut SelectionState,
+    runner: &mut ArenaRunner,
+    transition_duration: f32,
+    request_native_pointer_lock: bool,
+) {
+    if controller.control_mode == target_mode {
+        return;
+    }
+    let prev_cam = runner.camera_mode;
+    match target_mode {
+        ControlMode::Pilot => {
+            let cube_yaw = local_smoothed_pose(runner).map_or(0.0, |(_, yaw)| yaw);
+            controller.enter_pilot(cam_transform, cube_yaw, transition_duration);
+            selection.clear_order_mode();
+            // On native Linux we can lock pointer immediately upon entering Pilot;
+            // on Web browsers pointer lock requires a mouse click gesture inside the canvas.
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                controller.pilot.want_pointer_lock = request_native_pointer_lock;
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = request_native_pointer_lock;
+                controller.pilot.want_pointer_lock = false;
+            }
+        }
+        ControlMode::Rts => {
+            let cube_pos = local_smoothed_pose(runner).map(|(pos, _)| pos);
+            controller.exit_pilot_to_rts(
+                cam_transform,
+                cube_pos,
+                ARENA_HALF_EXTENT,
+                transition_duration,
+            );
+            selection.clear_order_mode();
+        }
+    }
+    runner.camera_mode = controller.protocol_camera_mode();
+    if runner.enable_telemetry_capture && prev_cam != runner.camera_mode {
+        let submit_calc_tick = runner.session.progress().map_or(0, |p| p.calculated);
+        runner.pending_visual_probes.push(PendingVisualLatencyProbe {
+            command_kind: "camera_toggle",
+            order_id: None,
+            submitted_at: Instant::now(),
+            submit_calc_tick,
+            submit_pos: None,
+            submit_camera: prev_cam,
+        });
+    }
+    runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
+}
+
 fn process_ui_commands(
     bridge: Res<BridgeHandle>,
+    active_controls: Res<ActiveControls>,
     mut hud_cmds: ResMut<HudUiCommands>,
+    mut selection: ResMut<SelectionState>,
+    mut cam_q: Query<(&mut ArenaCameraController, &Transform)>,
     mut runner: NonSendMut<ArenaRunner>,
 ) {
     let mut all_cmds = bridge.drain_commands();
     all_cmds.append(&mut hud_cmds.pending);
+    let transition_duration = active_controls.profile.sensitivity.camera_transition_duration_secs;
 
     for cmd in all_cmds {
         match cmd {
@@ -547,41 +697,105 @@ fn process_ui_commands(
                 signaling_url,
             } => {
                 runner.join_room(room_id, signaling_url);
+                selection.reset_for_session();
+                if let Ok((mut controller, cam_tf)) = cam_q.single_mut() {
+                    switch_control_mode(
+                        ControlMode::Rts,
+                        &mut controller,
+                        cam_tf,
+                        &mut selection,
+                        &mut runner,
+                        transition_duration,
+                        false,
+                    );
+                }
             }
             UiCommand::LeaveRoom => {
                 runner.leave_to_solo();
+                selection.reset_for_session();
+                if let Ok((mut controller, cam_tf)) = cam_q.single_mut() {
+                    switch_control_mode(
+                        ControlMode::Rts,
+                        &mut controller,
+                        cam_tf,
+                        &mut selection,
+                        &mut runner,
+                        transition_duration,
+                        false,
+                    );
+                }
             }
             UiCommand::ToggleCameraMode => {
-                let prev_cam = runner.camera_mode;
-                runner.camera_mode = runner.camera_mode.toggled();
-                if runner.enable_telemetry_capture {
-                    let submit_calc_tick = runner.session.progress().map_or(0, |p| p.calculated);
-                    runner.pending_visual_probes.push(PendingVisualLatencyProbe {
-                        command_kind: "camera_toggle",
-                        order_id: None,
-                        submitted_at: Instant::now(),
-                        submit_calc_tick,
-                        submit_pos: None,
-                        submit_camera: prev_cam,
-                    });
+                if let Ok((mut controller, cam_tf)) = cam_q.single_mut() {
+                    let next = match controller.control_mode {
+                        ControlMode::Rts => ControlMode::Pilot,
+                        ControlMode::Pilot => ControlMode::Rts,
+                    };
+                    switch_control_mode(
+                        next,
+                        &mut controller,
+                        cam_tf,
+                        &mut selection,
+                        &mut runner,
+                        transition_duration,
+                        false,
+                    );
                 }
-                runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
             }
             UiCommand::SetCameraMode { mode } => {
-                let prev_cam = runner.camera_mode;
-                runner.camera_mode = mode;
-                if runner.enable_telemetry_capture && prev_cam != mode {
-                    let submit_calc_tick = runner.session.progress().map_or(0, |p| p.calculated);
-                    runner.pending_visual_probes.push(PendingVisualLatencyProbe {
-                        command_kind: "camera_toggle",
-                        order_id: None,
-                        submitted_at: Instant::now(),
-                        submit_calc_tick,
-                        submit_pos: None,
-                        submit_camera: prev_cam,
-                    });
+                if let Ok((mut controller, cam_tf)) = cam_q.single_mut() {
+                    let prev_cam = runner.camera_mode;
+                    match mode {
+                        CameraMode::Strategic => {
+                            switch_control_mode(
+                                ControlMode::Rts,
+                                &mut controller,
+                                cam_tf,
+                                &mut selection,
+                                &mut runner,
+                                transition_duration,
+                                false,
+                            );
+                        }
+                        CameraMode::ThirdPerson => {
+                            controller.set_pilot_view(
+                                PilotView::ThirdPerson,
+                                cam_tf,
+                                transition_duration,
+                            );
+                            switch_control_mode(
+                                ControlMode::Pilot,
+                                &mut controller,
+                                cam_tf,
+                                &mut selection,
+                                &mut runner,
+                                transition_duration,
+                                false,
+                            );
+                            runner.camera_mode = controller.protocol_camera_mode();
+                        }
+                        CameraMode::FirstPerson => {
+                            controller.set_pilot_view(
+                                PilotView::FirstPerson,
+                                cam_tf,
+                                transition_duration,
+                            );
+                            switch_control_mode(
+                                ControlMode::Pilot,
+                                &mut controller,
+                                cam_tf,
+                                &mut selection,
+                                &mut runner,
+                                transition_duration,
+                                false,
+                            );
+                            runner.camera_mode = controller.protocol_camera_mode();
+                        }
+                    }
+                    if runner.camera_mode != prev_cam {
+                        runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
+                    }
                 }
-                runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
             }
             UiCommand::SetTickRate { tick_rate_hz } => {
                 runner.session.set_tick_rate_hz(tick_rate_hz);
@@ -618,114 +832,325 @@ fn poll_network_events(bridge: Res<BridgeHandle>, mut runner: NonSendMut<ArenaRu
     }
 }
 
-fn gather_local_input_and_hotkeys(
-    keys: Res<ButtonInput<KeyCode>>,
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
-    windows: Query<&Window>,
-    camera_q: Query<(&Camera, &GlobalTransform), With<ArenaCameraRig>>,
+fn quantize_axis_i8(v: f32) -> i8 {
+    if v > 0.25 {
+        1
+    } else if v < -0.25 {
+        -1
+    } else {
+        0
+    }
+}
+
+fn raycast_arena_floor(
+    window: &Window,
+    camera: &Camera,
+    cam_gt: &GlobalTransform,
+) -> Option<Vec3> {
+    let cursor_pos = window.cursor_position()?;
+    let ray = camera.viewport_to_world(cam_gt, cursor_pos).ok()?;
+    if ray.direction.y.abs() <= 1e-4 {
+        return None;
+    }
+    let t = -ray.origin.y / ray.direction.y;
+    if t <= 0.0 {
+        return None;
+    }
+    let hit = ray.origin + *ray.direction * t;
+    if hit.x.abs() <= ARENA_HALF_EXTENT + 1.0 && hit.z.abs() <= ARENA_HALF_EXTENT + 1.0 {
+        Some(hit)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_input_context_and_actions(
+    bridge: Res<BridgeHandle>,
+    active_controls: Res<ActiveControls>,
     hud_capture: Res<HudInputCapture>,
+    mut input_context: ResMut<InputContext>,
+    mut guard: ResMut<InputContextGuard>,
+    mut input_debug: ResMut<InputDebugState>,
+    mut selection: ResMut<SelectionState>,
+    mut input_q: Query<&mut ActionState<ArenaAction>, With<ArenaInputController>>,
+    mut windows: Query<(&Window, &mut CursorOptions)>,
+    mut camera_q: Query<(&Camera, &GlobalTransform, &Transform, &mut ArenaCameraController)>,
     mut runner: NonSendMut<ArenaRunner>,
 ) {
+    let Ok(mut action_state) = input_q.single_mut() else {
+        return;
+    };
+    let Ok((window, mut cursor_options)) = windows.single_mut() else {
+        return;
+    };
+    let Ok((camera, cam_gt, cam_tf, mut controller)) = camera_q.single_mut() else {
+        return;
+    };
+
     let keyboard_blocked = hud_capture.keyboard_captured || runner.external_ui_capture;
     let pointer_blocked = hud_capture.pointer_captured || runner.external_ui_capture;
+    let window_focused = window.focused;
 
-    // Local-only camera toggle via Space (never transmitted over network, never mutates sim).
-    if !keyboard_blocked && keys.just_pressed(KeyCode::Space) {
-        let prev_cam = runner.camera_mode;
-        runner.camera_mode = runner.camera_mode.toggled();
-        if runner.enable_telemetry_capture {
-            let submit_calc_tick = runner.session.progress().map_or(0, |p| p.calculated);
-            runner.pending_visual_probes.push(PendingVisualLatencyProbe {
-                command_kind: "camera_toggle",
-                order_id: None,
-                submitted_at: Instant::now(),
-                submit_calc_tick,
-                submit_pos: None,
-                submit_camera: prev_cam,
-            });
+    // On Web, sync browser pointer-lock releases (e.g., user pressed Esc while locked in Chrome/Firefox)
+    // so we never fight the browser or leave cursor state desynchronized.
+    #[cfg(target_arch = "wasm32")]
+    {
+        let web_locked = bridge.web_pointer_locked();
+        if controller.pilot.pointer_locked && !web_locked {
+            controller.pilot.want_pointer_lock = false;
+            controller.pilot.pointer_locked = false;
         }
-        runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = &bridge;
+
+    // Determine active input context (UiCapture preempts both Rts and DirectControl).
+    let next_context = if keyboard_blocked || !window_focused {
+        InputContext::UiCapture
+    } else if controller.control_mode == ControlMode::Pilot {
+        InputContext::DirectControl
+    } else {
+        InputContext::Rts
+    };
+
+    let context_changed = next_context != guard.prev_context;
+    let focus_lost = guard.was_window_focused && !window_focused;
+    if guard.prev_context == InputContext::UiCapture && next_context != InputContext::UiCapture {
+        // 1-frame grace after leaving text input so `Enter` submitting Room ID never triggers mode switch.
+        guard.ui_exit_grace_frames = 1;
     }
 
-    // Strategic RTS MoveTo gesture: Left-Click on arena floor (no conflict with Right/Middle camera drag,
-    // strictly blocked while hovering HUD or typing in Room input!).
-    if !pointer_blocked
-        && runner.camera_mode == CameraMode::Strategic
-        && mouse_buttons.just_pressed(MouseButton::Left)
-        && let Ok(window) = windows.single()
-        && let Some(cursor_pos) = window.cursor_position()
-        && let Ok((camera, cam_gt)) = camera_q.single()
-        && let Ok(ray) = camera.viewport_to_world(cam_gt, cursor_pos)
-        && ray.direction.y.abs() > 1e-4
-    {
-        let t = -ray.origin.y / ray.direction.y;
-        if t > 0.0 {
-            let hit = ray.origin + *ray.direction * t;
-            if hit.x.abs() <= ARENA_HALF_EXTENT + 1.0 && hit.z.abs() <= ARENA_HALF_EXTENT + 1.0 {
-                runner.input_override = None;
-                runner.issue_move_order([hit.x, hit.z]);
+    if next_context == InputContext::UiCapture || focus_lost {
+        // Disable ActionState cleanly: values report released/zero while underlying state stays tracked,
+        // preventing stuck keys on context transitions or focus loss.
+        action_state.disable();
+        selection.clear_order_mode();
+        if focus_lost || keyboard_blocked {
+            controller.pilot.want_pointer_lock = false;
+        }
+    } else {
+        if action_state.disabled() {
+            action_state.enable();
+        }
+        if context_changed {
+            selection.clear_order_mode();
+        }
+    }
+
+    let allow_one_shots =
+        next_context != InputContext::UiCapture && guard.ui_exit_grace_frames == 0;
+    let transition_duration = active_controls.profile.sensitivity.camera_transition_duration_secs;
+
+    if allow_one_shots {
+        // 1. Toggle Control Mode (`Space` / `Enter`): RTS <-> Pilot (own cube immediately available if only one).
+        if action_state.just_pressed(&ArenaAction::ToggleControlMode) {
+            let next_mode = match controller.control_mode {
+                ControlMode::Rts => ControlMode::Pilot,
+                ControlMode::Pilot => ControlMode::Rts,
+            };
+            switch_control_mode(
+                next_mode,
+                &mut controller,
+                cam_tf,
+                &mut selection,
+                &mut runner,
+                transition_duration,
+                true,
+            );
+        }
+
+        // 2. Cancel (`Esc`): in Pilot returns to RTS; in RTS cancels MoveOrder mode or deselects.
+        if action_state.just_pressed(&ArenaAction::CancelAction) {
+            match controller.control_mode {
+                ControlMode::Pilot => {
+                    switch_control_mode(
+                        ControlMode::Rts,
+                        &mut controller,
+                        cam_tf,
+                        &mut selection,
+                        &mut runner,
+                        transition_duration,
+                        false,
+                    );
+                }
+                ControlMode::Rts => {
+                    if selection.order_mode != RtsOrderMode::None {
+                        selection.clear_order_mode();
+                    } else {
+                        selection.selected_player = None;
+                    }
+                }
             }
         }
+
+        // 3. Toggle Pilot View (`V`): fast ThirdPerson <-> FirstPerson toggle restoring 3rd-person distance.
+        if controller.control_mode == ControlMode::Pilot
+            && action_state.just_pressed(&ArenaAction::TogglePilotView)
+        {
+            let prev_cam = runner.camera_mode;
+            controller.toggle_pilot_view(cam_tf, transition_duration);
+            runner.camera_mode = controller.protocol_camera_mode();
+            if runner.enable_telemetry_capture && prev_cam != runner.camera_mode {
+                let submit_calc_tick = runner.session.progress().map_or(0, |p| p.calculated);
+                runner.pending_visual_probes.push(PendingVisualLatencyProbe {
+                    command_kind: "camera_toggle",
+                    order_id: None,
+                    submitted_at: Instant::now(),
+                    submit_calc_tick,
+                    submit_pos: None,
+                    submit_camera: prev_cam,
+                });
+            }
+            runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
+        }
+
+        // 4. Mode-specific interactions
+        match controller.control_mode {
+            ControlMode::Rts => {
+                input_debug.fire_pressed = false;
+                input_debug.fire_just_pressed = false;
+
+                let local_id = runner.session.local_player_id();
+                let own_selected = local_id.is_some() && selection.selected_player == local_id;
+
+                // `M`: arm explicit MoveTo order mode for the selected cube.
+                if own_selected && action_state.just_pressed(&ArenaAction::EnterMoveOrderMode) {
+                    selection.order_mode = match selection.order_mode {
+                        RtsOrderMode::None => RtsOrderMode::MoveTarget,
+                        RtsOrderMode::MoveTarget => RtsOrderMode::None,
+                    };
+                }
+
+                // `LMB`: if MoveOrder mode armed -> issue MoveTo; otherwise select own cube (NEVER bare-map MoveTo!).
+                if !pointer_blocked && action_state.just_pressed(&ArenaAction::PrimarySelect) {
+                    if selection.order_mode == RtsOrderMode::MoveTarget && own_selected {
+                        if let Some(hit) = raycast_arena_floor(window, camera, cam_gt) {
+                            runner.input_override = None;
+                            runner.issue_move_order([hit.x, hit.z]);
+                        }
+                        selection.clear_order_mode();
+                    } else if let Some(cursor_pos) = window.cursor_position()
+                        && let Ok(ray) = camera.viewport_to_world(cam_gt, cursor_pos)
+                    {
+                        let hit_own = local_id.and_then(|id| {
+                            let pos = runner
+                                .last_visual_positions
+                                .get(&id)
+                                .copied()
+                                .or_else(|| {
+                                    runner
+                                        .curr_players
+                                        .get(&id)
+                                        .map(|p| Vec3::from_array(p.position))
+                                })?;
+                            ray_intersects_cube(ray, pos, PLAYER_CUBE_HALF_EXTENT).map(|_| id)
+                        });
+                        selection.selected_player = hit_own;
+                        selection.clear_order_mode();
+                    }
+                }
+
+                // `RMB`: quick MoveTo order for selected own cube (optional quick bind).
+                if !pointer_blocked
+                    && own_selected
+                    && action_state.just_pressed(&ArenaAction::QuickMoveOrder)
+                    && let Some(hit) = raycast_arena_floor(window, camera, cam_gt)
+                {
+                    runner.input_override = None;
+                    runner.issue_move_order([hit.x, hit.z]);
+                    selection.clear_order_mode();
+                }
+            }
+            ControlMode::Pilot => {
+                // Semantic `Fire` action (action-only placeholder; NO Task 2.2 combat/projectiles).
+                let fire_pressed = !pointer_blocked && action_state.pressed(&ArenaAction::Fire);
+                let fire_just = !pointer_blocked && action_state.just_pressed(&ArenaAction::Fire);
+                input_debug.fire_pressed = fire_pressed;
+                input_debug.fire_just_pressed = fire_just;
+                if fire_just {
+                    input_debug.fire_count = input_debug.fire_count.saturating_add(1);
+                    // On Web (and native after Esc/blur), clicking inside the arena canvas in Pilot
+                    // mode provides the user gesture required for Pointer Lock.
+                    if !controller.pilot.pointer_locked {
+                        controller.pilot.want_pointer_lock = true;
+                    }
+                }
+            }
+        }
+    } else {
+        input_debug.fire_pressed = false;
+        input_debug.fire_just_pressed = false;
     }
 
+    // Recompute final context after any immediate mode switch this frame.
+    let final_context = if keyboard_blocked || !window_focused {
+        InputContext::UiCapture
+    } else if controller.control_mode == ControlMode::Pilot {
+        InputContext::DirectControl
+    } else {
+        InputContext::Rts
+    };
+    *input_context = final_context;
+    guard.prev_context = final_context;
+    guard.was_window_focused = window_focused;
+    if guard.ui_exit_grace_frames > 0 {
+        guard.ui_exit_grace_frames -= 1;
+    }
+
+    // Sync OS / browser pointer lock cleanly.
+    sync_pointer_lock(
+        &mut cursor_options,
+        window_focused,
+        keyboard_blocked || pointer_blocked,
+        &mut controller,
+    );
+
+    // Submit deterministic `MoveInput` to GameSession (unchanged protocol & physics).
     if runner.session.state() != SessionState::Ready {
         return;
     }
 
     let input = if let Some(forced) = runner.input_override {
         forced
-    } else if keyboard_blocked {
+    } else if final_context != InputContext::DirectControl {
+        // In RTS or UiCapture: zero manual MoveInput immediately so leaving Pilot never leaves
+        // stuck velocity, and active RTS MoveTo orders continue uninterrupted.
         MoveInput {
-            world_relative: runner.camera_mode == CameraMode::Strategic,
+            world_relative: true,
             ..MoveInput::default()
         }
     } else {
-        let mut forward: i8 = 0;
-        let mut strafe: i8 = 0;
-        let mut turn: i8 = 0;
+        let pilot_move = action_state.clamped_axis_pair(&ArenaAction::PilotMove);
+        let forward = quantize_axis_i8(pilot_move.y);
+        let strafe = quantize_axis_i8(pilot_move.x);
 
-        if keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::ArrowUp) {
-            forward += 1;
-        }
-        if keys.pressed(KeyCode::KeyS) || keys.pressed(KeyCode::ArrowDown) {
-            forward -= 1;
-        }
+        let local_state = runner
+            .session
+            .local_player_id()
+            .and_then(|id| runner.curr_players.get(&id));
+        let has_active_move_target = local_state.and_then(|p| p.move_target).is_some();
+        let cube_yaw = local_state.map_or(controller.pilot.yaw, |p| p.yaw);
 
-        match runner.camera_mode {
-            CameraMode::Strategic => {
-                if keys.pressed(KeyCode::KeyD) || keys.pressed(KeyCode::ArrowRight) {
-                    strafe += 1;
-                }
-                if keys.pressed(KeyCode::KeyA) || keys.pressed(KeyCode::ArrowLeft) {
-                    strafe -= 1;
-                }
-                MoveInput {
-                    forward,
-                    strafe,
-                    turn: 0,
-                    world_relative: true,
-                }
+        // Steer cube facing toward pilot aim yaw unless riding an active RTS MoveTo without manual keys.
+        let turn = if forward != 0 || strafe != 0 || !has_active_move_target {
+            let diff = wrap_angle(controller.pilot.yaw - cube_yaw);
+            if diff > PILOT_YAW_ALIGN_DEADZONE_RAD {
+                1
+            } else if diff < -PILOT_YAW_ALIGN_DEADZONE_RAD {
+                -1
+            } else {
+                0
             }
-            CameraMode::FirstPerson => {
-                if keys.pressed(KeyCode::KeyA) || keys.pressed(KeyCode::ArrowLeft) {
-                    turn += 1;
-                }
-                if keys.pressed(KeyCode::KeyD) || keys.pressed(KeyCode::ArrowRight) {
-                    turn -= 1;
-                }
-                if keys.pressed(KeyCode::KeyE) {
-                    strafe += 1;
-                }
-                if keys.pressed(KeyCode::KeyQ) {
-                    strafe -= 1;
-                }
-                MoveInput {
-                    forward,
-                    strafe,
-                    turn,
-                    world_relative: false,
-                }
-            }
+        } else {
+            0
+        };
+
+        MoveInput {
+            forward,
+            strafe,
+            turn,
+            world_relative: false,
         }
     };
 
@@ -752,16 +1177,60 @@ fn gather_local_input_and_hotkeys(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_arena_and_sync_visuals(
     mut commands: Commands,
     time: Res<Time>,
     assets: Res<ArenaAssets>,
     bridge: Res<BridgeHandle>,
+    hud_capture: Res<HudInputCapture>,
+    mut selection: ResMut<SelectionState>,
     mut runner: NonSendMut<ArenaRunner>,
-    mut visuals_q: Query<(Entity, &PlayerCubeVisual, &mut Transform, &mut Visibility)>,
+    windows: Query<&Window>,
+    camera_q: Query<(&Camera, &GlobalTransform, &ArenaCameraController)>,
+    mut visuals_q: Query<
+        (Entity, &PlayerCubeVisual, &mut Transform, &mut Visibility),
+        Without<LocalSelectionRingVisual>,
+    >,
+    mut local_ring_q: Query<
+        &mut Visibility,
+        (
+            With<LocalSelectionRingVisual>,
+            Without<PlayerCubeVisual>,
+            Without<RtsTargetMarkerVisual>,
+            Without<RtsOrderCursorVisual>,
+            Without<PilotDirectionMarkerVisual>,
+        ),
+    >,
     mut target_marker_q: Query<
         (&mut Transform, &mut Visibility),
-        (With<RtsTargetMarkerVisual>, Without<PlayerCubeVisual>),
+        (
+            With<RtsTargetMarkerVisual>,
+            Without<PlayerCubeVisual>,
+            Without<LocalSelectionRingVisual>,
+            Without<RtsOrderCursorVisual>,
+            Without<PilotDirectionMarkerVisual>,
+        ),
+    >,
+    mut order_cursor_q: Query<
+        (&mut Transform, &mut Visibility),
+        (
+            With<RtsOrderCursorVisual>,
+            Without<PlayerCubeVisual>,
+            Without<LocalSelectionRingVisual>,
+            Without<RtsTargetMarkerVisual>,
+            Without<PilotDirectionMarkerVisual>,
+        ),
+    >,
+    mut pilot_marker_q: Query<
+        (&mut Transform, &mut Visibility),
+        (
+            With<PilotDirectionMarkerVisual>,
+            Without<PlayerCubeVisual>,
+            Without<LocalSelectionRingVisual>,
+            Without<RtsTargetMarkerVisual>,
+            Without<RtsOrderCursorVisual>,
+        ),
     >,
 ) {
     let raw_dt = time.delta_secs();
@@ -879,8 +1348,20 @@ fn step_arena_and_sync_visuals(
 
     let alpha = runner.session.render_alpha();
     let local_id = runner.session.local_player_id();
-    let first_person = runner.camera_mode == CameraMode::FirstPerson;
+    let cam_info = camera_q.single().ok();
     let mut rendered_visuals: Vec<serde_json::Value> = Vec::new();
+
+    // Auto-select the single local cube once on session/epoch initialization so both `M+LMB`
+    // and quick `RMB` work cleanly on startup, while bare `LMB` on empty ground deselects it.
+    if let Some(lid) = local_id {
+        if runner.curr_players.contains_key(&lid) && selection.initialized_for_local != Some(lid) {
+            selection.selected_player = Some(lid);
+            selection.initialized_for_local = Some(lid);
+            selection.clear_order_mode();
+        }
+    } else if selection.selected_player.is_some() {
+        selection.reset_for_session();
+    }
 
     // Update or despawn existing cube visuals.
     let mut existing: BTreeMap<PlayerId, Entity> = BTreeMap::new();
@@ -907,7 +1388,10 @@ fn step_arena_and_sync_visuals(
         transform.translation = final_pos;
         transform.rotation = Quat::from_rotation_y(yaw);
 
-        let visible = !(first_person && is_local);
+        let hide_cube = is_local
+            && cam_info
+                .is_some_and(|(_, cam_gt, c)| c.should_hide_local_cube(cam_gt.translation(), final_pos));
+        let visible = !hide_cube;
         *visibility = if visible {
             Visibility::Inherited
         } else {
@@ -939,7 +1423,10 @@ fn step_arena_and_sync_visuals(
         let is_local = Some(player_id) == local_id;
         let mat_idx = (curr.color_index as usize) % assets.palette_materials.len();
         let (base_pos, yaw) = interpolated_player_pose(&runner.prev_players, &curr, alpha);
-        let visible = !(first_person && is_local);
+        let hide_cube = is_local
+            && cam_info
+                .is_some_and(|(_, cam_gt, c)| c.should_hide_local_cube(cam_gt.translation(), base_pos));
+        let visible = !hide_cube;
         let initial_vis = if visible {
             Visibility::Inherited
         } else {
@@ -975,6 +1462,7 @@ fn step_arena_and_sync_visuals(
                         Mesh3d(assets.ring_mesh.clone()),
                         MeshMaterial3d(assets.local_ring_material.clone()),
                         Transform::from_xyz(0.0, -(PLAYER_CUBE_HALF_EXTENT - 0.03), 0.0),
+                        LocalSelectionRingVisual,
                     ));
                 }
             });
@@ -989,6 +1477,21 @@ fn step_arena_and_sync_visuals(
         }
     }
 
+    // Show local cube's selection ring when selected in RTS or when piloting in Third-Person.
+    let show_selection_ring = match cam_info {
+        Some((_, _, ctrl)) if ctrl.control_mode == ControlMode::Pilot => {
+            ctrl.pilot.view == PilotView::ThirdPerson
+        }
+        _ => local_id.is_some() && selection.selected_player == local_id,
+    };
+    for mut ring_vis in &mut local_ring_q {
+        *ring_vis = if show_selection_ring {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+    }
+
     // Update purely local RTS destination floor marker from the local cube's active move_target.
     if let Ok((mut marker_tf, mut marker_vis)) = target_marker_q.single_mut() {
         let active_target = local_id
@@ -999,6 +1502,40 @@ fn step_arena_and_sync_visuals(
             *marker_vis = Visibility::Inherited;
         } else {
             *marker_vis = Visibility::Hidden;
+        }
+    }
+
+    // Update purely local RTS MoveOrder ground preview cursor (`M` mode).
+    if let Ok((mut cursor_tf, mut cursor_vis)) = order_cursor_q.single_mut() {
+        let pointer_blocked = hud_capture.pointer_captured || runner.external_ui_capture;
+        if selection.order_mode == RtsOrderMode::MoveTarget
+            && !pointer_blocked
+            && let Some((camera, cam_gt, ctrl)) = cam_info
+            && ctrl.control_mode == ControlMode::Rts
+            && let Ok(window) = windows.single()
+            && let Some(hit) = raycast_arena_floor(window, camera, cam_gt)
+        {
+            cursor_tf.translation = Vec3::new(hit.x, 0.06, hit.z);
+            *cursor_vis = Visibility::Inherited;
+        } else {
+            *cursor_vis = Visibility::Hidden;
+        }
+    }
+
+    // Update purely local Pilot heading/aim direction primitive marker (Third-Person only, never occludes 1st-Person).
+    if let Ok((mut pilot_tf, mut pilot_vis)) = pilot_marker_q.single_mut() {
+        if let Some((_, _, ctrl)) = cam_info
+            && ctrl.control_mode == ControlMode::Pilot
+            && ctrl.pilot.view == PilotView::ThirdPerson
+            && let Some((pos, _)) = local_smoothed_pose(&runner)
+        {
+            let yaw = ctrl.pilot.yaw;
+            let forward = Vec3::new(-yaw.sin(), 0.0, -yaw.cos());
+            pilot_tf.translation = Vec3::new(pos.x, 0.14, pos.z) + forward * 1.05;
+            pilot_tf.rotation = Quat::from_rotation_y(yaw);
+            *pilot_vis = Visibility::Inherited;
+        } else {
+            *pilot_vis = Visibility::Hidden;
         }
     }
 
@@ -1074,65 +1611,210 @@ fn step_arena_and_sync_visuals(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update_arena_camera(
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
-    mut mouse_motion: MessageReader<MouseMotion>,
-    mut mouse_wheel: MessageReader<MouseWheel>,
+    time: Res<Time>,
+    bridge: Res<BridgeHandle>,
+    active_controls: Res<ActiveControls>,
+    input_context: Res<InputContext>,
+    accumulated_scroll: Res<AccumulatedMouseScroll>,
     hud_capture: Res<HudInputCapture>,
-    runner: NonSend<ArenaRunner>,
-    mut query: Query<(&mut ArenaCameraRig, &mut Transform)>,
+    windows: Query<&Window>,
+    input_q: Query<&ActionState<ArenaAction>, With<ArenaInputController>>,
+    mut runner: NonSendMut<ArenaRunner>,
+    mut query: Query<(&mut ArenaCameraController, &mut Transform)>,
 ) {
-    let mut drag_delta = Vec2::ZERO;
-    for ev in mouse_motion.read() {
-        drag_delta += ev.delta;
-    }
-    let mut scroll_y = 0.0_f32;
-    for ev in mouse_wheel.read() {
-        let step = match ev.unit {
-            MouseScrollUnit::Line => ev.y * 2.0,
-            MouseScrollUnit::Pixel => ev.y * 0.03,
-        };
-        scroll_y += step;
-    }
-
-    let Ok((mut rig, mut transform)) = query.single_mut() else {
+    let Ok((mut controller, mut transform)) = query.single_mut() else {
         return;
     };
+    let Ok(action_state) = input_q.single() else {
+        return;
+    };
+    let dt = time.delta_secs().clamp(0.0, MAX_FRAME_DT_SECS);
+    let profile = &active_controls.profile;
+    let sens = &profile.sensitivity;
+    let pointer_blocked = hud_capture.pointer_captured || runner.external_ui_capture;
 
-    let alpha = runner.session.render_alpha();
+    // Normalize line-based (desktop wheel) and pixel-based (browser/trackpad) wheel deltas.
+    let wheel_scale = match accumulated_scroll.unit {
+        MouseScrollUnit::Line => 1.0,
+        MouseScrollUnit::Pixel => 0.012,
+    };
 
-    match runner.camera_mode {
-        CameraMode::Strategic => {
-            if !hud_capture.pointer_captured && !runner.external_ui_capture {
-                if mouse_buttons.pressed(MouseButton::Right)
-                    || mouse_buttons.pressed(MouseButton::Middle)
+    let zoom_modifier_pressed = action_state.pressed(&ArenaAction::CameraZoomModifier);
+    let zoom_wheel = if !pointer_blocked {
+        action_state.value(&ArenaAction::CameraZoomWheel) * wheel_scale
+    } else {
+        0.0
+    };
+    let zoom_keys = action_state.clamped_value(&ArenaAction::CameraZoomKeys);
+    let tilt_keys = action_state.clamped_value(&ArenaAction::CameraTiltKeys);
+    // Guarantee `Ctrl + Wheel` zoom NEVER simultaneously tilts the RTS camera.
+    let rts_tilt_wheel =
+        if !pointer_blocked && !zoom_modifier_pressed && zoom_wheel.abs() <= f32::EPSILON {
+            action_state.value(&ArenaAction::CameraTiltWheel) * wheel_scale
+        } else {
+            0.0
+        };
+
+    let target_transform = match controller.control_mode {
+        ControlMode::Rts => {
+            if *input_context == InputContext::Rts {
+                // 1. Pan via WASD / Arrows (relative to camera horizontal yaw) + optional Edge Scroll.
+                let mut pan_vec = action_state.clamped_axis_pair(&ArenaAction::CameraPan);
+                let rotate_drag_active =
+                    !pointer_blocked && action_state.pressed(&ArenaAction::CameraRotateHold);
+
+                let edge_vec = if !rotate_drag_active
+                    && let Ok(window) = windows.single()
                 {
-                    rig.yaw -= drag_delta.x * 0.006;
-                    rig.pitch = (rig.pitch + drag_delta.y * 0.006).clamp(0.35, 1.48);
+                    compute_edge_scroll_input(
+                        window,
+                        profile,
+                        bridge.web_fullscreen(),
+                        pointer_blocked,
+                    )
+                } else {
+                    Vec2::ZERO
+                };
+
+                let forward_xz = Vec3::new(-controller.rts.yaw.sin(), 0.0, -controller.rts.yaw.cos());
+                let right_xz = Vec3::new(controller.rts.yaw.cos(), 0.0, -controller.rts.yaw.sin());
+
+                if pan_vec.length_squared() > 1.0 {
+                    pan_vec = pan_vec.normalize();
                 }
-                if scroll_y.abs() > f32::EPSILON {
-                    rig.distance = (rig.distance - scroll_y).clamp(14.0, 75.0);
+                let pan_delta = (right_xz * pan_vec.x + forward_xz * pan_vec.y)
+                    * (sens.rts_pan_speed * dt)
+                    + (right_xz * edge_vec.x + forward_xz * edge_vec.y)
+                        * (profile.edge_scroll.speed * dt);
+                controller.rts.target += pan_delta;
+
+                // 2. Yaw rotation via Home/End and `[` / `]`, plus optional mouse-drag orbit (`MMB`).
+                let rot_keys = action_state.clamped_value(&ArenaAction::CameraRotateYaw);
+                if rot_keys.abs() > f32::EPSILON {
+                    controller.rts.yaw -= rot_keys * sens.rts_rotate_key_speed * dt;
+                }
+                if rotate_drag_active {
+                    let mouse_delta = action_state.axis_pair(&ArenaAction::PilotAim);
+                    controller.rts.yaw -= mouse_delta.x * sens.rts_rotate_mouse_sensitivity;
+                    controller.rts.pitch += mouse_delta.y * sens.rts_rotate_mouse_sensitivity;
+                }
+
+                // 3. RTS Tilt (pitch) via PageUp/PageDown and unmodified Mouse Wheel.
+                if tilt_keys.abs() > f32::EPSILON {
+                    controller.rts.pitch += tilt_keys * sens.rts_tilt_key_speed * dt;
+                }
+                if rts_tilt_wheel.abs() > f32::EPSILON {
+                    controller.rts.pitch += rts_tilt_wheel * sens.rts_tilt_wheel_sensitivity;
+                }
+
+                // 4. Separate RTS Zoom via `Ctrl + Wheel` (or custom zoom keys).
+                if zoom_keys.abs() > f32::EPSILON {
+                    controller.rts.distance -= zoom_keys * sens.rts_zoom_key_speed * dt;
+                }
+                if zoom_wheel.abs() > f32::EPSILON {
+                    controller.rts.distance -= zoom_wheel * sens.rts_zoom_wheel_sensitivity;
+                }
+
+                // 5. Reset camera orientation & zoom (`\` / Backslash).
+                if action_state.just_pressed(&ArenaAction::CameraReset) {
+                    controller.rts.reset_orientation_and_zoom();
+                    controller.transition = Some(crate::camera::CameraTransition::start(
+                        &transform,
+                        sens.camera_transition_duration_secs,
+                    ));
+                }
+
+                controller.rts.clamp(ARENA_HALF_EXTENT);
+            }
+            controller.rts.compute_transform()
+        }
+        ControlMode::Pilot => {
+            if *input_context == InputContext::DirectControl {
+                // 1. Mouse look (when pointer locked, or RMB/MMB drag fallback if unlocked).
+                let drag_fallback = !controller.pilot.pointer_locked
+                    && !pointer_blocked
+                    && (action_state.pressed(&ArenaAction::QuickMoveOrder)
+                        || action_state.pressed(&ArenaAction::CameraRotateHold));
+                if controller.pilot.pointer_locked || drag_fallback {
+                    let aim_delta = action_state.axis_pair(&ArenaAction::PilotAim);
+                    if aim_delta.length_squared() > 0.0 {
+                        controller.pilot.yaw =
+                            wrap_angle(controller.pilot.yaw - aim_delta.x * sens.pilot_aim_sensitivity);
+                        let y_sign = if sens.pilot_aim_invert_y { -1.0 } else { 1.0 };
+                        let pitch_delta = match controller.pilot.view {
+                            PilotView::ThirdPerson => {
+                                aim_delta.y * sens.pilot_aim_sensitivity * y_sign
+                            }
+                            PilotView::FirstPerson => {
+                                -aim_delta.y * sens.pilot_aim_sensitivity * y_sign
+                            }
+                        };
+                        controller.pilot.adjust_pitch(pitch_delta);
+                    }
+                }
+
+                // 2. Pitch adjustment via PageUp/PageDown (no conflict with Pilot scroll-wheel zoom).
+                if tilt_keys.abs() > f32::EPSILON {
+                    controller
+                        .pilot
+                        .adjust_pitch(tilt_keys * sens.pilot_tilt_key_speed * dt);
+                }
+
+                // 3. Continuous boom zoom via Mouse Wheel (and optional PilotZoomKeys):
+                //    scroll forward glides smoothly toward eyes -> FirstPerson; scroll back -> ThirdPerson.
+                let pilot_zoom_wheel = if !pointer_blocked {
+                    action_state.value(&ArenaAction::PilotZoomWheel) * wheel_scale
+                } else {
+                    0.0
+                };
+                let pilot_zoom_keys = action_state.clamped_value(&ArenaAction::PilotZoomKeys);
+                let delta_in = pilot_zoom_wheel * sens.pilot_zoom_wheel_sensitivity
+                    + pilot_zoom_keys * sens.pilot_zoom_key_speed * dt;
+                if delta_in.abs() > f32::EPSILON {
+                    let prev_cam = runner.camera_mode;
+                    if controller.apply_pilot_zoom(
+                        delta_in,
+                        &transform,
+                        sens.camera_transition_duration_secs,
+                    ) {
+                        runner.camera_mode = controller.protocol_camera_mode();
+                        if runner.enable_telemetry_capture && prev_cam != runner.camera_mode {
+                            let submit_calc_tick =
+                                runner.session.progress().map_or(0, |p| p.calculated);
+                            runner.pending_visual_probes.push(PendingVisualLatencyProbe {
+                                command_kind: "camera_toggle",
+                                order_id: None,
+                                submitted_at: Instant::now(),
+                                submit_calc_tick,
+                                submit_pos: None,
+                                submit_camera: prev_cam,
+                            });
+                        }
+                        runner.telemetry_timer = TELEMETRY_INTERVAL_SECS;
+                    }
                 }
             }
-            *transform = rig.compute_strategic_transform();
-        }
-        CameraMode::FirstPerson => {
-            if let Some(local_id) = runner.session.local_player_id()
-                && let Some(curr) = runner.curr_players.get(&local_id)
-            {
-                let (base_pos, yaw) = interpolated_player_pose(&runner.prev_players, curr, alpha);
-                let smooth_offset = runner
-                    .visual_correction_offsets
-                    .get(&local_id)
-                    .copied()
-                    .unwrap_or(Vec3::ZERO);
-                let pos = base_pos + smooth_offset;
-                let eye = Vec3::new(pos.x, pos.y + 0.55, pos.z);
-                let forward = Vec3::new(-yaw.sin(), -0.08, -yaw.cos()).normalize();
-                *transform =
-                    Transform::from_translation(eye).looking_at(eye + forward * 10.0, Vec3::Y);
+
+            controller.pilot.tick_distance_smoothing(dt);
+
+            if let Some((cube_pos, _)) = local_smoothed_pose(&runner) {
+                controller
+                    .pilot
+                    .compute_transform(cube_pos, ARENA_HALF_EXTENT)
+            } else {
+                *transform
             }
         }
+    };
+
+    if let Some(mut transition) = controller.transition {
+        let (blended, finished) = transition.sample(target_transform, dt);
+        *transform = blended;
+        controller.transition = if finished { None } else { Some(transition) };
+    } else {
+        *transform = target_transform;
     }
 }
 
@@ -1142,7 +1824,7 @@ fn publish_arena_telemetry(
     hud_capture: Res<HudInputCapture>,
     mut hud_state: ResMut<HudUiState>,
     mut runner: NonSendMut<ArenaRunner>,
-    camera_query: Query<&ArenaCameraRig>,
+    camera_query: Query<&ArenaCameraController>,
 ) {
     runner.telemetry_timer += time.delta_secs();
     if runner.telemetry_timer < TELEMETRY_INTERVAL_SECS {
@@ -1152,7 +1834,19 @@ fn publish_arena_telemetry(
 
     let (camera_distance, camera_yaw_deg) = camera_query
         .single()
-        .map(|rig| (rig.distance, rig.yaw.to_degrees().rem_euclid(360.0)))
+        .map(|ctrl| match ctrl.control_mode {
+            ControlMode::Rts => (
+                ctrl.rts.distance,
+                ctrl.rts.yaw.to_degrees().rem_euclid(360.0),
+            ),
+            ControlMode::Pilot => (
+                match ctrl.pilot.view {
+                    PilotView::ThirdPerson => ctrl.pilot.third_person_distance,
+                    PilotView::FirstPerson => 0.0,
+                },
+                ctrl.pilot.yaw.to_degrees().rem_euclid(360.0),
+            ),
+        })
         .unwrap_or((0.0, 0.0));
 
     let local_player_id = runner.session.local_player_id();
@@ -1234,6 +1928,8 @@ fn publish_arena_telemetry(
 fn update_arena_window_title(
     time: Res<Time>,
     runner: NonSend<ArenaRunner>,
+    selection: Res<SelectionState>,
+    camera_q: Query<&ArenaCameraController>,
     mut meta: ResMut<WindowTitleMeta>,
     mut windows: Query<&mut Window>,
 ) {
@@ -1253,8 +1949,17 @@ fn update_arena_window_title(
         let conf_str = prog
             .and_then(|p| p.confirmed)
             .map_or_else(|| "--".to_string(), |c| c.to_string());
+        let mode_label = camera_q
+            .single()
+            .map(|c| c.display_label())
+            .unwrap_or_else(|_| runner.camera_mode.label());
+        let order_tag = if selection.order_mode == RtsOrderMode::MoveTarget {
+            " | [MOVE: LMB/Esc]"
+        } else {
+            ""
+        };
         window.title = format!(
-            "{} [{} | {}/{} | {:.0} FPS | {} | Room: {} | Peers: {} | C:{}/{} | {}] — WASD | LClick: Move | Space: Cam",
+            "{} [{} | {}/{} | {:.0} FPS | {} | Room: {} | Peers: {} | C:{}/{} | {}{}] — Space/Enter: Pilot | V: 3rd/1st",
             meta.base_title,
             meta.backend_label,
             runner.session.provider().label(),
@@ -1265,7 +1970,8 @@ fn update_arena_window_title(
             runner.session.peer_count(),
             calc,
             conf_str,
-            runner.camera_mode.label(),
+            mode_label,
+            order_tag,
         );
     }
 }

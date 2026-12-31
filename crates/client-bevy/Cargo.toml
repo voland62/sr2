@@ -17,6 +17,7 @@ sr2-simulation = { path = "../simulation" }
 sr2-networking = { path = "../networking", default-features = false }
 sr2-ui-bevy = { path = "../ui-bevy" }
 bevy = { workspace = true }
+leafwing-input-manager = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

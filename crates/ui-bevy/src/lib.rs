@@ -65,6 +65,7 @@ impl Plugin for Sr2HudPlugin {
             .init_resource::<HudUiState>()
             .init_resource::<HudUiCommands>()
             .init_resource::<HudInputCapture>()
+            .init_resource::<HudTextSubmitLatch>()
             .init_resource::<RenderedRosterCache>()
             .add_plugins(TabNavigationPlugin)
             .add_systems(Startup, setup_hud)
@@ -78,6 +79,9 @@ impl Plugin for Sr2HudPlugin {
             );
     }
 }
+
+#[derive(Resource, Default)]
+struct HudTextSubmitLatch(bool);
 
 #[derive(Component)]
 struct HudPanelRoot;
@@ -320,10 +324,12 @@ fn setup_hud(mut commands: Commands, config: Res<HudUiConfig>) {
                 PlayerRosterContainer,
             ));
 
-            // Controls hint
+            // Controls hint (Classic SR2 default profile)
             panel.spawn((
-                Text::new("WASD: move | LClick: MoveTo | Space: Cam | RDrag/Wheel: orbit"),
-                TextFont::from_font_size(10.5),
+                Text::new(
+                    "RTS: WASD/Arr pan | Wheel tilt | Ctrl+Whl zoom | Home/End/[ ] rot | \\ reset\nLMB sel | M+LMB / RMB move | Space/Enter: Pilot | Pilot Whl: zoom->1st | V: 3rd/1st",
+                ),
+                TextFont::from_font_size(10.0),
                 TextColor(TEXT_MUTED),
             ));
         });
@@ -399,6 +405,7 @@ fn on_room_input_enter(
     room_query: Query<&EditableText, With<RoomIdInput>>,
     mut commands_queue: ResMut<HudUiCommands>,
     mut input_focus: ResMut<InputFocus>,
+    mut submit_latch: ResMut<HudTextSubmitLatch>,
 ) {
     if !event.input.state.is_pressed() {
         return;
@@ -413,6 +420,7 @@ fn on_room_input_enter(
             room_id,
             signaling_url: config.signaling_url.clone(),
         });
+        submit_latch.0 = true;
         input_focus.clear();
     }
 }
@@ -457,17 +465,19 @@ fn update_input_capture(
     room_input: Query<Entity, With<RoomIdInput>>,
     panel_hover: Query<&Hovered, With<HudPanelRoot>>,
     button_hovers: Query<&Hovered, With<HudActionButton>>,
+    mut submit_latch: ResMut<HudTextSubmitLatch>,
     mut capture: ResMut<HudInputCapture>,
 ) {
     let text_focused = room_input
         .single()
         .ok()
         .is_some_and(|ent| input_focus.get() == Some(ent));
+    let consumed_enter_this_frame = std::mem::take(&mut submit_latch.0);
 
     let panel_hovered = panel_hover.single().is_ok_and(|h| h.get());
     let any_btn_hovered = button_hovers.iter().any(|h| h.get());
 
-    capture.keyboard_captured = text_focused;
+    capture.keyboard_captured = text_focused || consumed_enter_this_frame;
     capture.pointer_captured = panel_hovered || any_btn_hovered || text_focused;
 }
 
@@ -554,6 +564,7 @@ fn sync_hud_text_and_roster(
     if let Ok(mut cam_text) = cam_btn_text_q.single_mut() {
         cam_text.0 = match snap.camera_mode {
             CameraMode::Strategic => "Cam: RTS".to_string(),
+            CameraMode::ThirdPerson => "Cam: 3rd".to_string(),
             CameraMode::FirstPerson => "Cam: 1st".to_string(),
         };
     }

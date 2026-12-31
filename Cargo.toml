@@ -29,6 +29,7 @@ bevy_reflect = { version = "0.20.1", default-features = false, features = ["std"
 bevy_state = { version = "0.20.1", default-features = false, features = ["std"] }
 bevy_time = { version = "0.20.1", default-features = false, features = ["std", "bevy_reflect"] }
 bevy_transform = { version = "0.20.1", default-features = false, features = ["std", "bevy-support", "libm", "bevy_reflect"] }
+leafwing-input-manager = { version = "0.22.0", default-features = false, features = ["keyboard", "mouse", "gamepad"] }
 wasm-bindgen = "=0.2.130"
 bytes = { version = "1.8", default-features = false, features = ["serde"] }
 tracing = "0.1.40"

@@ -2,7 +2,10 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Deserialize;
-use sr2_client_bevy::{BridgeHandle, DEFAULT_CUBE_COUNT, DEFAULT_TICK_RATE_HZ};
+use sr2_client_bevy::{
+    ActiveControls, BridgeHandle, ControlsProfile, DEFAULT_CUBE_COUNT, DEFAULT_TICK_RATE_HZ,
+    EdgeScrollMode,
+};
 use sr2_protocol::{
     AppSceneMode, DEFAULT_SIGNALING_URL, LIGHTYEAR_DEFAULT_HISTORY_WINDOW_TICKS,
     LIGHTYEAR_DEFAULT_INPUT_DELAY_TICKS, LIGHTYEAR_DEFAULT_PREDICTION_WINDOW_TICKS,
@@ -39,6 +42,8 @@ struct WebAppLaunchConfig {
     enable_telemetry: Option<bool>,
     enable_shadows: Option<bool>,
     enable_msaa: Option<bool>,
+    controls_json: Option<String>,
+    edge_scroll_mode: Option<String>,
 }
 
 fn parse_provider(raw: &str) -> Result<NetProvider, String> {
@@ -193,8 +198,34 @@ pub fn start_web_app_with_config(config_json: String) -> Result<(), JsValue> {
 
     sr2_client_bevy::validate_platform_config(&config).map_err(|err| JsValue::from_str(&err))?;
 
+    let (mut profile, mut warnings) = match launch.controls_json.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => ControlsProfile::from_json_with_fallback(raw),
+        _ => (ControlsProfile::classic(), Vec::new()),
+    };
+    if let Some(raw_edge) = launch
+        .edge_scroll_mode
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        if let Some(mode) = EdgeScrollMode::parse(raw_edge) {
+            profile.edge_scroll.mode = mode;
+        } else {
+            warnings.push(format!(
+                "Unknown edge_scroll_mode '{raw_edge}'; kept {:?}",
+                profile.edge_scroll.mode
+            ));
+        }
+    }
+
+    let source = if launch.controls_json.is_some() {
+        "web:localStorage".to_string()
+    } else {
+        "built-in:classic".to_string()
+    };
+    let active_controls = ActiveControls::new(profile, source, warnings);
+
     let bridge = web_bridge().clone();
-    sr2_client_bevy::build_app(config, bridge).run();
+    sr2_client_bevy::build_app_with_controls(config, bridge, active_controls).run();
     Ok(())
 }
 
@@ -224,6 +255,43 @@ pub fn drain_client_telemetry_json() -> String {
     serde_json::json!({
         "events": events,
         "dropped": dropped,
+    })
+    .to_string()
+}
+
+/// Reports real browser fullscreen state for the game canvas (`document.fullscreenElement`).
+#[wasm_bindgen]
+pub fn set_web_fullscreen(fullscreen: bool) {
+    web_bridge().set_web_fullscreen(fullscreen);
+}
+
+/// Reports real browser pointer-lock state (`document.pointerLockElement === canvas`).
+#[wasm_bindgen]
+pub fn set_web_pointer_locked(locked: bool) {
+    web_bridge().set_web_pointer_locked(locked);
+}
+
+/// Returns the built-in default `"classic"` controls profile as pretty-printed JSON.
+#[wasm_bindgen]
+pub fn get_default_controls_json() -> String {
+    ControlsProfile::classic().to_pretty_json()
+}
+
+/// Returns the currently active sanitized controls profile as JSON.
+#[wasm_bindgen]
+pub fn get_active_controls_json() -> String {
+    web_bridge().active_controls_json()
+}
+
+/// Validates and queues a new JSON controls profile to be hot-applied without reload/recompilation.
+#[wasm_bindgen]
+pub fn set_controls_profile_json(profile_json: String) -> String {
+    let (profile, warnings) = ControlsProfile::from_json_with_fallback(&profile_json);
+    let sanitized_json = profile.to_pretty_json();
+    web_bridge().queue_controls_json(sanitized_json.clone());
+    serde_json::json!({
+        "profile": profile,
+        "warnings": warnings,
     })
     .to_string()
 }

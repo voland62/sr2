@@ -1,5 +1,7 @@
 mod arena_scene;
 mod bench_scene;
+pub mod camera;
+pub mod input;
 pub mod session_adapter;
 
 use std::collections::VecDeque;
@@ -22,6 +24,7 @@ use sr2_simulation::SimWorld;
 
 use arena_scene::ArenaScenePlugin;
 use bench_scene::BenchCubesPlugin;
+pub use input::{ActiveControls, ControlsProfile, EdgeScrollMode};
 pub use session_adapter::ArenaSessionAdapter;
 
 /// Default for interactive clients only. Benchmark and stand-alone reference
@@ -43,6 +46,10 @@ struct BridgeInner {
     snapshot_seq: u64,
     telemetry_events: VecDeque<serde_json::Value>,
     telemetry_dropped: u64,
+    web_fullscreen: bool,
+    web_pointer_locked: bool,
+    pending_controls_json: Option<String>,
+    active_controls_json: String,
 }
 
 /// Platform-agnostic, thread-safe command/telemetry bridge between any UI layer and Bevy.
@@ -53,7 +60,9 @@ pub struct BridgeHandle {
 
 impl BridgeHandle {
     pub fn new() -> Self {
-        Self::default()
+        let handle = Self::default();
+        handle.set_active_controls_json(ControlsProfile::classic().to_pretty_json());
+        handle
     }
 
     pub fn push_command(&self, cmd: UiCommand) {
@@ -106,6 +115,61 @@ impl BridgeHandle {
         } else {
             (Vec::new(), 0)
         }
+    }
+
+    /// Updates real browser fullscreen state (`document.fullscreenElement` contains the game canvas).
+    pub fn set_web_fullscreen(&self, fullscreen: bool) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.web_fullscreen = fullscreen;
+        }
+    }
+
+    pub fn web_fullscreen(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.web_fullscreen)
+            .unwrap_or(false)
+    }
+
+    /// Updates real browser pointer-lock state (`document.pointerLockElement === canvas`).
+    pub fn set_web_pointer_locked(&self, locked: bool) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.web_pointer_locked = locked;
+        }
+    }
+
+    pub fn web_pointer_locked(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.web_pointer_locked)
+            .unwrap_or(false)
+    }
+
+    /// Queues a JSON controls profile update to be validated and hot-applied by the Bevy loop.
+    pub fn queue_controls_json(&self, json: String) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.pending_controls_json = Some(json);
+        }
+    }
+
+    pub fn take_pending_controls_json(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|mut g| g.pending_controls_json.take())
+    }
+
+    pub fn set_active_controls_json(&self, json: String) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.active_controls_json = json;
+        }
+    }
+
+    pub fn active_controls_json(&self) -> String {
+        self.inner
+            .lock()
+            .map(|g| g.active_controls_json.clone())
+            .unwrap_or_else(|_| ControlsProfile::classic().to_pretty_json())
     }
 }
 
@@ -263,8 +327,18 @@ impl Plugin for GlManualRenderPlugin {
     }
 }
 
-/// Builds the shared Bevy `App` configured for the active target platform (Web WASM / Linux / Android).
+/// Builds the shared Bevy `App` configured for the active target platform (Web WASM / Linux / Android)
+/// using the built-in `"classic"` SR2 controls profile.
 pub fn build_app(config: PlatformConfig, bridge: BridgeHandle) -> App {
+    build_app_with_controls(config, bridge, ActiveControls::default())
+}
+
+/// Builds the shared Bevy `App` with an explicit user-loaded [`ActiveControls`] profile.
+pub fn build_app_with_controls(
+    config: PlatformConfig,
+    bridge: BridgeHandle,
+    active_controls: ActiveControls,
+) -> App {
     let is_native = config.canvas_selector.is_none();
     let backend_label = config.render_backend.short_label();
     let base_title = config.title.clone();
@@ -278,6 +352,8 @@ pub fn build_app(config: PlatformConfig, bridge: BridgeHandle) -> App {
         enable_msaa: config.enable_msaa,
     };
 
+    bridge.set_active_controls_json(active_controls.profile.to_pretty_json());
+
     let mut app = App::new();
     app.insert_resource(ClearColor(Color::srgb(0.043, 0.063, 0.098)))
         .insert_resource(GlobalAmbientLight {
@@ -286,6 +362,7 @@ pub fn build_app(config: PlatformConfig, bridge: BridgeHandle) -> App {
             affects_lightmapped_meshes: true,
         })
         .insert_resource(bridge)
+        .insert_resource(active_controls)
         .insert_resource(scene_options)
         .insert_resource(WindowTitleMeta {
             base_title,

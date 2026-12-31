@@ -1,5 +1,7 @@
 use bevy_render as _;
-use sr2_client_bevy::{BridgeHandle, DEFAULT_CUBE_COUNT, DEFAULT_TICK_RATE_HZ};
+use sr2_client_bevy::{
+    ActiveControls, BridgeHandle, ControlsProfile, DEFAULT_CUBE_COUNT, DEFAULT_TICK_RATE_HZ,
+};
 use sr2_protocol::{
     AppSceneMode, DEFAULT_SIGNALING_URL, LIGHTYEAR_DEFAULT_HISTORY_WINDOW_TICKS,
     LIGHTYEAR_DEFAULT_INPUT_DELAY_TICKS, LIGHTYEAR_DEFAULT_PREDICTION_WINDOW_TICKS,
@@ -21,6 +23,8 @@ fn print_usage() {
          \x20 --prediction-window <W>   Prediction window ticks (rollback default: {LIGHTYEAR_DEFAULT_PREDICTION_WINDOW_TICKS}, lockstep: 0)\n\
          \x20 --history-window <H>      Bounded history depth in ticks (default: {LIGHTYEAR_DEFAULT_HISTORY_WINDOW_TICKS})\n\
          \x20 --room-seed <SEED>        Explicit arena seed override for deterministic sessions\n\
+         \x20 --controls <PATH>         Path to user controls/sensitivity JSON profile\n\
+         \x20 --dump-default-controls   Print default 'classic' controls JSON profile and exit\n\
          \x20 --bench-cubes             Launch legacy Phase 0 300 falling cubes scene\n\n\
          Graphics & Scene Options:\n\
          \x20 -vk, --vk, --vulkan       Use Vulkan backend (default)\n\
@@ -122,6 +126,8 @@ fn main() {
     }
 
     let mut smoke_check = false;
+    let mut dump_default_controls = false;
+    let mut controls_path: Option<String> = None;
     let mut smoke_ticks: u32 = 120;
     let mut provider_explicit = false;
     let mut sync_explicit = false;
@@ -174,6 +180,10 @@ fn main() {
             "--room-seed" => {
                 config.room_seed_override = Some(parse_u64_arg(&args, &mut idx, "--room-seed"));
             }
+            "--controls" => {
+                controls_path = Some(parse_string_arg(&args, &mut idx, "--controls"));
+            }
+            "--dump-default-controls" => dump_default_controls = true,
             "--telemetry-jsonl" => {
                 config.telemetry_jsonl_path =
                     Some(parse_string_arg(&args, &mut idx, "--telemetry-jsonl"));
@@ -241,6 +251,11 @@ fn main() {
         }
     }
 
+    if dump_default_controls {
+        println!("{}", ControlsProfile::classic().to_pretty_json());
+        return;
+    }
+
     if smoke_check {
         let report = sr2_client_bevy::run_determinism_bench(
             "x86_64-linux-native",
@@ -262,5 +277,7 @@ fn main() {
         }
     }
 
-    sr2_client_bevy::build_app(config, BridgeHandle::new()).run();
+    let (profile, source_label, warnings) = ControlsProfile::load_native(controls_path.as_deref());
+    let active_controls = ActiveControls::new(profile, source_label, warnings);
+    sr2_client_bevy::build_app_with_controls(config, BridgeHandle::new(), active_controls).run();
 }

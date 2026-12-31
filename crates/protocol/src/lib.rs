@@ -179,28 +179,31 @@ pub enum AppSceneMode {
     BenchCubes,
 }
 
-/// Camera viewpoint mode in the Walking Cube arena (toggled via Space).
+/// Local camera viewpoint mode in the Walking Cube arena (never transmitted over network).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CameraMode {
-    /// Top-down RTS strategic camera with orbit & zoom.
+    /// Top-down RTS strategic camera with pan, orbit, tilt & zoom.
     #[default]
     Strategic,
-    /// First-person camera mounted on the local player's cube (Phase 2 groundwork).
+    /// Third-person chase camera behind the piloted local cube.
+    ThirdPerson,
+    /// First-person camera mounted at the local player cube's eye point.
     FirstPerson,
 }
 
 impl CameraMode {
     pub fn toggled(self) -> Self {
         match self {
-            Self::Strategic => Self::FirstPerson,
-            Self::FirstPerson => Self::Strategic,
+            Self::Strategic => Self::ThirdPerson,
+            Self::ThirdPerson | Self::FirstPerson => Self::Strategic,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Strategic => "RTS (Strategic)",
+            Self::ThirdPerson => "Third-Person",
             Self::FirstPerson => "First-Person",
         }
     }
