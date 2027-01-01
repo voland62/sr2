@@ -161,3 +161,15 @@ build-web: wasm-release web-build
 
 # Mandatory pre-commit check across simulation, protocol, native Linux, and Web TS
 check: test desktop-check web-typecheck
+
+# Open only the SR2 scene in a dedicated, local Blender Lab MCP bridge. Ctrl+C to close.
+art-bridge scene="art/blender/chassis/lynx.blend":
+    blender --background --disable-autoexec -t 2 "{{scene}}" --command blender_mcp --host 127.0.0.1 --port 19876
+
+# Rebuild the first chassis, GLB and preview without a running MCP server.
+art-lynx:
+    blender --background --factory-startup -t 2 --python-exit-code 1 --python art/blender/chassis/lynx.py
+
+# Export the saved .blend only, keeping manual edits.
+art-export:
+    blender --background --disable-autoexec -t 2 art/blender/chassis/lynx.blend --python-exit-code 1 --python art/blender/export_lynx.py

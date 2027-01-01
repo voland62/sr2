@@ -317,7 +317,7 @@ fn snapshot_player_map(snapshot: Option<&ArenaSnapshot>) -> BTreeMap<PlayerId, P
 
 #[derive(Resource)]
 struct ArenaAssets {
-    chassis_mesh: Handle<Mesh>,
+    chassis_meshes: Vec<Handle<Mesh>>,
     body_mesh: Handle<Mesh>,
     weapon_bar_mesh: Handle<Mesh>,
     ring_mesh: Handle<Mesh>,
@@ -523,8 +523,18 @@ fn setup_arena_scene(
             ));
         });
 
-    // Phase 2.2.1 modular robot meshes (4 boxes total per robot: chassis + body + 2 graphite bars).
-    let chassis_mesh = meshes.add(Cuboid::new(1.20, 0.60, 1.20));
+    // Only the chassis is asset-backed. Hull and weapons remain procedural.
+    #[cfg(not(target_arch = "wasm32"))]
+    let model = crate::chassis_asset::load()
+        .map_err(|err| warn!("Lynx: {err}, using box"))
+        .ok();
+    #[cfg(target_arch = "wasm32")]
+    let model: Option<Vec<Mesh>> = None;
+    let use_model = model.is_some();
+    let chassis_meshes = match model {
+        Some(variants) => variants.into_iter().map(|mesh| meshes.add(mesh)).collect(),
+        None => vec![meshes.add(Cuboid::new(1.20, 0.60, 1.20)); PLAYER_COLOR_PALETTE.len()],
+    };
     let body_mesh = meshes.add(Cuboid::new(0.90, 0.40, 0.80));
     let weapon_bar_mesh = meshes.add(Cuboid::new(0.18, 0.18, 0.85));
     let ring_mesh = meshes.add(Cuboid::new(1.62, 0.04, 1.62));
@@ -533,7 +543,11 @@ fn setup_arena_scene(
         .map(|idx| {
             let rgb = player_color_rgb(idx as u8);
             materials.add(StandardMaterial {
-                base_color: Color::srgb(rgb[0] * 0.52, rgb[1] * 0.52, rgb[2] * 0.52),
+                base_color: if use_model {
+                    Color::WHITE
+                } else {
+                    Color::srgb(rgb[0] * 0.52, rgb[1] * 0.52, rgb[2] * 0.52)
+                },
                 perceptual_roughness: 0.58,
                 metallic: 0.28,
                 ..default()
@@ -569,7 +583,7 @@ fn setup_arena_scene(
     });
 
     commands.insert_resource(ArenaAssets {
-        chassis_mesh,
+        chassis_meshes,
         body_mesh,
         weapon_bar_mesh,
         ring_mesh,
@@ -1601,7 +1615,7 @@ fn step_arena_and_sync_visuals(
                 ))
                 .with_children(|chassis| {
                     chassis.spawn((
-                        Mesh3d(assets.chassis_mesh.clone()),
+                        Mesh3d(assets.chassis_meshes[mat_idx].clone()),
                         MeshMaterial3d(assets.chassis_materials[mat_idx].clone()),
                         Transform::from_xyz(0.0, -0.30, 0.0),
                     ));

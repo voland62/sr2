@@ -1,0 +1,9 @@
+# Project-local Blender Lab server. The scene bridge is opt-in via just art-bridge.
+[mcp_servers.blender]
+command = "nix"
+args = ["run", "path:./art/mcp", "--", "--transport", "stdio"]
+startup_timeout_sec = 120
+
+[mcp_servers.blender.env]
+BLENDER_MCP_HOST = "127.0.0.1"
+BLENDER_MCP_PORT = "19876"

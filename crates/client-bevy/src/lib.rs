@@ -1,4 +1,6 @@
 mod arena_scene;
+#[cfg(not(target_arch = "wasm32"))]
+mod chassis_asset;
 mod bench_scene;
 pub mod camera;
 pub mod input;
