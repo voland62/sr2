@@ -34,7 +34,8 @@ impl Plugin for ChassisPlugin {
                 commands.insert_resource(Chassis::Loading(server.load(MODEL)));
             },
         )
-        .add_systems(PostUpdate, install.before(TransformSystems::Propagate));
+        .add_systems(PostUpdate, install.before(TransformSystems::Propagate))
+        .add_systems(PostUpdate, scroll_treads.after(TransformSystems::Propagate));
     }
 }
 
@@ -52,6 +53,7 @@ struct Part {
     mesh: Handle<Mesh>,
     transform: Transform,
     materials: Vec<Handle<StandardMaterial>>,
+    is_tread: bool,
 }
 
 fn install(
@@ -80,10 +82,11 @@ fn install(
             return;
         };
         // The chassis contract uses flat nodes. Reuse GPU meshes and material handles
-        // across every occurrence and player. Only Team gets a palette of materials.
+        // across players, except for the independently animated Tread materials.
         let mut palette = std::collections::HashMap::new();
         let mut parts = Vec::new();
         let team = gltf.named_materials.get("Team");
+        let tread = gltf.named_materials.get("Tread");
         for h in &gltf.nodes {
             let Some(node) = nodes.get(h) else { return };
             if !node.children.is_empty() || node.skin.is_some() {
@@ -120,6 +123,7 @@ fn install(
                     mesh: prim.mesh.clone(),
                     transform: node.transform,
                     materials: variants.clone(),
+                    is_tread: prim.material.as_ref() == tread,
                 });
             }
         }
@@ -146,12 +150,137 @@ fn install(
             .with_children(|root| {
                 for part in parts {
                     let mat = part.materials.get(*color).unwrap_or(&part.materials[0]);
-                    root.spawn((
-                        Mesh3d(part.mesh.clone()),
-                        MeshMaterial3d(mat.clone()),
-                        part.transform,
-                    ));
+                    let mut child = root.spawn((Mesh3d(part.mesh.clone()), part.transform));
+                    if part.is_tread {
+                        // Only the UV uniform is independent. Image and mesh handles stay shared.
+                        let instance = materials.get(mat).expect("retained tread template").clone();
+                        child.insert((MeshMaterial3d(materials.add(instance)), Tread::default()));
+                    } else {
+                        child.insert(MeshMaterial3d(mat.clone()));
+                    }
                 }
             });
+    }
+}
+
+// The straight 0.74 m ground run spans 7.57286 UV repeats in lynx_low.glb.
+const LINK_PITCH: f32 = 0.74 / 7.57286;
+
+#[derive(Component, Default)]
+struct Tread {
+    previous: Option<(Vec3, Vec3)>,
+}
+
+impl Tread {
+    fn travel(&mut self, pose: &GlobalTransform) -> f32 {
+        let center = pose.translation();
+        let forward = *pose.forward();
+        let Some((prev, heading)) = self.previous.replace((center, forward)) else {
+            return 0.0;
+        };
+        // Each center already follows its own arc around the chassis pivot.
+        // Project onto the mid-frame heading to ignore lateral slip on a turn.
+        (center - prev).dot((heading + forward).normalize_or_zero())
+    }
+}
+
+fn scroll_treads(
+    mut treads: Query<
+        (
+            &GlobalTransform,
+            &MeshMaterial3d<StandardMaterial>,
+            &mut Tread,
+        ),
+        Changed<GlobalTransform>,
+    >,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    for (pose, handle, mut tread) in &mut treads {
+        let distance = tread.travel(pose);
+        if distance == 0.0 {
+            continue;
+        }
+        if let Some(mut material) = materials.get_mut(&handle.0) {
+            // V grows along local -Z on the underside. The left node is rotated
+            // by pi, so using its own forward axis also accounts for reversed UVs.
+            let v = &mut material.uv_transform.translation.y;
+            *v = (*v + distance / LINK_PITCH).rem_euclid(1.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn belt_pose(x: f32, center: Vec3, yaw: f32) -> GlobalTransform {
+        let rotation = Quat::from_rotation_y(yaw);
+        let mount = if x < 0.0 {
+            Quat::from_rotation_y(std::f32::consts::PI)
+        } else {
+            Quat::IDENTITY
+        };
+        GlobalTransform::from(
+            Transform::from_translation(center + rotation * Vec3::X * x)
+                .with_rotation(rotation * mount),
+        )
+    }
+
+    #[test]
+    fn opposite_uv_axes_reverse_and_stop_without_slip() {
+        let mut app = App::new();
+        app.init_resource::<Assets<StandardMaterial>>()
+            .add_systems(Update, scroll_treads);
+        let mut belts = Vec::new();
+        for x in [-0.45, 0.45] {
+            let handle = app
+                .world_mut()
+                .resource_mut::<Assets<StandardMaterial>>()
+                .add(StandardMaterial::default());
+            let id = app
+                .world_mut()
+                .spawn((
+                    belt_pose(x, Vec3::ZERO, 0.0),
+                    MeshMaterial3d(handle.clone()),
+                    Tread::default(),
+                ))
+                .id();
+            belts.push((id, handle, x));
+        }
+        app.update();
+        for (links, lateral, expected) in [
+            (1.25, 0.0, [0.75, 0.25]),
+            (-0.25, 0.0, [0.25, 0.75]),
+            (-0.25, 0.0, [0.25, 0.75]),
+            (-0.25, 0.2, [0.25, 0.75]),
+        ] {
+            for &(id, _, x) in &belts {
+                let pos = Vec3::new(lateral, 0.0, -links * LINK_PITCH);
+                app.world_mut()
+                    .entity_mut(id)
+                    .insert(belt_pose(x, pos, 0.0));
+            }
+            app.update();
+            for ((_, handle, _), target) in belts.iter().zip(expected) {
+                let mat = app
+                    .world()
+                    .resource::<Assets<StandardMaterial>>()
+                    .get(handle)
+                    .unwrap();
+                assert!((mat.uv_transform.translation.y - target).abs() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn pivot_in_place_produces_opposite_ground_motion() {
+        for x in [-0.45, 0.45] {
+            let mut tread = Tread::default();
+            let center = Vec3::new(3.0, 0.6, -5.0);
+            assert_eq!(tread.travel(&belt_pose(x, center, 0.0)), 0.0);
+            // Project the flipped left UV axis back onto chassis forward.
+            let distance = tread.travel(&belt_pose(x, center, 0.1)) * x.signum();
+            assert!((distance - x * 0.1).abs() < 0.0001);
+        }
     }
 }
