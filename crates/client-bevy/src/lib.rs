@@ -314,6 +314,9 @@ impl Plugin for GlManualRenderPlugin {
         });
 
         let adapter_info = adapter.get_info();
+        // Software GL can hold the shared context past wgpu’s lock timeout while
+        // compiling shaders. Serialize pipeline creation only on CPU adapters.
+        let synchronous_pipeline_compilation = adapter_info.device_type == wgpu::DeviceType::Cpu;
         let render_creation = RenderCreation::manual(
             RenderDevice::from(device),
             RenderQueue::new(queue),
@@ -324,6 +327,7 @@ impl Plugin for GlManualRenderPlugin {
 
         app.add_plugins(RenderPlugin {
             render_creation,
+            synchronous_pipeline_compilation,
             ..default()
         });
     }
@@ -386,6 +390,9 @@ pub fn build_app_with_controls(
     };
 
     #[cfg(not(target_arch = "wasm32"))]
+    let asset_plugin = crate::chassis_asset::asset_plugin();
+
+    #[cfg(not(target_arch = "wasm32"))]
     if config.render_backend == RenderBackend::Gl {
         use bevy::log::LogPlugin;
         use bevy::winit::WinitPlugin;
@@ -398,6 +405,7 @@ pub fn build_app_with_controls(
 
         app.add_plugins(
             DefaultPlugins
+                .set(asset_plugin)
                 .set(window_plugin)
                 .set(LogPlugin {
                     filter,
@@ -418,10 +426,13 @@ pub fn build_app_with_controls(
             RenderBackend::Gl => unreachable!(),
         };
 
-        let plugins = DefaultPlugins.set(window_plugin).set(RenderPlugin {
-            render_creation: RenderCreation::Automatic(Box::new(wgpu_settings)),
-            ..default()
-        });
+        let plugins = DefaultPlugins
+            .set(asset_plugin)
+            .set(window_plugin)
+            .set(RenderPlugin {
+                render_creation: RenderCreation::Automatic(Box::new(wgpu_settings)),
+                ..default()
+            });
 
         if config.bench_frames.is_some() {
             app.add_plugins(plugins.set(LogPlugin {

@@ -7561,7 +7561,6 @@ name = "sr2-client-bevy"
 version = "0.1.0"
 dependencies = [
  "bevy",
- "gltf",
  "leafwing-input-manager",
  "serde",
  "serde_json",

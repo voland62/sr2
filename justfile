@@ -163,13 +163,26 @@ build-web: wasm-release web-build
 check: test desktop-check web-typecheck
 
 # Open only the SR2 scene in a dedicated, local Blender Lab MCP bridge. Ctrl+C to close.
-art-bridge scene="art/blender/chassis/lynx.blend":
+art-bridge scene="art/blender/chassis/lynx_low.blend":
     blender --background --disable-autoexec -t 2 "{{scene}}" --command blender_mcp --host 127.0.0.1 --port 19876
 
 # Rebuild the first chassis, GLB and preview without a running MCP server.
 art-lynx:
     blender --background --factory-startup -t 2 --python-exit-code 1 --python art/blender/chassis/lynx.py
 
-# Export the saved .blend only, keeping manual edits.
-art-export:
+# Export the original high-detail reference.
+art-export-high:
     blender --background --disable-autoexec -t 2 art/blender/chassis/lynx.blend --python-exit-code 1 --python art/blender/export_lynx.py
+
+# Native Linux async GLB smoke test with a blocked reader on an isolated X display.
+test-chassis-load:
+    cargo build --locked -p sr2-app-desktop
+    bash scripts/test-chassis-load.sh
+
+# Bake the atlas, rebuild the low-poly chassis, GLB and preview.
+art-lynx-low:
+    blender --background --factory-startup -t 2 --python-exit-code 1 --python art/blender/chassis/lynx_low.py
+
+# Export the edited game asset without regenerating the Blender scene.
+art-export:
+    blender --background --disable-autoexec -t 2 art/blender/chassis/lynx_low.blend --python-exit-code 1 --python art/blender/export_lynx_low.py
